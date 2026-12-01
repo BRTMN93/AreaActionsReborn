@@ -223,6 +223,7 @@ namespace
 	TUniquePtr<FRun> Run;
 	// AA-114: focus losses the test mode kept from the game
 	int32 FocusLossesKept = 0;
+	double LastPauseClosed = -10.0;
 
 	// The steps added from here on belong to Side (two game instances; one game alone runs them all)
 	void Mark(FRun& R, ESide Side)
@@ -2331,11 +2332,12 @@ namespace
 			FarAway.Amount = FIntVector(30, 1, 1);
 			Self.Step(TEXT("requests 108 (Fill with a count of 0), 109 (Copy moved by NaN), 110 (Fill with a count of 2,000,000), 111 (refund kind 7), 112 (Fill with the smallest int), 113 (Fill past the map)"));
 			Rco->ServerPlaceCopies(112, S->Area, Smallest, false, 0.0f);
-			Rco->ServerPlaceCopies(113, S->Area, FarAway, false, 0.0f);
 			Rco->ServerPlaceCopies(108, S->Area, ZeroCount, false, 0.0f);
 			Rco->ServerPlaceCopies(109, S->Area, NotANumber, false, 0.0f);
 			Rco->ServerPlaceCopies(110, S->Area, OverLimit, false, 0.0f);
 			Rco->ServerDismantle(111, S->Area, static_cast<EAreaActionsDismantleRefund>(7));
+			// Last: its numbers pass the request's checks, the job refuses it in its first slice, and others would find it running
+			Rco->ServerPlaceCopies(113, S->Area, FarAway, false, 0.0f);
 			return EStep::Next;
 		});
 		R.Steps.Add([S](FRun& Self)
@@ -7199,7 +7201,8 @@ namespace
 			State->Actors = ActorCount(Self.GetWorld());
 			State->Lightweights = LightweightCount(Self.GetWorld());
 			// AA-117: a client's game finds the host's HUB and Space Elevator, it does not build its own
-			Self.Check(S->Inside.Num() == 2 && InArea == 5, FString::Printf(TEXT("the HUB stands with its own parts: %d building actors in the area (want 5), %d of them parts of another"),
+			// The HUB and the Space Elevator with the HUB's parts; the game adds a calendar part in December (FICSMAS), so no fixed count
+			Self.Check(S->Inside.Num() == 2 && Parts >= 3 && InArea == 2 + Parts, FString::Printf(TEXT("the HUB stands with its own parts: %d building actors in the area (want 2 + parts), %d of them parts of another (want 3 or more)"),
 				InArea, Parts));
 			// AA-113 (M3): the tool has a box for the HUB's terminal, its own clearance or its class's bounds
 			for (TActorIterator<AFGBuildableTradingPost> It(Self.GetWorld()); It; ++It)
@@ -7257,7 +7260,7 @@ namespace
 			}
 			for (TActorIterator<AFGBuildableStorage> It(Self.GetWorld()); StorageClass && It; ++It)
 			{
-				if (It->GetClass() == StorageClass && Near.IsInsideOrOn(It->GetActorLocation()))
+				if (It->GetClass() == StorageClass && Near.IsInsideOrOn(It->GetActorLocation()) && !S->Controls.Contains(TWeakObjectPtr<AFGBuildable>(*It)))
 				{
 					++Storages;
 					Plates += It->GetStorageInventory()->GetNumItems(Item(Asset::IronPlateItem));
@@ -7269,6 +7272,16 @@ namespace
 			if (AFGBuildable* Designer = SpawnGameBuildable(Self, TEXT("Build_BlueprintDesigner"), TEXT("Recipe_BlueprintDesigner"), Ground(Self, Scene.Center)))
 			{
 				Scene.Inside.Add(Designer);
+				// The game's hologram builds the storage with the designer; a spawned one gets it as the copy's does
+				if (!Self.bClient)
+				{
+					const AFGBuildable* Storage = AreaActionsBuildings::MakeDesignerStorage(Cast<AFGBuildableBlueprintDesigner>(Designer), nullptr);
+					Self.Check(Storage != nullptr, FString::Printf(TEXT("the designer's storage: %s"), *GetNameSafe(Storage)));
+				}
+			}
+			for (const FVector& Place : Scene.ControlPlaces())
+			{
+				Scene.Controls.Add(SpawnStorage(Self, Place, 15, 0));
 			}
 		});
 		R.Steps.Add(WaitFrames(60));
@@ -7522,6 +7535,14 @@ namespace
 				}
 				Self.Check(Present > 0 && Copyable == 0, FString::Printf(TEXT("the HUB at %s: %d parts, %d with a parent building, %d not ignored by Copy and Fill (want 0); %d buildings within 50 m"),
 					*At.ToCompactString(), Present, Parented, Copyable, Found.Num()));
+				// AA-113 (M3): the tool has a box for the terminal of a HUB the game built (a spawned HUB has none, see CopyHub)
+				const AFGBuildable* Terminal = It->mHubTerminal.Get();
+				FBox Box;
+				const bool bBox = Terminal && AAreaActionsEquipment::GetLocalBox(Terminal, Box);
+				TInlineComponentArray<UPrimitiveComponent*> Primitives(Terminal);
+				Self.Check(bBox, FString::Printf(TEXT("the HUB's terminal %s: box %s, own clearance box %s, primitive components %d, instance handles %d"), *GetNameSafe(Terminal),
+					bBox ? *Box.ToString() : TEXT("none"), Terminal && Terminal->GetCombinedClearanceBox().IsValid ? TEXT("yes") : TEXT("no"), Primitives.Num(),
+					Terminal ? Terminal->GetLightweightInstanceHandles().HandleArray.Num() : -1));
 			}
 			return EStep::Next;
 		});
@@ -7711,6 +7732,10 @@ namespace
 		AddScene(R, S, 4000.0, [](FRun& Self, FScene& Scene)
 		{
 			Scene.Inside.Add(SpawnStorage(Self, Scene.Slot(0), 10, 0));
+			for (const FVector& Place : Scene.ControlPlaces())
+			{
+				Scene.Controls.Add(SpawnStorage(Self, Place, 15, 0));
+			}
 		});
 		R.Steps.Add([](FRun& Self)
 		{
@@ -8375,6 +8400,18 @@ namespace
 		{
 			Watch(R);
 		}
+		// A focus loss the hook does not keep (the window's deactivation) opens the pause menu over the scenario: close it, as Esc does
+		if (const AFGPlayerController* Player = Cast<AFGPlayerController>(R.GetLocalPlayer()); Player && Player->IsPauseMenuOpen() && R.Now() - LastPauseClosed > 1.0)
+		{
+			const AFGHUD* HUD = Cast<AFGHUD>(Player->GetHUD());
+			if (UFGGameUI* GameUI = HUD ? HUD->GetGameUI() : nullptr)
+			{
+				UE_LOG(LogAreaActionsCpp, Display, TEXT("AATEST %s pause menu open at step %d: closed in the test mode"), *R.Name, R.Index + 1);
+				++FocusLossesKept;
+				LastPauseClosed = R.Now();
+				GameUI->Native_HandlePauseGamePressed();
+			}
+		}
 		// Let the load settle: 3 s and 10 frames
 		if (!R.bStarted)
 		{
@@ -8678,13 +8715,7 @@ void FAreaActionsTests::KeepFocusFromCommandLine()
 		++FocusLossesKept;
 		Scope.Cancel();
 	});
-	SUBSCRIBE_METHOD_VIRTUAL(UFGGameViewportClient::Deactivated, GetMutableDefault<UFGGameViewportClient>(),
-		[](auto& Scope, UFGGameViewportClient* Self, FViewport* Viewport, const FWindowActivateEvent& Event)
-	{
-		UE_LOG(LogAreaActionsCpp, Display, TEXT("AATEST window deactivated: kept from the game in the test mode"));
-		++FocusLossesKept;
-		Scope.Cancel();
-	});
+	// Not Deactivated: SML cannot resolve its thunk on this class (an assert at start); FRun's Tick closes a pause menu it opens
 #endif
 }
 

@@ -28,6 +28,8 @@
 #include "FGLightweightBuildableSubsystem.h"
 #include "FGRecipe.h"
 #include "InstanceData.h"
+#include "Net/NetPushModelHelpers.h"
+#include "Resources/FGBuildingDescriptor.h"
 
 namespace AreaActionsBuildings
 {
@@ -50,7 +52,7 @@ namespace AreaActionsBuildings
 		}
 
 		// The buildings others keep as parts of their own and make themselves: a HUB's terminal, bench, storage, burners, locker ...,
-		// a Blueprint Designer's storage (a copied designer makes its own). From the members the game saves and replicates: a part's
+		// a Blueprint Designer's storage (the copy makes it with the designer, MakeDesignerStorage). From the members the game saves and replicates: a part's
 		// parent pointer is neither, only game code sets it
 		TSet<const AActor*> PartsOfOthers(UWorld* World)
 		{
@@ -317,14 +319,14 @@ namespace AreaActionsBuildings
 		};
 		if (!bBoxesDone)
 		{
-			// The middle of the places (the original's AreaCenter), every building counted; the lowest and highest corner; the most common
+			// The middle of the places (the original's AreaCenter), every building counted; the lowest and highest corner and the most common
 			// rotation of the buildings the copy takes, first counted wins a tie
 			while (Cursor < Buildings.Num())
 			{
 				const FSnapshot& Building = Buildings[Cursor++];
 				Places += FVector2D(Building.Transform.GetLocation());
 				FBox& Box = Boxes.Add_GetRef(FBox(ForceInit));
-				if (GetLocalBox(Building, Box))
+				if (!Building.bIgnored && GetLocalBox(Building, Box))
 				{
 					for (int32 Index = 0; Index < 8; ++Index)
 					{
@@ -604,6 +606,14 @@ namespace AreaActionsBuildings
 		{
 			InOut.FindOrAdd(Ingredient.ItemClass) += Ingredient.Amount * Times;
 		}
+		// The storage the copy builds with a Blueprint Designer (MakeDesignerStorage), as the game's hologram charges it with the designer
+		if (const AFGBuildableBlueprintDesigner* Designer = Cast<AFGBuildableBlueprintDesigner>(Building.Class->GetDefaultObject()); Designer && Designer->mDefaultStorageRecipe)
+		{
+			for (const FItemAmount& Ingredient : UFGRecipe::GetIngredients(World, Designer->mDefaultStorageRecipe))
+			{
+				InOut.FindOrAdd(Ingredient.ItemClass) += Ingredient.Amount;
+			}
+		}
 	}
 
 	bool Spawn(UWorld* World, const FSnapshot& Building, const FTransform& Transform)
@@ -640,7 +650,51 @@ namespace AreaActionsBuildings
 		{
 			Splitter->SetSortRules(Building.SortRules);
 		}
+		// A designer without its storage would fail where the game reads it: refused, so nothing is paid for it
+		if (AFGBuildableBlueprintDesigner* Designer = Cast<AFGBuildableBlueprintDesigner>(Actor); Designer && !MakeDesignerStorage(Designer, Cast<AFGBuildableBlueprintDesigner>(Building.Actor.Get())))
+		{
+			Designer->Destroy();
+			return false;
+		}
 		return true;
+	}
+
+	AFGBuildable* MakeDesignerStorage(AFGBuildableBlueprintDesigner* Designer, const AFGBuildableBlueprintDesigner* Model)
+	{
+		// Private to the designer; the game saves and replicates it
+		static const FObjectPropertyBase* StorageProperty = FindFProperty<FObjectPropertyBase>(AFGBuildableBlueprintDesigner::StaticClass(), TEXT("mStorage"));
+		static const FObjectPropertyBase* PlaceProperty = FindFProperty<FObjectPropertyBase>(AFGBuildableBlueprintDesigner::StaticClass(), TEXT("mStorageLocation"));
+		AFGBuildableSubsystem* Buildables = Designer ? AFGBuildableSubsystem::Get(Designer->GetWorld()) : nullptr;
+		if (!Buildables || !StorageProperty || StorageProperty->GetObjectPropertyValue_InContainer(Designer))
+		{
+			return nullptr;
+		}
+		TSubclassOf<UFGRecipe> Recipe = Designer->mDefaultStorageRecipe;
+		UClass* Class = nullptr;
+		FTransform Place;
+		if (const AFGBuildable* ModelStorage = Model ? Cast<AFGBuildable>(StorageProperty->GetObjectPropertyValue_InContainer(Model)) : nullptr)
+		{
+			Class = ModelStorage->GetClass();
+			Recipe = ModelStorage->GetBuiltWithRecipe() ? ModelStorage->GetBuiltWithRecipe() : Recipe;
+			Place = ModelStorage->GetActorTransform().GetRelativeTransform(Model->GetActorTransform()) * Designer->GetActorTransform();
+		}
+		else if (const USceneComponent* Component = PlaceProperty ? Cast<USceneComponent>(PlaceProperty->GetObjectPropertyValue_InContainer(Designer)) : nullptr; Component && Recipe)
+		{
+			const TArray<FItemAmount> Products = UFGRecipe::GetProducts(Recipe);
+			Class = Products.IsEmpty() ? nullptr : UFGBuildingDescriptor::GetBuildableClass(TSubclassOf<UFGBuildingDescriptor>(Products[0].ItemClass)).Get();
+			Place = Component->GetComponentTransform();
+		}
+		AFGBuildable* Storage = Class && Class->IsChildOf<AFGBuildable>() ? Buildables->BeginSpawnBuildable(Class, Place) : nullptr;
+		if (!Storage)
+		{
+			UE_LOG(LogAreaActionsCpp, Warning, TEXT("%s: no storage made (class %s, recipe %s)"), *Designer->GetName(), *GetNameSafe(Class), *GetNameSafe(Recipe));
+			return nullptr;
+		}
+		Storage->SetBuiltWithRecipe(Recipe);
+		Storage->FinishSpawning(Place);
+		StorageProperty->SetObjectPropertyValue_InContainer(Designer, Storage);
+		UNetPushModelHelpers::MarkPropertyDirty(Designer, TEXT("mStorage"));
+		return Storage;
 	}
 
 	void GetMeshes(UWorld* World, const FSnapshot& Building, TArray<TPair<UStaticMesh*, FTransform>>& Out)

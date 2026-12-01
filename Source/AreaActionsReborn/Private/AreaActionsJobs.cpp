@@ -746,6 +746,8 @@ namespace
 					return false;
 				}
 			}
+			// shortcut: DropDuplicates walks every standing building of the copied classes in this one frame (it keeps only those in the
+			// copies' box); fine to some 140k buildings (BigSave), split it when bigger saves show long frames
 			AreaActionsBuildings::DropDuplicates(World, Buildings, Planned, Copies);
 			const AFGCharacterPlayer* Player = Character.Get();
 			const UFGInventoryComponent* Inventory = Player ? Player->GetInventory() : nullptr;

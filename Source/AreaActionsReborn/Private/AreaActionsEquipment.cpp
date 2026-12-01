@@ -289,6 +289,12 @@ bool AAreaActionsEquipment::GetLocalBox(const AFGBuildable* Buildable, FBox& Out
 			}
 		}
 	}
+	// One of a kind whose class default has nothing to measure (the HUB's terminal): the meshes of the building itself. Only these: the
+	// components of others may differ between the player's game and the server, and Fill's pattern must not
+	if (!OutBox.IsValid && AreaActionsBuildings::IsSingleInstance(Buildable->GetClass()))
+	{
+		OutBox = Buildable->CalculateComponentsBoundingBoxInLocalSpace(true);
+	}
 	return OutBox.IsValid != 0;
 }
 

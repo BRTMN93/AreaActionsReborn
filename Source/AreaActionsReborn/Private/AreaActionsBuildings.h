@@ -7,6 +7,7 @@
 #include "FGFactoryColoringTypes.h"
 
 class AFGBuildable;
+class AFGBuildableBlueprintDesigner;
 class UFGItemDescriptor;
 class UFGRecipe;
 class UStaticMesh;
@@ -112,6 +113,9 @@ namespace AreaActionsBuildings
 	void AddCost(UWorld* World, const FSnapshot& Building, FItemCounts& InOut);
 	// Builds one copy on the server; false when the game refused it
 	bool Spawn(UWorld* World, const FSnapshot& Building, const FTransform& Transform);
+	// The storage a Blueprint Designer's hologram builds with it, for a designer spawned without one: at the place of Model's storage
+	// (or the designer's own storage place), linked as the designer's own. None when the designer has one already
+	AFGBuildable* MakeDesignerStorage(AFGBuildableBlueprintDesigner* Designer, const AFGBuildableBlueprintDesigner* Model);
 	// The meshes the building shows, relative to its transform, for the preview
 	void GetMeshes(UWorld* World, const FSnapshot& Building, TArray<TPair<UStaticMesh*, FTransform>>& Out);
 }
