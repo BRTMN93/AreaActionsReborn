@@ -48,7 +48,7 @@ private:
 	bool bToCrate = false;
 };
 
-// "Refund to crate", "No refund" or "Cost only" (with "No Build Cost": OK or Cancel, AA-092), then the request; closing the window cancels. The result names the buildings, the refund, the crates
+// "Refund to crate", "No refund" or "Cost only" (with "No Build Cost": OK or Cancel), then the request; closing the window cancels. The result names the buildings, the refund, the crates
 // and what the game did not let anyone dismantle
 UCLASS()
 class AREAACTIONSREBORN_API UAreaActionMassDismantle : public UAreaAction

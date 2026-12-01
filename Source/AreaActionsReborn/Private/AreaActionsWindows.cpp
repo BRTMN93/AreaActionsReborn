@@ -214,7 +214,7 @@ UWidget* UAreaActionsPlaceWindow::MakeCostAndDistance()
 	Box->AddChildToVerticalBox(DistanceRow);
 
 	// The values the player used last (the settings actor, D21)
-	if (const AActor* Settings = GetSettings())
+	if (const AActor* Settings = FindSettings(GetOwningPlayer()))
 	{
 		const FDoubleProperty* Now = FindFProperty<FDoubleProperty>(Settings->GetClass(), TEXT("ContainerDistance"));
 		const FDoubleProperty* Max = FindFProperty<FDoubleProperty>(Settings->GetClass(), TEXT("MaxContainerDistance"));
@@ -227,16 +227,10 @@ UWidget* UAreaActionsPlaceWindow::MakeCostAndDistance()
 	return Box;
 }
 
-UHorizontalBox* UAreaActionsPlaceWindow::MakeButtonRow()
-{
-	UHorizontalBox* Row = WidgetTree->ConstructWidget<UHorizontalBox>(UHorizontalBox::StaticClass(), TEXT("ButtonsBox"));
-	return Row;
-}
-
-AActor* UAreaActionsPlaceWindow::GetSettings() const
+AActor* UAreaActionsPlaceWindow::FindSettings(const UObject* WorldContext)
 {
 	UClass* Class = LoadClass<AActor>(nullptr, TEXT("/AreaActionsReborn/Actions/ActionsSettings.ActionsSettings_C"));
-	return Class ? UGameplayStatics::GetActorOfClass(GetOwningPlayer(), Class) : nullptr;
+	return Class && WorldContext ? UGameplayStatics::GetActorOfClass(WorldContext, Class) : nullptr;
 }
 
 double UAreaActionsPlaceWindow::GetNumber(FName Name) const
@@ -305,7 +299,7 @@ void UAreaActionsPlaceWindow::FieldCommitted(FText Text, uint8 CommitMethod)
 		Normalize(Name);
 	}
 	// The distance field moves the slider and is kept in the settings actor
-	if (AActor* Settings = GetSettings())
+	if (AActor* Settings = FindSettings(GetOwningPlayer()))
 	{
 		const double Metres = GetNumber(TEXT("MaxDistNumberBox"));
 		if (FDoubleProperty* Now = FindFProperty<FDoubleProperty>(Settings->GetClass(), TEXT("ContainerDistance")))
@@ -325,7 +319,7 @@ void UAreaActionsPlaceWindow::FieldCommitted(FText Text, uint8 CommitMethod)
 
 void UAreaActionsPlaceWindow::DistanceSlid(float Value)
 {
-	AActor* Settings = GetSettings();
+	AActor* Settings = FindSettings(GetOwningPlayer());
 	const FDoubleProperty* Max = Settings ? FindFProperty<FDoubleProperty>(Settings->GetClass(), TEXT("MaxContainerDistance")) : nullptr;
 	FDoubleProperty* Now = Settings ? FindFProperty<FDoubleProperty>(Settings->GetClass(), TEXT("ContainerDistance")) : nullptr;
 	const double Top = Max ? FMath::Max(1.0, Max->GetPropertyValue_InContainer(Settings)) : 1.0;
@@ -413,7 +407,7 @@ UWidget* UAreaActionsCopyWindow::BuildContent()
 	Root->AddChildToVerticalBox(Columns)->SetPadding(FMargin(0.0f, 0.0f, 0.0f, 16.0f));
 	Root->AddChildToVerticalBox(MakeCostAndDistance());
 	Root->AddChildToVerticalBox(Tree->ConstructWidget<USpacer>())->SetSize(FSlateChildSize(ESlateSizeRule::Fill));
-	UHorizontalBox* Buttons = MakeButtonRow();
+	UHorizontalBox* Buttons = WidgetTree->ConstructWidget<UHorizontalBox>(UHorizontalBox::StaticClass(), TEXT("ButtonsBox"));
 	auto Add = [Buttons](UWidget* Button, bool bFill)
 	{
 		UHorizontalBoxSlot* ButtonSlot = Buttons->AddChildToHorizontalBox(Button);
@@ -528,7 +522,7 @@ UWidget* UAreaActionsFillWindow::BuildContent()
 	Root->AddChildToVerticalBox(Columns)->SetPadding(FMargin(0.0f, 0.0f, 0.0f, 16.0f));
 	Root->AddChildToVerticalBox(MakeCostAndDistance());
 	Root->AddChildToVerticalBox(Tree->ConstructWidget<USpacer>())->SetSize(FSlateChildSize(ESlateSizeRule::Fill));
-	UHorizontalBox* Buttons = MakeButtonRow();
+	UHorizontalBox* Buttons = WidgetTree->ConstructWidget<UHorizontalBox>(UHorizontalBox::StaticClass(), TEXT("ButtonsBox"));
 	auto Button = [Buttons](UWidget* Made)
 	{
 		UHorizontalBoxSlot* ButtonSlot = Buttons->AddChildToHorizontalBox(Made);

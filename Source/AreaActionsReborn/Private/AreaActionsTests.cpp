@@ -61,6 +61,11 @@
 #include "FGRecipe.h"
 #include "FGRecipeManager.h"
 #include "Misc/App.h"
+#include "FGGameViewportClient.h"
+#include "Patching/NativeHookManager.h"
+#if PLATFORM_WINDOWS
+#include "Windows/WindowsHWrapper.h"
+#endif
 #include "AreaActionsInstanceModule.h"
 #include "AreaActionsPopupBase.h"
 #include "AreaActionsWindows.h"
@@ -134,8 +139,10 @@ namespace
 		int32 PongToken = 0;
 		bool bPongSeen = false;
 		FDelegateHandle PongHandle;
-		// Longest game frame while bMeasureFrames is on (W5)
+		// Longest game frame while bMeasureFrames is on (W5). The frame it goes off in counts too (AA-111): its length is known only in the
+		// next frame, so the steps after the one that turned it off run then
 		bool bMeasureFrames = false;
+		bool bMeasureLastFrame = false;
 		double MaxFrameMs = 0.0;
 		// Save, back to the menu and load in this process: the run waits for the next game world (StartFromCommandLine hands it over)
 		bool bAwaitWorld = false;
@@ -214,6 +221,8 @@ namespace
 	};
 
 	TUniquePtr<FRun> Run;
+	// AA-114: focus losses the test mode kept from the game
+	int32 FocusLossesKept = 0;
 
 	// The steps added from here on belong to Side (two game instances; one game alone runs them all)
 	void Mark(FRun& R, ESide Side)
@@ -461,6 +470,16 @@ namespace
 	{
 		APlayerController* Player = R.GetPlayer();
 		Player->SetControlRotation((Target - Player->PlayerCameraManager->GetCameraLocation()).Rotation());
+	}
+
+	// Ends a frame measurement (W5); the next step sees the frame this one ran in
+	FStepFn StopMeasuring()
+	{
+		return [](FRun& Self)
+		{
+			Self.bMeasureFrames = false;
+			return EStep::Next;
+		};
 	}
 
 	// Waits a few frames (the camera manager and widgets update on the next ticks)
@@ -2305,8 +2324,14 @@ namespace
 			FAreaActionsPlacement Smallest;
 			Smallest.bFill = true;
 			Smallest.Amount = FIntVector(MIN_int32, 1, 1);
-			Self.Step(TEXT("requests 108 (Fill with a count of 0), 109 (Copy moved by NaN), 110 (Fill with a count of 2,000,000), 111 (refund kind 7), 112 (Fill with the smallest int)"));
+			// Each number in range, but 29 gaps of 1 km put the last copies past the map
+			FAreaActionsPlacement FarAway;
+			FarAway.bFill = true;
+			FarAway.Border = FVector(1.0e5, 0.0, 0.0);
+			FarAway.Amount = FIntVector(30, 1, 1);
+			Self.Step(TEXT("requests 108 (Fill with a count of 0), 109 (Copy moved by NaN), 110 (Fill with a count of 2,000,000), 111 (refund kind 7), 112 (Fill with the smallest int), 113 (Fill past the map)"));
 			Rco->ServerPlaceCopies(112, S->Area, Smallest, false, 0.0f);
+			Rco->ServerPlaceCopies(113, S->Area, FarAway, false, 0.0f);
 			Rco->ServerPlaceCopies(108, S->Area, ZeroCount, false, 0.0f);
 			Rco->ServerPlaceCopies(109, S->Area, NotANumber, false, 0.0f);
 			Rco->ServerPlaceCopies(110, S->Area, OverLimit, false, 0.0f);
@@ -2315,11 +2340,11 @@ namespace
 		});
 		R.Steps.Add([S](FRun& Self)
 		{
-			if (S->Results.Num() < 12)
+			if (S->Results.Num() < 13)
 			{
 				return EStep::Wait;
 			}
-			for (int32 Id = 108; Id <= 112; ++Id)
+			for (int32 Id = 108; Id <= 113; ++Id)
 			{
 				const FAreaActionsResult* Result = S->Results.Find(Id);
 				Self.Check(Result && Result->Code == EAreaActionsResultCode::Rejected, FString::Printf(TEXT("request %d: code %d (Rejected)"), Id, Result ? static_cast<int32>(Result->Code) : -1));
@@ -2332,7 +2357,13 @@ namespace
 			{
 				// The reject lines are in the server's log
 				const int32 Rejects = UAreaActionsRCO::RejectCount - S->RejectsBefore;
-				Self.Check(Rejects == 11, FString::Printf(TEXT("reject lines: %d of 11"), Rejects));
+				Self.Check(Rejects == 12, FString::Printf(TEXT("reject lines: %d of 12"), Rejects));
+				int32 Far = 0;
+				for (TActorIterator<AFGBuildable> It(Self.GetWorld()); It; ++It)
+				{
+					Far += It->GetActorLocation().GetAbsMax() > 2.0e6 ? 1 : 0;
+				}
+				Self.Check(Far == 0, FString::Printf(TEXT("buildings past the map: %d"), Far));
 			}
 			const AFGBuildableManufacturer* Constructor = Machine(*S, 0);
 			Self.Check(Constructor && Constructor->GetCurrentRecipe() == Recipe(Asset::IronPlate) && (Self.bClient || MachineItems(Constructor) == 10), TEXT("Constructor in the area unchanged"));
@@ -2391,6 +2422,11 @@ namespace
 				return EStep::Wait;
 			}
 			Self.bMeasureFrames = false;
+			return EStep::Next;
+		});
+		R.Steps.Add([S](FRun& Self)
+		{
+			const FAreaActionsResult* Result = S->Results.Find(201);
 			Self.Check(Result->Code == EAreaActionsResultCode::Ok && Result->Buildings == Columns * Rows, FString::Printf(TEXT("result: code %d, buildings %d"), static_cast<int32>(Result->Code), Result->Buildings));
 			int32 Changed = 0;
 			for (const TWeakObjectPtr<AFGBuildable>& Built : S->Inside)
@@ -3611,9 +3647,9 @@ namespace
 		AddFillWindow(R, FVector(1, 1, 0), FIntVector(101, 50, 1), FVector2D(0, 0), false);
 		AddResultWindow(R, S);
 		AddCheckMessage(R, S, TEXT("Filled with 5,049 buildings."));
+		R.Steps.Add(StopMeasuring());
 		R.Steps.Add([C](FRun& Self)
 		{
-			Self.bMeasureFrames = false;
 			Self.Check(Self.MaxFrameMs <= 200.0, FString::Printf(TEXT("longest frame during the job: %.1f ms (W5: 200)"), Self.MaxFrameMs));
 			Self.Check(LightweightCount(Self.GetWorld()) == C->LightweightsBefore + 5049, FString::Printf(TEXT("lightweights %d (want %d)"), LightweightCount(Self.GetWorld()), C->LightweightsBefore + 5049));
 			CountWorld(Self, *C);
@@ -3859,9 +3895,14 @@ namespace
 		return Belt;
 	}
 
-	AFGBuildable* SpawnGameBuildable(const FRun& R, const TCHAR* ClassName, const TCHAR* RecipeName, const FVector& At)
+	AFGBuildable* SpawnGameBuildable(FRun& R, const TCHAR* ClassName, const TCHAR* RecipeName, const FVector& At)
 	{
 		UClass* Class = GameClass(ClassName);
+		// A client's game finds the host's building, as SpawnBuildable (MP_CopyHub's client made a HUB of its own)
+		if (R.bClient)
+		{
+			return FoundOnClient(R, FindActor(R.GetWorld(), Class, At, 5.0), ClassName, At);
+		}
 		AFGBuildableSubsystem* Buildables = AFGBuildableSubsystem::Get(R.GetWorld());
 		const FTransform Transform(At);
 		AFGBuildable* Actor = Class && Buildables ? Buildables->BeginSpawnBuildable(Class, Transform) : nullptr;
@@ -4807,9 +4848,9 @@ namespace
 			return EStep::Next;
 		});
 		AddDismantle(R, S, TEXT("YesButton"), TEXT("Refund to crate"));
+		R.Steps.Add(StopMeasuring());
 		R.Steps.Add([S, Foundations](FRun& Self)
 		{
-			Self.bMeasureFrames = false;
 			Self.StepTimeoutSec = 60.0;
 			Self.Check(Self.MaxFrameMs <= 200.0, FString::Printf(TEXT("longest frame during the job: %.1f ms (W5: 200)"), Self.MaxFrameMs));
 			Self.Check(S->Message.Contains(FString::Printf(TEXT("Dismantled %s buildings."), *FText::AsNumber(Side * Side).ToString())), FString::Printf(TEXT("result '%s'"), *S->Message));
@@ -5279,10 +5320,14 @@ namespace
 			Self.bMeasureFrames = false;
 			Self.Check(Window != nullptr, FString::Printf(TEXT("the crate's window is open: %s"), Window ? *Window->GetClass()->GetName() : TEXT("none")));
 			Self.Check(Stacks > 0 && Waited < 10.0, FString::Printf(TEXT("the crate's contents arrived %.2f s after the key: %d stacks, %d items"), Waited, Stacks, Items));
-			Self.Check(Self.MaxFrameMs <= 200.0, FString::Printf(TEXT("longest frame while the crate opened: %.1f ms (200)"), Self.MaxFrameMs));
 			Send(Self, MsgSeenStacks, Stacks);
 			Send(Self, MsgSeenItems, Items);
 			Send(Self, MsgSeenHash, Hash);
+			return EStep::Next;
+		});
+		R.Steps.Add([](FRun& Self)
+		{
+			Self.Check(Self.MaxFrameMs <= 200.0, FString::Printf(TEXT("longest frame while the crate opened: %.1f ms (200)"), Self.MaxFrameMs));
 			return EStep::Next;
 		});
 		Mark(R, ESide::Host);
@@ -6511,181 +6556,13 @@ namespace
 		});
 		AddCloseWithX(R, TEXT("Widget_Fill"));
 		R.Steps.Add(WaitFrames(10));
+		R.Steps.Add(StopMeasuring());
 		R.Steps.Add([](FRun& Self)
 		{
-			Self.bMeasureFrames = false;
 			Self.Check(PreviewHolograms(Self) == 0, FString::Printf(TEXT("after Cancel: holograms %d"), PreviewHolograms(Self)));
 			Self.Check(Self.MaxFrameMs <= 200.0, FString::Printf(TEXT("longest frame while the preview opened and closed: %.1f ms (W5: at most 200)"), Self.MaxFrameMs));
 			return EStep::Next;
 		});
-	}
-
-	// AA-091 (3): which buildings of the Build Gun have no meshes the preview can draw (no static mesh component, no instance meshes), so
-	// their copies get the box. Lists them; nothing else.
-	void AddPreviewBoxProbe(FRun& R)
-	{
-		R.Steps.Add([](FRun& Self)
-		{
-			TArray<FAssetData> Assets;
-			FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry")).Get().GetAssetsByPath(FName(TEXT("/Game/FactoryGame")), Assets, true);
-			TSet<UClass*> Seen;
-			int32 RecipeAssets = 0, BuildGunRecipes = 0;
-			TArray<FString> Boxed;
-			int32 Classes = 0;
-			for (const FAssetData& Asset : Assets)
-			{
-				const FString Name = Asset.AssetName.ToString();
-				FString Short = Name;
-				Short.RemoveFromEnd(TEXT("_C"));
-				UClass* RecipeClass = Short.StartsWith(TEXT("Recipe_")) ? LoadClass<UFGRecipe>(nullptr, *(Asset.PackageName.ToString() + TEXT(".") + Short + TEXT("_C"))) : nullptr;
-				if (!RecipeClass)
-				{
-					continue;
-				}
-				++RecipeAssets;
-				const bool bBuildGun = UFGRecipe::GetProducedIn(RecipeClass).ContainsByPredicate([](const TSubclassOf<UObject>& Producer) { return Producer && Producer->GetName().Contains(TEXT("BuildGun")); });
-				BuildGunRecipes += bBuildGun ? 1 : 0;
-				for (const FItemAmount& Product : bBuildGun ? UFGRecipe::GetProducts(RecipeClass) : TArray<FItemAmount>())
-				{
-					const TSubclassOf<UFGBuildingDescriptor> Descriptor(Product.ItemClass.Get());
-					UClass* Class = Descriptor ? UFGBuildingDescriptor::GetBuildableClass(Descriptor).Get() : nullptr;
-					if (!Class || Seen.Contains(Class) || AreaActionsBuildings::ShouldIgnore(Class))
-					{
-						continue;
-					}
-					Seen.Add(Class);
-					++Classes;
-					const AFGBuildable* Default = Class->GetDefaultObject<AFGBuildable>();
-					int32 Meshes = 0;
-					TInlineComponentArray<UStaticMeshComponent*> Native(Default);
-					for (const UStaticMeshComponent* Mesh : Native)
-					{
-						Meshes += Mesh->GetStaticMesh() && Mesh->IsVisible() && !Mesh->IsA<UInstancedStaticMeshComponent>() ? 1 : 0;
-					}
-					for (UBlueprintGeneratedClass* Generated = Cast<UBlueprintGeneratedClass>(Class); Generated; Generated = Cast<UBlueprintGeneratedClass>(Generated->GetSuperClass()))
-					{
-						for (const USCS_Node* Node : Generated->SimpleConstructionScript ? Generated->SimpleConstructionScript->GetAllNodes() : TArray<USCS_Node*>())
-						{
-							const UStaticMeshComponent* Mesh = Node ? Cast<UStaticMeshComponent>(Node->ComponentTemplate) : nullptr;
-							Meshes += Mesh && Mesh->GetStaticMesh() && Mesh->IsVisible() && !Mesh->IsA<UInstancedStaticMeshComponent>() ? 1 : 0;
-						}
-					}
-					if (const UAbstractInstanceDataObject* Data = Default->GetLightweightInstanceData())
-					{
-						Meshes += Algo::CountIf(Data->GetInstanceData(), [](const FInstanceData& Instance) { return Instance.StaticMesh != nullptr; });
-					}
-					if (Meshes == 0)
-					{
-						// The preview's box branch draws only when the class gives a box without an actor
-						AreaActionsBuildings::FSnapshot Snapshot;
-						Snapshot.Class = Class;
-						FBox Box;
-						Boxed.Add(FString::Printf(TEXT("%s (box %d)"), *Class->GetName(), AreaActionsBuildings::GetLocalBox(Snapshot, Box) ? 1 : 0));
-					}
-				}
-			}
-			Self.Step(FString::Printf(TEXT("recipe assets %d, of the Build Gun %d"), RecipeAssets, BuildGunRecipes));
-			Self.Step(FString::Printf(TEXT("Build Gun classes %d, without meshes the preview draws %d: %s"), Classes, Boxed.Num(), *FString::Join(Boxed, TEXT(", "))));
-			Self.Check(Classes > 100, FString::Printf(TEXT("classes looked at: %d"), Classes));
-			return EStep::Next;
-		});
-	}
-
-	// AA-084 (D23): the game's own widgets as the packaged game has them (the starter project holds stubs). Writes, per widget class, the
-	// archetype tree with every property that differs from the widget class's default, then the class's own Blueprint variables and
-	// functions; nested widget classes are written too. File: <Saved>/AreaActionsUIProbe.txt
-	void DumpObjectDiff(const UObject* Object, const FString& Indent, TArray<FString>& Out)
-	{
-		const UObject* Default = Object->GetClass()->GetDefaultObject();
-		for (TFieldIterator<FProperty> It(Object->GetClass()); It; ++It)
-		{
-			const FProperty* Property = *It;
-			if (Property->HasAnyPropertyFlags(CPF_Transient | CPF_DuplicateTransient) || Property->GetFName() == TEXT("Slot")
-				|| Property->Identical_InContainer(Object, Default))
-			{
-				continue;
-			}
-			FString Value;
-			Property->ExportText_InContainer(0, Value, Object, Default, const_cast<UObject*>(Object), PPF_None);
-			Out.Add(FString::Printf(TEXT("%s  %s = %s"), *Indent, *Property->GetName(), *Value.Left(1500)));
-		}
-	}
-
-	void DumpWidget(UWidget* Widget, int32 Depth, TArray<FString>& Out, TSet<UClass*>& Queue)
-	{
-		const FString Indent = FString::ChrN(Depth * 2, TEXT(' '));
-		Out.Add(FString::Printf(TEXT("%s%s [%s]"), *Indent, *Widget->GetName(), *Widget->GetClass()->GetPathName()));
-		if (Widget->Slot)
-		{
-			TArray<FString> SlotLines;
-			DumpObjectDiff(Widget->Slot, Indent + TEXT("  slot"), SlotLines);
-			Out.Append(SlotLines);
-		}
-		DumpObjectDiff(Widget, Indent, Out);
-		if (Cast<UUserWidget>(Widget) && Cast<UWidgetBlueprintGeneratedClass>(Widget->GetClass()) != nullptr)
-		{
-			Queue.Add(Widget->GetClass());
-		}
-		if (INamedSlotInterface* Named = Cast<INamedSlotInterface>(Widget))
-		{
-			TArray<FName> Names;
-			Named->GetSlotNames(Names);
-			for (const FName& Name : Names)
-			{
-				if (UWidget* Content = Named->GetContentForSlot(Name))
-				{
-					Out.Add(FString::Printf(TEXT("%s  named slot %s:"), *Indent, *Name.ToString()));
-					DumpWidget(Content, Depth + 2, Out, Queue);
-				}
-			}
-		}
-		if (const UPanelWidget* Panel = Cast<UPanelWidget>(Widget))
-		{
-			for (int32 Index = 0; Index < Panel->GetChildrenCount(); ++Index)
-			{
-				if (UWidget* Child = Panel->GetChildAt(Index))
-				{
-					DumpWidget(Child, Depth + 1, Out, Queue);
-				}
-			}
-		}
-	}
-
-	void DumpWidgetClass(UClass* Class, TArray<FString>& Out, TSet<UClass*>& Queue)
-	{
-		Out.Add(FString::Printf(TEXT("=== %s (parent %s)"), *Class->GetPathName(), *GetNameSafe(Class->GetSuperClass())));
-		for (UClass* Own = Class; Cast<UBlueprintGeneratedClass>(Own) != nullptr; Own = Own->GetSuperClass())
-		{
-			for (TFieldIterator<FProperty> It(Own, EFieldIterationFlags::None); It; ++It)
-			{
-				FString Value;
-				if (!It->IsA<FMulticastDelegateProperty>())
-				{
-					It->ExportText_InContainer(0, Value, Class->GetDefaultObject(), nullptr, Class->GetDefaultObject(), PPF_None);
-				}
-				Out.Add(FString::Printf(TEXT("  var %s.%s: %s = %s"), *Own->GetName(), *It->GetName(), *It->GetCPPType(), *Value.Left(300)));
-			}
-			for (TFieldIterator<UFunction> It(Own, EFieldIterationFlags::None); It; ++It)
-			{
-				TArray<FString> Params;
-				for (TFieldIterator<FProperty> Param(*It); Param && Param->HasAnyPropertyFlags(CPF_Parm); ++Param)
-				{
-					Params.Add(Param->GetCPPType() + TEXT(" ") + Param->GetName());
-				}
-				Out.Add(FString::Printf(TEXT("  function %s.%s(%s)"), *Own->GetName(), *It->GetName(), *FString::Join(Params, TEXT(", "))));
-			}
-		}
-		UWidgetBlueprintGeneratedClass* Generated = Cast<UWidgetBlueprintGeneratedClass>(Class);
-		UWidgetBlueprintGeneratedClass* Owner = Generated ? Generated->FindWidgetTreeOwningClass() : nullptr;
-		UWidgetTree* Tree = Owner ? Owner->GetWidgetTreeArchetype() : nullptr;
-		if (Tree && Tree->RootWidget)
-		{
-			DumpWidget(Tree->RootWidget, 1, Out, Queue);
-		}
-		if (const UUserWidget* Default = Cast<UUserWidget>(Class->GetDefaultObject()))
-		{
-			DumpObjectDiff(Default, TEXT("  cdo"), Out);
-		}
 	}
 
 	// AA-084: every window of the tool and the game's popups it uses, as the player sees them, for the comparison with the game's own
@@ -6729,7 +6606,7 @@ namespace
 			{
 				AFGBuildable* Building = S->Inside.IsValidIndex(Index) ? S->Inside[Index].Get() : nullptr;
 				AFGHUD* HUD = Self.GetPlayer() ? Cast<AFGHUD>(Self.GetPlayer()->GetHUD()) : nullptr;
-				// mInteractWidgetSoftClass is protected: read through reflection, as UIProbe does
+				// mInteractWidgetSoftClass is protected: read through reflection
 				const FSoftClassProperty* Soft = Building ? FindFProperty<FSoftClassProperty>(Building->GetClass(), TEXT("mInteractWidgetSoftClass")) : nullptr;
 				const TSubclassOf<UFGInteractWidget> Class = Soft ? Cast<UClass>(Soft->GetPropertyValue_InContainer(Building).LoadSynchronous()) : nullptr;
 				Self.Check(HUD && Class, FString::Printf(TEXT("game window of %s: %s"), *GetNameSafe(Building), *GetNameSafe(Class)));
@@ -6804,71 +6681,6 @@ namespace
 		AddOnWindow(R, TEXT("Widget_MessageOk"), [](FRun& Self, UUserWidget* Window) {});
 		Shot(TEXT("message"));
 		AddResultWindow(R, S);
-	}
-
-	void AddUIProbe(FRun& R)
-	{
-		R.Steps.Add([](FRun& Self)
-		{
-			static const TCHAR* Paths[] = {
-				TEXT("/Game/FactoryGame/Interface/UI/Widget_Window_DarkMode.Widget_Window_DarkMode_C"),
-				TEXT("/Game/FactoryGame/Interface/UI/InGame/Widget_Window_ContentBackground_DarkMode.Widget_Window_ContentBackground_DarkMode_C"),
-				TEXT("/Game/FactoryGame/Interface/UI/InGame/-Shared/Widget_StandardButton.Widget_StandardButton_C"),
-				TEXT("/Game/FactoryGame/Interface/UI/InGame/-Shared/Widget_ListButton.Widget_ListButton_C"),
-				TEXT("/Game/FactoryGame/Interface/UI/BigMenu/Widget_Recipe_ListButton.Widget_Recipe_ListButton_C"),
-				TEXT("/Game/FactoryGame/Interface/UI/InGame/Widget_Popup.Widget_Popup_C"),
-				TEXT("/Game/FactoryGame/Interface/UI/InGame/Widget_PopupDefaultText.Widget_PopupDefaultText_C"),
-				TEXT("/Game/FactoryGame/Interface/UI/InGame/Widget_PopupSplitStack.Widget_PopupSplitStack_C"),
-				TEXT("/Game/FactoryGame/Interface/UI/InGame/Widget_StackSplitSlider.Widget_StackSplitSlider_C"),
-				TEXT("/Game/FactoryGame/Interface/UI/Menu/Options/BPW_OptionsCheckbox.BPW_OptionsCheckbox_C"),
-				TEXT("/Game/FactoryGame/Interface/UI/Menu/Options/BPW_OptionsSlider.BPW_OptionsSlider_C"),
-				TEXT("/Game/FactoryGame/Interface/UI/InGame/-Shared/ComboBox/BPW_ComboboxSearch.BPW_ComboboxSearch_C"),
-				TEXT("/Game/FactoryGame/Interface/UI/InGame/-Shared/InputTextWarning/BPW_InputTextWarning.BPW_InputTextWarning_C"),
-				TEXT("/Game/FactoryGame/Interface/UI/InGame/-Shared/Widget_Scrollbox.Widget_Scrollbox_C"),
-				TEXT("/Game/FactoryGame/Interface/BPW_ToggleButton.BPW_ToggleButton_C"),
-				TEXT("/Game/FactoryGame/-Shared/Blueprint/Widget_ButtonHintBar.Widget_ButtonHintBar_C"),
-				TEXT("/Game/FactoryGame/-Shared/Blueprint/Widget_ButtonHint.Widget_ButtonHint_C"),
-				TEXT("/Game/FactoryGame/Interface/UI/InGame/Onboarding/BPW_OnboardingHint.BPW_OnboardingHint_C"),
-			};
-			TArray<UClass*> Todo;
-			for (const TCHAR* Path : Paths)
-			{
-				UClass* Class = LoadClass<UUserWidget>(nullptr, Path);
-				Self.Check(Class != nullptr, FString::Printf(TEXT("loaded %s"), Path));
-				if (Class)
-				{
-					Todo.Add(Class);
-				}
-			}
-			// The Constructor's window: which widgets the game's recipe selection is made of
-			UClass* Constructor = LoadClass<AFGBuildable>(nullptr, TEXT("/Game/FactoryGame/Buildable/Factory/ConstructorMk1/Build_ConstructorMk1.Build_ConstructorMk1_C"));
-			FSoftClassProperty* Soft = Constructor ? FindFProperty<FSoftClassProperty>(Constructor, TEXT("mInteractWidgetSoftClass")) : nullptr;
-			UClass* Window = Soft ? Cast<UClass>(Soft->GetPropertyValue_InContainer(Constructor->GetDefaultObject()).LoadSynchronous()) : nullptr;
-			Self.Check(Window != nullptr, FString::Printf(TEXT("Constructor window %s"), *GetPathNameSafe(Window)));
-			if (Window)
-			{
-				Todo.Add(Window);
-			}
-			TArray<FString> Out;
-			TSet<UClass*> Done;
-			for (int32 Index = 0; Index < Todo.Num() && Done.Num() < 80; ++Index)
-			{
-				if (Done.Contains(Todo[Index]))
-				{
-					continue;
-				}
-				Done.Add(Todo[Index]);
-				TSet<UClass*> Queue;
-				DumpWidgetClass(Todo[Index], Out, Queue);
-				for (UClass* Nested : Queue)
-				{
-					Todo.AddUnique(Nested);
-				}
-			}
-			const FString File = FPaths::ProjectSavedDir() / TEXT("AreaActionsUIProbe.txt");
-			Self.Check(FFileHelper::SaveStringArrayToFile(Out, *File), FString::Printf(TEXT("%d classes, %d lines written to %s"), Done.Num(), Out.Num(), *File));
-			return EStep::Next;
-		});
 	}
 
 	// AA-092 (1): "No Build Cost": the window says the cost does not come back and has OK and Cancel only; Cancel leaves the world, OK
@@ -6998,142 +6810,7 @@ namespace
 		AddCheckRefundCrate(R, S, D);
 	}
 
-	// AA-074: a square of 4 corners clicked as the player does, seen from the player; screenshots as the tool draws it, with the walls
-	// made thin and with the corner cylinders hidden, to tell which indicator draws the "X" at the corners
-	void AddCornersView(FRun& R)
-	{
-		AddEquipTool(R);
-		TSharedRef<TArray<FVector>> Targets = MakeShared<TArray<FVector>>();
-		R.Steps.Add([Targets](FRun& Self)
-		{
-			APawn* Pawn = Self.GetPlayer()->GetPawn();
-			const FVector Center = Pawn->GetActorLocation() + Pawn->GetActorForwardVector() * 1500.0;
-			for (int32 Index = 0; Index < 4; ++Index)
-			{
-				const FVector Point = Center + FRotator(0, 45.0 + Index * 90.0, 0).RotateVector(FVector(700, 0, 0));
-				FVector Ground;
-				if (!GroundBelow(Self.GetWorld(), Point, Ground))
-				{
-					Self.Check(false, FString::Printf(TEXT("ground below %s"), *Point.ToCompactString()));
-					return EStep::Next;
-				}
-				Targets->Add(Ground);
-			}
-			Self.Check(SelectState(GetTool(Self), TEXT("NewEnumerator1")), TEXT("corner mode set"));
-			return EStep::Next;
-		});
-		for (int32 Index = 0; Index < 4; ++Index)
-		{
-			R.Steps.Add([Targets, Index](FRun& Self)
-			{
-				if (Targets->IsValidIndex(Index))
-				{
-					LookAt(Self, (*Targets)[Index]);
-				}
-				return EStep::Next;
-			});
-			R.Steps.Add(WaitFrames(3));
-			R.Steps.Add([](FRun& Self)
-			{
-				PressKey(Self, EKeys::LeftMouseButton);
-				return EStep::Next;
-			});
-			R.Steps.Add(WaitFrames(3));
-		}
-		R.Steps.Add([Targets](FRun& Self)
-		{
-			Self.Check(ArrayNum(GetTool(Self), TEXT("CornerLocations")) == 4, FString::Printf(TEXT("corners %d (want 4)"), ArrayNum(GetTool(Self), TEXT("CornerLocations"))));
-			FVector Middle = FVector::ZeroVector;
-			for (const FVector& Point : *Targets)
-			{
-				Middle += Point / Targets->Num();
-			}
-			LookAt(Self, Middle);
-			for (const TCHAR* Name : { TEXT("CornerIndicators"), TEXT("AreaWalls") })
-			{
-				if (FArrayProperty* Property = FindFProperty<FArrayProperty>(GetTool(Self)->GetClass(), Name))
-				{
-					FScriptArrayHelper Array(Property, Property->ContainerPtrToValuePtr<void>(GetTool(Self)));
-					for (int32 Index = 0; Index < Array.Num(); ++Index)
-					{
-						const AActor* Actor = Cast<AActor>(CastField<FObjectPropertyBase>(Property->Inner)->GetObjectPropertyValue(Array.GetRawPtr(Index)));
-						Self.Step(FString::Printf(TEXT("%s %d: %s at %s, scale %s"), Name, Index, *GetNameSafe(Actor), Actor ? *Actor->GetActorLocation().ToCompactString() : TEXT("-"),
-							Actor ? *Actor->GetActorScale3D().ToCompactString() : TEXT("-")));
-					}
-				}
-			}
-			return EStep::Next;
-		});
-		auto Shot = [](const FString& Name)
-		{
-			return [Name](FRun& Self)
-			{
-				const FString File = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Screenshots"), FString::Printf(TEXT("AATest_%s.png"), *Name));
-				FScreenshotRequest::RequestScreenshot(File, false, false);
-				Self.Step(FString::Printf(TEXT("screenshot %s"), *File));
-				return EStep::Next;
-			};
-		};
-		auto ForEachIndicator = [](FRun& Self, const TCHAR* Name, TFunctionRef<void(AActor*)> Fn)
-		{
-			if (FArrayProperty* Property = FindFProperty<FArrayProperty>(GetTool(Self)->GetClass(), Name))
-			{
-				FScriptArrayHelper Array(Property, Property->ContainerPtrToValuePtr<void>(GetTool(Self)));
-				for (int32 Index = 0; Index < Array.Num(); ++Index)
-				{
-					if (AActor* Actor = Cast<AActor>(CastField<FObjectPropertyBase>(Property->Inner)->GetObjectPropertyValue(Array.GetRawPtr(Index))))
-					{
-						Fn(Actor);
-					}
-				}
-			}
-		};
-		auto SetWalls = [ForEachIndicator](FRun& Self, double Thickness)
-		{
-			ForEachIndicator(Self, TEXT("AreaWalls"), [Thickness](AActor* Wall) { FVector Scale = Wall->GetActorScale3D(); Scale.Y = Thickness; Wall->SetActorScale3D(Scale); });
-		};
-		auto ShowCorners = [ForEachIndicator](FRun& Self, bool bShow)
-		{
-			ForEachIndicator(Self, TEXT("CornerIndicators"), [bShow](AActor* Corner) { Corner->SetActorHiddenInGame(!bShow); });
-		};
-		// Two places: above the area's middle looking down at the first corner, and on the ground inside the area looking at it
-		for (int32 View = 0; View < 2; ++View)
-		{
-			R.Steps.Add([Targets, View](FRun& Self)
-			{
-				ACharacter* Character = GetCharacter(Self);
-				FVector Middle = FVector::ZeroVector;
-				for (const FVector& Point : *Targets)
-				{
-					Middle += Point / Targets->Num();
-				}
-				AAreaActionsEquipment::ApplyFlying(Character, true);
-				const FVector From = View == 0 ? Middle + FVector(0, 0, 1200) : Middle + ((*Targets)[2] - Middle) * 0.5 + FVector(0, 0, 150);
-				Character->SetActorLocation(From, false, nullptr, ETeleportType::TeleportPhysics);
-				Self.Step(FString::Printf(TEXT("view %d from %s"), View, *From.ToCompactString()));
-				return EStep::Next;
-			});
-			R.Steps.Add(WaitFrames(20));
-			R.Steps.Add([Targets](FRun& Self) { LookAt(Self, (*Targets)[0]); return EStep::Next; });
-			const FString Prefix = FString::Printf(TEXT("Corners_v%d_"), View);
-			R.Steps.Add(WaitFrames(30));
-			R.Steps.Add(Shot(Prefix + TEXT("1_asis")));
-			R.Steps.Add(WaitFrames(20));
-			R.Steps.Add([SetWalls](FRun& Self) { SetWalls(Self, 0.05); return EStep::Next; });
-			R.Steps.Add(WaitFrames(30));
-			R.Steps.Add(Shot(Prefix + TEXT("2_thinwalls")));
-			R.Steps.Add(WaitFrames(20));
-			R.Steps.Add([SetWalls, ShowCorners](FRun& Self) { SetWalls(Self, 1.0); ShowCorners(Self, false); return EStep::Next; });
-			R.Steps.Add(WaitFrames(30));
-			R.Steps.Add(Shot(Prefix + TEXT("3_nocorners")));
-			R.Steps.Add(WaitFrames(20));
-			R.Steps.Add([ShowCorners](FRun& Self) { ShowCorners(Self, true); return EStep::Next; });
-		}
-		R.Steps.Add([](FRun& Self) { AAreaActionsEquipment::ApplyFlying(GetCharacter(Self), false); return EStep::Next; });
-		R.Steps.Add(WaitFrames(30));
-	}
-
-	// AA-091 (1), (3): the classes PreviewBoxProbe found without meshes on their class default (a ladder and foundation passthroughs build
+	// AA-091 (1), (3): the classes without meshes on their class default (a ladder and foundation passthroughs build
 	// their meshes when they are placed), placed for real; with AreaActions.PreviewHolograms 0 every copy is drawn by the preview itself.
 	// Placed, they have no meshes the preview finds and no box either, so the preview opens without drawing them
 	void AddPreviewBox(FRun& R)
@@ -7179,7 +6856,7 @@ namespace
 		R.Steps.Add(WaitFrames(10));
 		R.Steps.Add([Boxed](FRun& Self)
 		{
-			// AA-091 (3): no game class reaches the box branch (no meshes and no box, PreviewBoxProbe), so the branch is gone
+			// AA-091 (3): no game class reaches the box branch (no meshes and no box), so the branch is gone
 			int32 Batches = 0;
 			int32 Previews = 0;
 			for (TActorIterator<AAreaActionsPreview> It(Self.GetWorld()); It; ++It)
@@ -7521,7 +7198,22 @@ namespace
 			}
 			State->Actors = ActorCount(Self.GetWorld());
 			State->Lightweights = LightweightCount(Self.GetWorld());
-			Self.Check(S->Inside.Num() == 2 && InArea > 2, FString::Printf(TEXT("the HUB stands with its own parts: %d building actors in the area, %d of them parts of another"), InArea, Parts));
+			// AA-117: a client's game finds the host's HUB and Space Elevator, it does not build its own
+			Self.Check(S->Inside.Num() == 2 && InArea == 5, FString::Printf(TEXT("the HUB stands with its own parts: %d building actors in the area (want 5), %d of them parts of another"),
+				InArea, Parts));
+			// AA-113 (M3): the tool has a box for the HUB's terminal, its own clearance or its class's bounds
+			for (TActorIterator<AFGBuildableTradingPost> It(Self.GetWorld()); It; ++It)
+			{
+				const AFGBuildable* Terminal = It->mHubTerminal.Get();
+				if (!Terminal || !S->Area.Contains(It->GetActorLocation()))
+				{
+					continue;
+				}
+				FBox Box;
+				const bool bBox = AAreaActionsEquipment::GetLocalBox(Terminal, Box);
+				Self.Check(bBox, FString::Printf(TEXT("the HUB's terminal %s: box %s, own clearance box %s"), *Terminal->GetClass()->GetName(), bBox ? *Box.ToString() : TEXT("none"),
+					Terminal->GetCombinedClearanceBox().IsValid ? TEXT("yes") : TEXT("no")));
+			}
 			// What this game's own collection makes of them (a client plans its preview from it): nothing to copy
 			TArray<AreaActionsBuildings::FSnapshot> Found;
 			AreaActionsBuildings::CollectAll(Self.GetWorld(), S->Area, Found);
@@ -7540,6 +7232,78 @@ namespace
 				TEXT("nothing built: actors %d (were %d), lightweights %d (were %d)"), ActorCount(Self.GetWorld()), State->Actors, LightweightCount(Self.GetWorld()), State->Lightweights));
 			return EStep::Next;
 		});
+	}
+
+	// AA-113 (M2): a Blueprint Designer makes its own storage; its copy gets that one only, not a second from the copied storage, also
+	// after a save and a load
+	void AddCopyBlueprintDesigner(FRun& R)
+	{
+		FSceneRef S = MakeShared<FScene>();
+		// The designers and the storages of the designer's storage class around the scene and its copy 100 m along X, with their iron plates
+		const auto Count = [S](FRun& Self, int32& Designers, int32& Storages, int32& Plates)
+		{
+			Designers = Storages = Plates = 0;
+			const FBox Near(S->Center - FVector(5000.0, 5000.0, 5000.0), S->Center + FVector(15000.0, 5000.0, 5000.0));
+			static const FObjectPropertyBase* Property = FindFProperty<FObjectPropertyBase>(AFGBuildableBlueprintDesigner::StaticClass(), TEXT("mStorage"));
+			UClass* StorageClass = nullptr;
+			for (TActorIterator<AFGBuildableBlueprintDesigner> It(Self.GetWorld()); It; ++It)
+			{
+				if (Near.IsInsideOrOn(It->GetActorLocation()))
+				{
+					++Designers;
+					const UObject* Storage = Property ? Property->GetObjectPropertyValue_InContainer(*It) : nullptr;
+					StorageClass = Storage ? Storage->GetClass() : StorageClass;
+				}
+			}
+			for (TActorIterator<AFGBuildableStorage> It(Self.GetWorld()); StorageClass && It; ++It)
+			{
+				if (It->GetClass() == StorageClass && Near.IsInsideOrOn(It->GetActorLocation()))
+				{
+					++Storages;
+					Plates += It->GetStorageInventory()->GetNumItems(Item(Asset::IronPlateItem));
+				}
+			}
+		};
+		AddScene(R, S, 4000.0, [](FRun& Self, FScene& Scene)
+		{
+			if (AFGBuildable* Designer = SpawnGameBuildable(Self, TEXT("Build_BlueprintDesigner"), TEXT("Recipe_BlueprintDesigner"), Ground(Self, Scene.Center)))
+			{
+				Scene.Inside.Add(Designer);
+			}
+		});
+		R.Steps.Add(WaitFrames(60));
+		AddHost(R, [S, Count](FRun& Self)
+		{
+			AFGBuildableBlueprintDesigner* Designer = S->Inside.IsEmpty() ? nullptr : Cast<AFGBuildableBlueprintDesigner>(S->Inside[0].Get());
+			UFGInventoryComponent* Inventory = Designer ? Designer->GetStorageInventory() : nullptr;
+			if (Inventory)
+			{
+				Inventory->AddStack(FInventoryStack(20, Item(Asset::IronPlateItem)), true);
+			}
+			int32 Designers = 0, Storages = 0, Plates = 0;
+			Count(Self, Designers, Storages, Plates);
+			Self.Check(Designers == 1 && Storages == 1 && Plates == 20, FString::Printf(TEXT("before: designers %d, their storages %d, iron plates in them %d (want 1, 1, 20)"), Designers, Storages, Plates));
+			return EStep::Next;
+		});
+		AddOpenAction(R, TEXT("Copy"));
+		AddCopyWindow(R, FVector(100, 0, 0), 0.0, false);
+		AddResultWindow(R, S);
+		R.Steps.Add(WaitFrames(60));
+		const auto AddCheck = [&R, S, Count](const TCHAR* When)
+		{
+			AddHost(R, [S, Count, When](FRun& Self)
+			{
+				int32 Designers = 0, Storages = 0, Plates = 0;
+				Count(Self, Designers, Storages, Plates);
+				Self.Check(Designers == 2 && Storages == 2 && Plates == 20, FString::Printf(TEXT("%s: designers %d, their storages %d, iron plates in them %d (want 2, 2, 20; result '%s')"), When,
+					Designers, Storages, Plates, *S->Message));
+				return EStep::Next;
+			});
+		};
+		AddCheck(TEXT("after the copy"));
+		AddSaveAndLoad(R, TEXT("AATest_CopyDesigner"));
+		AddCheck(TEXT("after a save and a load"));
+		AddDeleteSave(R, TEXT("AATest_CopyDesigner"));
 	}
 
 	// A Fill preview over an area with nothing to copy (a conveyor pole alone) plans nothing whatever the counts say: the game must not stall
@@ -7562,9 +7326,9 @@ namespace
 		AddOpenAction(R, TEXT("Fill"));
 		AddFillWindow(R, FVector(1, 1, 0), FIntVector(1000000, 1000000, 1000000), FVector2D(0, 0), false, TEXT("PreviewButton"));
 		R.Steps.Add(WaitFrames(10));
+		R.Steps.Add(StopMeasuring());
 		R.Steps.Add([](FRun& Self)
 		{
-			Self.bMeasureFrames = false;
 			Self.Check(Self.MaxFrameMs <= 200.0 && AAreaActionsPreview::LiveGhosts == 0, FString::Printf(TEXT("preview of 1,000,000 x 1,000,000 x 1,000,000 over nothing to copy: longest frame %.1f ms, ghosts %d"),
 				Self.MaxFrameMs, AAreaActionsPreview::LiveGhosts));
 			return EStep::Next;
@@ -7769,9 +7533,9 @@ namespace
 			return EStep::Next;
 		});
 		R.Steps.Add(WaitSeconds(10.0));
+		R.Steps.Add(StopMeasuring());
 		R.Steps.Add([](FRun& Self)
 		{
-			Self.bMeasureFrames = false;
 			Self.Step(FString::Printf(TEXT("longest frame in 10 s before any action: %.1f ms"), Self.MaxFrameMs));
 			return EStep::Next;
 		});
@@ -7811,6 +7575,26 @@ namespace
 					State->Seconds, ActorCount(Self.GetWorld()), LightweightCount(Self.GetWorld()), NewCrates(Self, *S).Num()));
 				Self.Check(S->Message.Contains(Want), FString::Printf(TEXT("%s result '%s' has '%s'"), Action, *S->Message, Want));
 				Self.Check(Self.MaxFrameMs <= 200.0, FString::Printf(TEXT("%s: longest frame during the job %.1f ms (W5: 200)"), Action, Self.MaxFrameMs));
+				// AA-115: the crates hold what the result says went into them, item for item (MassDismantle takes ClearInventories' crates in
+				// too, their contents come back in its own)
+				int64 InCrates = 0;
+				for (AFGCrate* Crate : NewCrates(Self, *S))
+				{
+					TArray<FInventoryStack> Stacks;
+					Crate->GetInventory()->GetInventoryStacks(Stacks);
+					for (const FInventoryStack& Stack : Stacks)
+					{
+						InCrates += Stack.NumItems;
+					}
+				}
+				int32 Last = INDEX_NONE;
+				for (const TPair<int32, FAreaActionsResult>& Entry : S->Results)
+				{
+					Last = FMath::Max(Last, Entry.Key);
+				}
+				const FAreaActionsResult* Result = S->Results.Find(Last);
+				Self.Check(Result && InCrates == Result->Items && Result->Lost == 0, FString::Printf(TEXT("%s: items in the new crates %lld, the result's %d, lost %d"), Action, InCrates,
+					Result ? Result->Items : -1, Result ? Result->Lost : -1));
 				return EStep::Next;
 			});
 		};
@@ -7821,30 +7605,81 @@ namespace
 		AddAction(TEXT("MassDismantle"), TEXT("YesButton"), TEXT("Dismantled"));
 	}
 
-	// Not a gate scenario, a measurement: Copy opened over a whole big save collects every building in one frame of the player's game
+	// AA-105: Copy and Fill opened over a whole big save gather its buildings over many frames, each slice of the mod's within 50 ms, and
+	// open their window within 10 s; a preview of more copies than one request may build says so without reading the save's buildings
 	void AddBigSaveCopyOpen(FRun& R)
 	{
 		FSceneRef S = MakeShared<FScene>();
 		TSharedRef<double> Clicked = MakeShared<double>(0.0);
 		AddWholeMap(R, S);
+		const auto AddOpen = [&R, Clicked](const TCHAR* Action)
+		{
+			R.Steps.Add([Clicked](FRun& Self)
+			{
+				*Clicked = 0.0;
+				Self.MaxFrameMs = 0.0;
+				Self.bMeasureFrames = true;
+				return EStep::Next;
+			});
+			AddOpenAction(R, Action);
+			R.Steps.Add([Clicked, Action](FRun& Self)
+			{
+				*Clicked = *Clicked > 0.0 ? *Clicked : Self.Now();
+				UUserWidget* Window = TopWindow(Self);
+				if (!IsWindow(Window, FString::Printf(TEXT("Widget_%s"), Action).GetCharArray().GetData()) || !IsShown(Window))
+				{
+					return EStep::Wait;
+				}
+				Self.bMeasureFrames = false;
+				const AAreaActionBase* Shell = Cast<AAreaActionBase>(ActiveAction(Self));
+				const UAreaActionPlaceCopies* Place = Shell ? Cast<UAreaActionPlaceCopies>(Shell->GetAction()) : nullptr;
+				const double Seconds = Self.Now() - *Clicked;
+				Self.Check(Place && Place->GetGatherMaxMs() <= 50.0 && Place->GetOpenMs() <= 50.0 && Seconds <= 10.0, FString::Printf(
+					TEXT("%s over the whole save: window after %.1f s (10), the mod's longest slice gathering %.2f ms, opening the window %.2f ms (50); longest frame %.1f ms"), Action,
+					Seconds, Place ? Place->GetGatherMaxMs() : -1.0, Place ? Place->GetOpenMs() : -1.0, Self.MaxFrameMs));
+				return EStep::Next;
+			});
+		};
+		AddOpen(TEXT("Copy"));
 		R.Steps.Add([](FRun& Self)
 		{
-			Self.MaxFrameMs = 0.0;
-			Self.bMeasureFrames = true;
-			Self.StepTimeoutSec = 1800.0;
+			const AAreaActionBase* Shell = Cast<AAreaActionBase>(ActiveAction(Self));
+			UAreaActionCopy* Copy = Shell ? Cast<UAreaActionCopy>(Shell->GetAction()) : nullptr;
+			if (!Copy)
+			{
+				Self.Check(false, TEXT("no Copy action for the preview"));
+				return EStep::Next;
+			}
+			const double Start = FPlatformTime::Seconds();
+			Copy->PreviewClicked(FVector(0.0, 0.0, 100000.0), FRotator::ZeroRotator);
+			const double Ms = (FPlatformTime::Seconds() - Start) * 1000.0;
+			Self.Check(Ms <= 50.0 && AAreaActionsPreview::LiveGhosts == 0, FString::Printf(TEXT("Preview of Copy over the whole save: %.2f ms (50), ghosts %d"), Ms, AAreaActionsPreview::LiveGhosts));
 			return EStep::Next;
 		});
-		AddOpenAction(R, TEXT("Copy"));
-		R.Steps.Add([Clicked](FRun& Self)
+		R.Steps.Add(WaitFrames(5));
+		R.Steps.Add([](FRun& Self)
 		{
-			*Clicked = *Clicked > 0.0 ? *Clicked : Self.Now();
-			UUserWidget* Window = TopWindow(Self);
-			if (!Window || !IsShown(Window))
-			{
-				return EStep::Wait;
-			}
-			Self.bMeasureFrames = false;
-			Self.Check(true, FString::Printf(TEXT("Copy over the whole save: window %s after %.1f s, longest frame %.1f ms"), *Window->GetClass()->GetName(), Self.Now() - *Clicked, Self.MaxFrameMs));
+			UFGPopupWidget* Popup = ShownPopup(Self);
+			const FString Body = PopupBody(Popup);
+			Self.Check(Body.Contains(TEXT("at most")), FString::Printf(TEXT("preview message '%s'"), *Body));
+			Self.Check(Popup && PressButton(Popup, TEXT("OkButton")), TEXT("preview message closed"));
+			return EStep::Next;
+		});
+		R.Steps.Add(WaitFrames(5));
+		AddOnWindow(R, TEXT("Widget_Copy"), [](FRun& Self, UUserWidget* Window)
+		{
+			Self.Check(CloseWithX(Self, Window), TEXT("Copy window closed with X"));
+		});
+		AddOpen(TEXT("Fill"));
+		AddOnWindow(R, TEXT("Widget_Fill"), [](FRun& Self, UUserWidget* Window)
+		{
+			Self.Check(CloseWithX(Self, Window), TEXT("Fill window closed with X"));
+		});
+		R.Steps.Add(WaitFrames(5));
+		R.Steps.Add([](FRun& Self)
+		{
+			Self.Check(!ActiveAction(Self) && AAreaActionsPreview::LiveGhosts == 0, FString::Printf(TEXT("after the windows: action %s, ghosts %d"), *GetNameSafe(ActiveAction(Self)),
+				AAreaActionsPreview::LiveGhosts));
 			return EStep::Next;
 		});
 	}
@@ -7861,10 +7696,38 @@ namespace
 			return EStep::Next;
 		});
 		R.Steps.Add(WaitSeconds(60.0));
+		R.Steps.Add(StopMeasuring());
 		R.Steps.Add([](FRun& Self)
 		{
-			Self.bMeasureFrames = false;
 			Self.Check(true, FString::Printf(TEXT("longest frame in 60 s with no action: %.1f ms"), Self.MaxFrameMs));
+			return EStep::Next;
+		});
+	}
+
+	// AA-111: the frame the result window comes in is part of the measurement; a forced long frame there shows in it
+	void AddMeasureLastFrame(FRun& R)
+	{
+		FSceneRef S = MakeShared<FScene>();
+		AddScene(R, S, 4000.0, [](FRun& Self, FScene& Scene)
+		{
+			Scene.Inside.Add(SpawnStorage(Self, Scene.Slot(0), 10, 0));
+		});
+		R.Steps.Add([](FRun& Self)
+		{
+			Self.MaxFrameMs = 0.0;
+			Self.bMeasureFrames = true;
+			return EStep::Next;
+		});
+		AddOpenAction(R, TEXT("ClearInventories"));
+		AddPress(R, TEXT("Widget_MessageYesNo"), TEXT("YesButton"));
+		AddResultWindow(R, S, [](FRun& Self)
+		{
+			FPlatformProcess::Sleep(0.3f);
+			Self.bMeasureFrames = false;
+		});
+		R.Steps.Add([](FRun& Self)
+		{
+			Self.Check(Self.MaxFrameMs >= 300.0, FString::Printf(TEXT("longest frame %.1f ms with 300 ms forced into the frame of the result (want at least 300)"), Self.MaxFrameMs));
 			return EStep::Next;
 		});
 	}
@@ -7874,6 +7737,11 @@ namespace
 		if (R.Name == TEXT("IdleFrames"))
 		{
 			AddIdleFrames(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("MeasureLastFrame"))
+		{
+			AddMeasureLastFrame(R);
 			return true;
 		}
 		if (R.Scenario == TEXT("ChoiceNotShown"))
@@ -7895,6 +7763,11 @@ namespace
 		if (R.Scenario == TEXT("CopyHub"))
 		{
 			AddCopyHub(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("CopyBlueprintDesigner"))
+		{
+			AddCopyBlueprintDesigner(R);
 			return true;
 		}
 		if (R.Scenario == TEXT("FillOnlyIgnored"))
@@ -7934,11 +7807,6 @@ namespace
 				return EStep::Next;
 			});
 			R.Steps.Add(WaitFrames(60));
-			return true;
-		}
-		if (R.Scenario == TEXT("CornersView"))
-		{
-			AddCornersView(R);
 			return true;
 		}
 		if (R.Scenario == TEXT("PreviewBox"))
@@ -7991,16 +7859,6 @@ namespace
 		if (R.Scenario == TEXT("WindowShots"))
 		{
 			AddWindowShots(R);
-			return true;
-		}
-		if (R.Scenario == TEXT("UIProbe"))
-		{
-			AddUIProbe(R);
-			return true;
-		}
-		if (R.Scenario == TEXT("PreviewBoxProbe"))
-		{
-			AddPreviewBoxProbe(R);
 			return true;
 		}
 		if (R.Scenario == TEXT("DismantleNoCostWindow"))
@@ -8170,6 +8028,30 @@ namespace
 		if (R.Scenario == TEXT("FillGrid"))
 		{
 			AddFillGrid(R, false);
+			return true;
+		}
+		if (R.Scenario == TEXT("FillGridFocusLost"))
+		{
+			// AA-114: the desktop takes the focus first, as when someone works on the computer during a run
+			R.Steps.Add([](FRun& Self)
+			{
+#if PLATFORM_WINDOWS
+				const bool bTaken = ::SetForegroundWindow(::GetShellWindow()) != 0;
+#else
+				const bool bTaken = false;
+#endif
+				Self.Check(bTaken, TEXT("the desktop took the focus"));
+				return EStep::Next;
+			});
+			R.Steps.Add(WaitFrames(30));
+			AddFillGrid(R, false);
+			R.Steps.Add([](FRun& Self)
+			{
+				const AFGPlayerController* Player = Cast<AFGPlayerController>(Self.GetPlayer());
+				Self.Check(FocusLossesKept > 0 && Player && !Player->IsPauseMenuOpen(), FString::Printf(TEXT("focus losses kept from the game %d (want 1 or more), pause menu %s"),
+					FocusLossesKept, Player && Player->IsPauseMenuOpen() ? TEXT("open") : TEXT("closed")));
+				return EStep::Next;
+			});
 			return true;
 		}
 		if (R.Scenario == TEXT("FillNegative"))
@@ -8435,8 +8317,9 @@ namespace
 			return false;
 		}
 		FRun& R = *Run;
-		if (R.bMeasureFrames)
+		if (R.bMeasureFrames || R.bMeasureLastFrame)
 		{
+			R.bMeasureLastFrame = false;
 			R.MaxFrameMs = FMath::Max(R.MaxFrameMs, FApp::GetDeltaTime() * 1000.0);
 			if (FApp::GetDeltaTime() > 0.1)
 			{
@@ -8505,6 +8388,7 @@ namespace
 		}
 		while (R.Index < R.Steps.Num())
 		{
+			const bool bWasMeasuring = R.bMeasureFrames;
 			if (R.Steps[R.Index](R) == EStep::Wait)
 			{
 				if (R.Now() - R.StepStarted > R.StepTimeoutSec)
@@ -8517,6 +8401,11 @@ namespace
 			}
 			++R.Index;
 			R.StepStarted = R.Now();
+			if (bWasMeasuring && !R.bMeasureFrames)
+			{
+				R.bMeasureLastFrame = true;
+				return true;
+			}
 		}
 		Finish(R);
 		return false;
@@ -8773,6 +8662,31 @@ namespace
 	FJoinListener JoinListener;
 }
 #endif
+
+void FAreaActionsTests::KeepFocusFromCommandLine()
+{
+#if !WITH_EDITOR
+	FString Name;
+	if (!FParse::Value(FCommandLine::Get(), TEXT("AATest="), Name) || IsRunningDedicatedServer())
+	{
+		return;
+	}
+	// AA-114: someone working on the computer during a run took the focus, and the game opened its pause menu over the scenario
+	SUBSCRIBE_METHOD_VIRTUAL(UFGGameViewportClient::LostFocus, GetMutableDefault<UFGGameViewportClient>(), [](auto& Scope, UFGGameViewportClient* Self, FViewport* Viewport)
+	{
+		UE_LOG(LogAreaActionsCpp, Display, TEXT("AATEST focus lost: kept from the game in the test mode"));
+		++FocusLossesKept;
+		Scope.Cancel();
+	});
+	SUBSCRIBE_METHOD_VIRTUAL(UFGGameViewportClient::Deactivated, GetMutableDefault<UFGGameViewportClient>(),
+		[](auto& Scope, UFGGameViewportClient* Self, FViewport* Viewport, const FWindowActivateEvent& Event)
+	{
+		UE_LOG(LogAreaActionsCpp, Display, TEXT("AATEST window deactivated: kept from the game in the test mode"));
+		++FocusLossesKept;
+		Scope.Cancel();
+	});
+#endif
+}
 
 void FAreaActionsTests::JoinFromCommandLine()
 {

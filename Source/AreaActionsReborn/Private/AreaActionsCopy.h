@@ -62,6 +62,9 @@ public:
 	UUserWidget* GetWindow() const { return Window; }
 	const AAreaActionsPreview* GetPreview() const { return Preview; }
 	const AreaActionsBuildings::FFrame& GetFrame() const { return Frame; }
+	// The longest frame slice of gathering the area's buildings and the time the window took to open (ms)
+	double GetGatherMaxMs() const { return GatherMaxMs; }
+	double GetOpenMs() const { return OpenMs; }
 	// The copies the preview shows for this placement (the same plan as the server's, also without the copies onto equal buildings)
 	void PlanCopies(const FAreaActionsPlacement& Placement, TArray<AreaActionsBuildings::FPlanned>& Out) const;
 	void ShowPreview(const FAreaActionsPlacement& Placement);
@@ -71,14 +74,14 @@ protected:
 	virtual bool IsFill() const { return false; }
 	// The window's own events; true when they are bound
 	virtual bool BindWindow() { return false; }
+	// The window is open and bound
+	virtual void Opened() {}
 	// The window again after a pick in the world, with the mouse for the window
 	void ShowWindow();
 	bool GetWindowFlag(const TCHAR* Name) const;
 	void SetWindowFlag(const TCHAR* Name, bool bValue);
 	// Calls a function of the window by name with parameters set by name; false when it has not got them
 	bool CallWindow(FName Function, TFunctionRef<bool(UFunction*, uint8*)> SetParams, TFunctionRef<void(UFunction*, const uint8*)> ReadParams);
-	// The tool's ActionsSettings subsystem actor, which keeps "Use build cost" and the container distance between actions
-	AActor* GetSettings() const;
 	// The player's settings file into that actor (Send writes them back)
 	void LoadSettings() const;
 
@@ -87,6 +90,19 @@ protected:
 
 	UPROPERTY(Transient)
 	TObjectPtr<UUserWidget> Window;
+
+private:
+	// The area's buildings and their frame, a slice a frame; then the window opens a frame later
+	void Gather();
+	void Open();
+
+	AreaActionsBuildings::FCollector Collector;
+	AreaActionsBuildings::FFrameBuilder FrameBuilder;
+	bool bCollected = false;
+	double GatherStarted = 0.0;
+	double GatherMaxMs = 0.0;
+	double OpenMs = 0.0;
+	int32 GatherFrames = 0;
 	UPROPERTY(Transient)
 	TObjectPtr<AAreaActionsPreview> Preview;
 };
@@ -127,7 +143,6 @@ class AREAACTIONSREBORN_API UAreaActionFill : public UAreaActionPlaceCopies
 	GENERATED_BODY()
 
 public:
-	virtual void Start() override;
 	virtual void OnClick(bool bRight) override;
 
 	// Widget_Fill's OkClicked(Border, Amount, Ramp, UseCost), Preview(Border, Amount, Ramp) and UpdateIndicatorRamp(); Border and Ramp in cm
@@ -143,6 +158,7 @@ public:
 protected:
 	virtual bool IsFill() const override { return true; }
 	virtual bool BindWindow() override;
+	virtual void Opened() override;
 
 private:
 	// Widget_Fill.GetData(); false when the window has not got it

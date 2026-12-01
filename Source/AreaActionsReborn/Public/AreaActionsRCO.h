@@ -47,11 +47,11 @@ public:
 	UFUNCTION(Server, Reliable)
 	void ServerDismantle(int32 RequestId, const FAreaActionsArea& Area, EAreaActionsDismantleRefund Refund);
 
-	// Flying on or off for the player's character (AA-060); on only with the tool in hand. The client switches its own character at once,
+	// Flying on or off for the player's character; on only with the tool in hand. The client switches its own character at once,
 	// the server's copy here, so the server takes the moves the client sends
 	UFUNCTION(Server, Reliable)
 	void ServerSetFlying(bool bFly);
-	// A refused ServerSetFlying sends the server's state back, so a client that switched itself already walks again (AA-101)
+	// A refused ServerSetFlying sends the server's state back, so a client that switched itself already walks again
 	UFUNCTION(Client, Reliable)
 	void ClientSetFlying(bool bFly);
 

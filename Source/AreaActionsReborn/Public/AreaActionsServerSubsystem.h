@@ -67,7 +67,7 @@ public:
 
 	// Jobs finished in this process, one per AAJOB result line (the test mode counts them)
 	static int32 FinishedJobs;
-	// Of those, the ones whose player had left, so the result went to nobody (AA-095)
+	// Of those, the ones whose player had left, so the result went to nobody
 	static int32 ResultsWithoutPlayer;
 
 protected:

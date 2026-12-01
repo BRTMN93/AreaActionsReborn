@@ -19,11 +19,38 @@ static const FName InitOnServerName(TEXT("InitOnServer"));
 static const FName ToggleFlyName(TEXT("ToggleFly"));
 static const FName WasEquippedName(TEXT("WasEquipped"));
 
+namespace
+{
+	// The tool Blueprint's area members and redraw functions, read and written by name
+	struct FToolFields
+	{
+		FArrayProperty* Corners = nullptr;
+		FDoubleProperty* MinZ = nullptr;
+		FDoubleProperty* MaxZ = nullptr;
+		UFunction* Clear = nullptr;
+		UFunction* UpdateIndicators = nullptr;
+
+		explicit FToolFields(const UClass* Class)
+		{
+			Corners = FindFProperty<FArrayProperty>(Class, TEXT("CornerLocations"));
+			const FStructProperty* Inner = Corners ? CastField<FStructProperty>(Corners->Inner) : nullptr;
+			Corners = Inner && Inner->Struct == TBaseStructure<FVector>::Get() ? Corners : nullptr;
+			MinZ = FindFProperty<FDoubleProperty>(Class, TEXT("MinZ"));
+			MaxZ = FindFProperty<FDoubleProperty>(Class, TEXT("MaxZ"));
+			Clear = Class->FindFunctionByName(TEXT("Clear"));
+			UpdateIndicators = Class->FindFunctionByName(TEXT("UpdateIndicators"));
+		}
+
+		bool HasArea() const { return Corners && MinZ && MaxZ; }
+		bool CanRedraw() const { return HasArea() && Clear && !Clear->ParmsSize && UpdateIndicators && !UpdateIndicators->ParmsSize; }
+	};
+}
+
 int32 AAreaActionsEquipment::GetFunctionCallspace(UFunction* Function, FFrame* Stack)
 {
 	if (Function && Function->GetFName() == InitOnServerName)
 	{
-		// Only the tool's own player starts an action, and only while the tool's Blueprint side runs for that player (AA-096 NEW-2: the
+		// Only the tool's own player starts an action, and only while the tool's Blueprint side runs for that player (the
 		// answer of WasEquipped, not who the instigator is at the moment of the click); a call for anybody else's tool does nothing
 		return bEquippedLocally ? FunctionCallspace::Local : FunctionCallspace::Absorbed;
 	}
@@ -137,7 +164,7 @@ void AAreaActionsEquipment::ProcessEvent(UFunction* Function, void* Parameters)
 {
 	static const FName UnEquippedName(TEXT("WasUnEquipped")), TickName(TEXT("ReceiveTick"));
 	const FName Name = Function ? Function->GetFName() : NAME_None;
-	// Only for the log lines (AA-096 NEW-3)
+	// Only for the log lines
 	auto NetMode = [this]() { return GetWorld() ? static_cast<int32>(GetWorld()->GetNetMode()) : -1; };
 	// The Blueprint's graph calls InitOnServer without ProcessEvent; one that came over the network is a client asking the server to
 	// spawn an actor of a class it names
@@ -163,7 +190,7 @@ void AAreaActionsEquipment::ProcessEvent(UFunction* Function, void* Parameters)
 		return;
 	}
 	// The Blueprint's InputKey LeftMouseButton places or deletes a corner at the end of the list, and its walls join the corners in that
-	// order: corners placed out of order around the area crossed into an X (AA-074). Crossing walls are untangled.
+	// order: corners placed out of order around the area crossed into an X. Crossing walls are untangled.
 	if (Text.StartsWith(TEXT("InpActEvt_LeftMouseButton")))
 	{
 		Super::ProcessEvent(Function, Parameters);
@@ -179,7 +206,7 @@ void AAreaActionsEquipment::ProcessEvent(UFunction* Function, void* Parameters)
 		{
 			// The game called WasEquipped before this player's character was the local one (it had no controller yet): the Blueprint's
 			// part runs now. The game's own part ran then, so the graph's call of it is skipped. Only for a WasEquipped with no
-			// WasUnEquipped after it (AA-096 NEW-1): a tool put away must not open its windows again.
+			// WasUnEquipped after it: a tool put away must not open its windows again.
 			bEquippedLocally = true;
 			bEquipPending = false;
 			UE_LOG(LogAreaActionsCpp, Log, TEXT("Tool WasEquipped: this player's, late, net mode %d"), NetMode());
@@ -239,7 +266,8 @@ bool AAreaActionsEquipment::GetLocalBox(const AFGBuildable* Buildable, FBox& Out
 	{
 		return true;
 	}
-	if (AreaActionsBuildings::ShouldIgnore(Buildable->GetClass()))
+	// The class default's bounds say nothing of a belt's or a wire's shape; the buildings skipped for being one of a kind are boxes as any
+	if (AreaActionsBuildings::ShouldIgnore(Buildable->GetClass()) && !AreaActionsBuildings::IsSingleInstance(Buildable->GetClass()))
 	{
 		return false;
 	}
@@ -267,20 +295,13 @@ bool AAreaActionsEquipment::GetLocalBox(const AFGBuildable* Buildable, FBox& Out
 void AAreaActionsEquipment::GetActorCorners(AFGBuildable* Buildable, TArray<FVector>& Corners)
 {
 	Corners.Reset();
-	FBox Box;
-	if (!GetLocalBox(Buildable, Box))
+	if (Buildable)
 	{
-		return;
-	}
-	const FTransform Transform = Buildable->GetActorTransform();
-	const FVector Center = Box.GetCenter();
-	const FVector Extent = Box.GetExtent();
-	// Gray code order, as the Blueprint's GetBoxCorners: neighbours differ in one axis, so the first four corners (the top face, +Z) go round
-	for (int32 Index = 0; Index < 8; ++Index)
-	{
-		const int32 Gray = Index ^ (Index >> 1);
-		const FVector Sign((Gray & 1) ? -1.0 : 1.0, (Gray & 2) ? -1.0 : 1.0, (Gray & 4) ? -1.0 : 1.0);
-		Corners.Add(Transform.TransformPosition(Center + Extent * Sign));
+		AreaActionsBuildings::FSnapshot Building;
+		Building.Actor = Buildable;
+		Building.Class = Buildable->GetClass();
+		Building.Transform = Buildable->GetActorTransform();
+		AreaActionsBuildings::GetCorners(Building, Corners);
 	}
 }
 
@@ -292,21 +313,19 @@ void AAreaActionsEquipment::GetAvailableActions(TArray<TSubclassOf<AAreaActionBa
 
 bool AAreaActionsEquipment::GetArea(FAreaActionsArea& Out) const
 {
-	const FArrayProperty* Corners = FindFProperty<FArrayProperty>(GetClass(), TEXT("CornerLocations"));
-	const FDoubleProperty* MinZ = FindFProperty<FDoubleProperty>(GetClass(), TEXT("MinZ"));
-	const FDoubleProperty* MaxZ = FindFProperty<FDoubleProperty>(GetClass(), TEXT("MaxZ"));
-	if (!Corners || !CastField<FStructProperty>(Corners->Inner) || CastField<FStructProperty>(Corners->Inner)->Struct != TBaseStructure<FVector>::Get() || !MinZ || !MaxZ)
+	const FToolFields Fields(GetClass());
+	if (!Fields.HasArea())
 	{
 		return false;
 	}
 	Out.Polygon.Reset();
-	for (const FVector& Corner : *Corners->ContainerPtrToValuePtr<TArray<FVector>>(this))
+	for (const FVector& Corner : *Fields.Corners->ContainerPtrToValuePtr<TArray<FVector>>(this))
 	{
 		Out.Polygon.Add(FVector2D(Corner));
 	}
 	// The Blueprint's "no limit" is its +Inf/-Inf variables; a request carries it as +/-UE_BIG_NUMBER
-	Out.MinZ = FMath::Clamp(MinZ->GetPropertyValue_InContainer(this), -UE_BIG_NUMBER, UE_BIG_NUMBER);
-	Out.MaxZ = FMath::Clamp(MaxZ->GetPropertyValue_InContainer(this), -UE_BIG_NUMBER, UE_BIG_NUMBER);
+	Out.MinZ = FMath::Clamp(Fields.MinZ->GetPropertyValue_InContainer(this), -UE_BIG_NUMBER, UE_BIG_NUMBER);
+	Out.MaxZ = FMath::Clamp(Fields.MaxZ->GetPropertyValue_InContainer(this), -UE_BIG_NUMBER, UE_BIG_NUMBER);
 	return true;
 }
 
@@ -351,13 +370,8 @@ void AAreaActionsEquipment::SelectBuilding()
 	}
 	TArray<FVector> Box;
 	AreaActionsBuildings::GetCorners(Building, Box);
-	FArrayProperty* Corners = FindFProperty<FArrayProperty>(GetClass(), TEXT("CornerLocations"));
-	FDoubleProperty* MinZ = FindFProperty<FDoubleProperty>(GetClass(), TEXT("MinZ"));
-	FDoubleProperty* MaxZ = FindFProperty<FDoubleProperty>(GetClass(), TEXT("MaxZ"));
-	UFunction* Clear = FindFunction(TEXT("Clear"));
-	UFunction* UpdateIndicators = FindFunction(TEXT("UpdateIndicators"));
-	const FStructProperty* Inner = Corners ? CastField<FStructProperty>(Corners->Inner) : nullptr;
-	if (!Inner || Inner->Struct != TBaseStructure<FVector>::Get() || !MinZ || !MaxZ || !Clear || Clear->ParmsSize || !UpdateIndicators || UpdateIndicators->ParmsSize)
+	const FToolFields Fields(GetClass());
+	if (!Fields.CanRedraw())
 	{
 		UE_LOG(LogAreaActionsCpp, Error, TEXT("%s: SelectBuilding needs CornerLocations, MinZ, MaxZ, Clear() and UpdateIndicators()"), *GetClass()->GetName());
 		return;
@@ -376,27 +390,22 @@ void AAreaActionsEquipment::SelectBuilding()
 		Low = FMath::Min(Low, Corner.Z);
 		High = FMath::Max(High, Corner.Z);
 	}
-	ProcessEvent(Clear, nullptr);
-	*Corners->ContainerPtrToValuePtr<TArray<FVector>>(this) = Flat;
-	MinZ->SetPropertyValue_InContainer(this, Low);
-	MaxZ->SetPropertyValue_InContainer(this, High);
-	ProcessEvent(UpdateIndicators, nullptr);
+	ProcessEvent(Fields.Clear, nullptr);
+	*Fields.Corners->ContainerPtrToValuePtr<TArray<FVector>>(this) = Flat;
+	Fields.MinZ->SetPropertyValue_InContainer(this, Low);
+	Fields.MaxZ->SetPropertyValue_InContainer(this, High);
+	ProcessEvent(Fields.UpdateIndicators, nullptr);
 	UE_LOG(LogAreaActionsCpp, Display, TEXT("SelectBuilding: %s, %d corners, Z %.0f..%.0f"), *GetNameSafe(Building.Class), Flat.Num(), Low, High);
 }
 
 bool AAreaActionsEquipment::OrderCorners()
 {
-	FArrayProperty* Corners = FindFProperty<FArrayProperty>(GetClass(), TEXT("CornerLocations"));
-	FDoubleProperty* MinZ = FindFProperty<FDoubleProperty>(GetClass(), TEXT("MinZ"));
-	FDoubleProperty* MaxZ = FindFProperty<FDoubleProperty>(GetClass(), TEXT("MaxZ"));
-	UFunction* Clear = FindFunction(TEXT("Clear"));
-	UFunction* UpdateIndicators = FindFunction(TEXT("UpdateIndicators"));
-	const FStructProperty* Inner = Corners ? CastField<FStructProperty>(Corners->Inner) : nullptr;
-	if (!Inner || Inner->Struct != TBaseStructure<FVector>::Get() || !MinZ || !MaxZ || !Clear || Clear->ParmsSize || !UpdateIndicators || UpdateIndicators->ParmsSize)
+	const FToolFields Fields(GetClass());
+	if (!Fields.CanRedraw())
 	{
 		return false;
 	}
-	TArray<FVector>& List = *Corners->ContainerPtrToValuePtr<TArray<FVector>>(this);
+	TArray<FVector>& List = *Fields.Corners->ContainerPtrToValuePtr<TArray<FVector>>(this);
 	if (List.Num() < 4)
 	{
 		// Three corners or fewer never cross
@@ -442,12 +451,12 @@ bool AAreaActionsEquipment::OrderCorners()
 	});
 	const int32 Count = List.Num();
 	// As SelectBuilding: the Blueprint's Clear takes the indicators and the height limits away, UpdateIndicators draws them again
-	const double Low = MinZ->GetPropertyValue_InContainer(this), High = MaxZ->GetPropertyValue_InContainer(this);
-	ProcessEvent(Clear, nullptr);
-	*Corners->ContainerPtrToValuePtr<TArray<FVector>>(this) = Ordered;
-	MinZ->SetPropertyValue_InContainer(this, Low);
-	MaxZ->SetPropertyValue_InContainer(this, High);
-	ProcessEvent(UpdateIndicators, nullptr);
+	const double Low = Fields.MinZ->GetPropertyValue_InContainer(this), High = Fields.MaxZ->GetPropertyValue_InContainer(this);
+	ProcessEvent(Fields.Clear, nullptr);
+	*Fields.Corners->ContainerPtrToValuePtr<TArray<FVector>>(this) = Ordered;
+	Fields.MinZ->SetPropertyValue_InContainer(this, Low);
+	Fields.MaxZ->SetPropertyValue_InContainer(this, High);
+	ProcessEvent(Fields.UpdateIndicators, nullptr);
 	UE_LOG(LogAreaActionsCpp, Display, TEXT("Corners put in order around the area: %d"), Count);
 	return true;
 }

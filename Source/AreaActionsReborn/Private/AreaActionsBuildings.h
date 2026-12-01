@@ -55,6 +55,8 @@ namespace AreaActionsBuildings
 	// Belts, wires, tracks, switches, poles, pipes, hypertubes and their parts, extractors: the original's list with the successors of
 	// the classes the game removed
 	bool ShouldIgnore(const UClass* Class);
+	// The HUB, its terminal, the Space Elevator: one each in a game; the copy skips them, their shape is an ordinary box
+	bool IsSingleInstance(const UClass* Class);
 	// Classes the game keeps as lightweight instances, not actors
 	bool IsLightweightClass(const UClass* Class);
 	// The building's box in its own space: its clearance box or, without one, the bounds of its meshes; false when there is none
@@ -78,23 +80,31 @@ namespace AreaActionsBuildings
 	};
 	void CollectAll(UWorld* World, const FAreaActionsArea& Area, TArray<FSnapshot>& Out);
 
-	FFrame ComputeFrame(const TArray<FSnapshot>& Buildings);
+	// The frame of the buildings found, a part per call (every building's box is read twice); true when done, then Frame holds it
+	struct FFrameBuilder
+	{
+		FFrame Frame;
+
+		bool Step(const TArray<FSnapshot>& Buildings, double EndTime);
+
+	private:
+		int32 Cursor = 0;
+		bool bBoxesDone = false;
+		FBox2D Places = FBox2D(ForceInit);
+		double MinZ = TNumericLimits<double>::Max();
+		double MaxZ = TNumericLimits<double>::Lowest();
+		TMap<int64, int32> Yaws;
+		// Each building's box in its own space; not valid when it has none
+		TArray<FBox> Boxes;
+		FBox2D Extent = FBox2D(ForceInit);
+	};
 	// The copies the placement asks for, in order; stops after Limit (then Out has Limit + 1 entries)
 	void Plan(const TArray<FSnapshot>& Buildings, const FFrame& Frame, const FAreaActionsPlacement& Placement, int64 Limit, TArray<FPlanned>& Out);
 	// Fill: the steps along one axis, the pattern's own (0) included, as the original counted them
 	void FillSteps(int32 Amount, TArray<int32>& Out);
 
-	// The buildings already standing, by class and place, so a copy onto an equal building is skipped (the original's AreActorsSame)
-	class FExisting
-	{
-	public:
-		void Build(UWorld* World, const TSet<UClass*>& Classes);
-		bool Contains(const UClass* Class, const FTransform& Transform) const;
-		void Add(const UClass* Class, const FTransform& Transform);
-
-	private:
-		TMap<const UClass*, TMultiMap<FIntVector, FTransform>> Places;
-	};
+	// The planned copies without those onto an equal building, standing or planned before them (the original's AreActorsSame)
+	void DropDuplicates(UWorld* World, const TArray<FSnapshot>& Buildings, const TArray<FPlanned>& Planned, TArray<FPlanned>& Out);
 
 	// The recipe the building was built with (for a lightweight the class's own when the instance has none)
 	TSubclassOf<UFGRecipe> GetRecipe(UWorld* World, const FSnapshot& Building);

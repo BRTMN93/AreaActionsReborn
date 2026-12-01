@@ -28,7 +28,7 @@ namespace
 		return FText::FromString(FString::Join(Parts, TEXT(", ")));
 	}
 
-	// The sentences on the return crates (AA-085): none without a crate, where they stand, and the items no crate could take
+	// The sentences on the return crates: none without a crate, where they stand, and the items no crate could take
 	FText CratesText(const FAreaActionsResult& Result)
 	{
 		TArray<FText> Parts;
@@ -170,7 +170,7 @@ void UAreaActionClearInventories::OnResult(const FAreaActionsResult& Result)
 			: FText::Format(LOCTEXT("Cleared", "Cleared {Count} buildings deleting a total of {ItemReturnCount} items."), Arguments);
 		if (Result.Fluid > 0)
 		{
-			// Fluids are shown apart, in m3 as the game shows them (AA-079); they never go into the crate
+			// Fluids are shown apart, in m3 as the game shows them; they never go into the crate
 			Message = FText::Format(LOCTEXT("ClearedFluid", "{Message} {Fluid} m³ of fluids were deleted."),
 				FFormatNamedArguments{ { TEXT("Message"), Message }, { TEXT("Fluid"), Arguments[TEXT("Fluid")] } });
 		}
@@ -187,7 +187,7 @@ void UAreaActionMassDismantle::Start()
 	bool bOpened;
 	if (Inventory && Inventory->GetNoBuildCost())
 	{
-		// AA-092: with "No Build Cost" the game gives back no build cost, only what the buildings hold
+		// With "No Build Cost" the game gives back no build cost, only what the buildings hold
 		bOpened = Shell->OpenChoice(LOCTEXT("DismantleConfirmTitle", "Confirm Mass Dismantle"),
 			LOCTEXT("DismantleAskNoCost", "Dismantle everything in the selected area? \"No Build Cost\" is on, so the buildings' cost does not come back: only what they hold goes to crates next to you."),
 			{ { LOCTEXT("DismantleOk", "OK"), GET_FUNCTION_NAME_CHECKED(UAreaActionMassDismantle, ToCrate) },

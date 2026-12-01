@@ -41,7 +41,7 @@ enum class EAreaActionsResultCode : uint8
 	TooMany,
 };
 
-// What MassDismantle gives back (AA-092)
+// What MassDismantle gives back
 UENUM(BlueprintType)
 enum class EAreaActionsDismantleRefund : uint8
 {
@@ -89,7 +89,7 @@ struct AREAACTIONSREBORN_API FAreaActionsResult
 	UPROPERTY(BlueprintReadOnly, Category = "Area Actions")
 	int32 Fluid = 0;
 
-	// Return crates made (AA-085); CratesAway of them stand where the last changed building was, not at the player
+	// Return crates made; CratesAway of them stand where the last changed building was, not at the player
 	UPROPERTY(BlueprintReadOnly, Category = "Area Actions")
 	int32 Crates = 0;
 

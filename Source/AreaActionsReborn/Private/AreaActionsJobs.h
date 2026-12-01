@@ -23,7 +23,7 @@ namespace AreaActionsJobs
 	// MassDismantle: every building, lightweight and crate in the area the game lets anyone dismantle; the refund goes into return crates
 	// at the player, fluids are lost
 	TUniquePtr<FAreaActionsJob> MakeDismantle(EAreaActionsDismantleRefund Refund);
-	// The test mode: 1 = return crates find no room next to the player, 2 = no crate can be placed at all (the messages, AA-085); 0 = off
+	// The test mode: 1 = return crates find no room next to the player, 2 = no crate can be placed at all (for the messages); 0 = off
 	void SetCratesFailForTest(int32 Mode);
 	// The test mode: every Nth copy of a Copy or Fill counts as refused by the game (a refused copy costs nothing); 0 = off
 	void SetRefuseCopiesForTest(int32 EveryNth);

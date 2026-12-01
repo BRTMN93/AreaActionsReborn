@@ -89,6 +89,8 @@ public:
 	void SetNumber(FName Field, double Value);
 	bool GetUseCost() const;
 	void SetUseCost(bool bUse);
+	// The tool's ActionsSettings subsystem actor, which keeps "Use build cost" and the container distance between actions
+	static AActor* FindSettings(const UObject* WorldContext);
 
 	// Widget_InputBox.OnTextComitted(Text, CommitMethod)
 	UFUNCTION()
@@ -109,12 +111,10 @@ protected:
 	// A labelled field (the label in the axis's colour when it is an axis)
 	UWidget* MakeField(FName Name, const FText& Label, const FLinearColor& LabelColor, const FField& Field);
 	UWidget* MakeCostAndDistance();
-	UHorizontalBox* MakeButtonRow();
 	// The window hides while the player clicks into the world; the action shows it again
 	void HideForPick();
 	virtual void FieldChanged(FName Field) {}
 	void Normalize(FName Field);
-	AActor* GetSettings() const;
 
 	UPROPERTY(Transient)
 	TMap<FName, FAreaActionsField> Fields;

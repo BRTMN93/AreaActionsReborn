@@ -21,6 +21,7 @@ void UAreaActionsInstanceModule::DispatchLifecycleEvent(ELifecyclePhase Phase)
 	if (Phase == ELifecyclePhase::POST_INITIALIZATION)
 	{
 		FAreaActionsTests::JoinFromCommandLine();
+		FAreaActionsTests::KeepFocusFromCommandLine();
 	}
 #endif
 }

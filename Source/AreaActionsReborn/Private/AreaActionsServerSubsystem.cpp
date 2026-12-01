@@ -59,7 +59,7 @@ void AAreaActionsServerSubsystem::Init()
 void AAreaActionsServerSubsystem::EndPlay(const EEndPlayReason::Type Reason)
 {
 	// Nothing carries over into the next load. A job cut off here loses nothing: every job keeps the world whole after each building
-	// (items go into crates as they leave, AA-078; a copy is paid in the frame it is built, D22), so any save holds a consistent world
+	// (items go into crates as they leave; a copy is paid in the frame it is built), so any save holds a consistent world
 	Jobs.Reset();
 	Super::EndPlay(Reason);
 }
@@ -85,7 +85,7 @@ void AAreaActionsServerSubsystem::Tick(float DeltaSeconds)
 	const double Share = FMath::Max(0.0f, CVarServerBudgetMs.GetValueOnGameThread()) / 1000.0 / Jobs.Num();
 	for (int32 Index = 0; Index < Jobs.Num();)
 	{
-		// A job runs to its end even when its player has left (AA-095): stopping half way would leave half a copy, or items taken
+		// A job runs to its end even when its player has left: stopping half way would leave half a copy, or items taken
 		// out of machines with no crate yet
 		FAreaActionsJob& Job = *Jobs[Index];
 		const double SliceStart = FPlatformTime::Seconds();

@@ -12,7 +12,7 @@ class UVerticalBox;
 class UWidgetTree;
 class UTexture2D;
 
-// The mod's windows are built in C++ from the game's own widgets (AA-084, decision D23): the window frame, its backgrounds, the
+// The mod's windows are built in C++ from the game's own widgets: the window frame, its backgrounds, the
 // standard buttons, the list buttons, the search box and the toggle. The starter project holds only stubs of them; the packaged game
 // loads the real ones by path.
 namespace AreaActionsUI
@@ -46,6 +46,9 @@ namespace AreaActionsUI
 	bool Bind(UObject* Widget, FName Dispatcher, UObject* Target, FName Function);
 	// Calls a Blueprint function with one bool or object parameter
 	bool CallBool(UObject* Object, FName Function, bool bValue);
+	// Equip_AreaActions.RemoveWidget(Widget): off the tool's stack, the input back to the game when it was the last window; without the
+	// tool's function the widget only leaves the screen
+	void RemoveFromTool(UUserWidget* Widget, UObject* Tool);
 
 	UUserWidget* MakeGame(UWidgetTree* Tree, const TCHAR* Path, FName Name = NAME_None);
 	UTextBlock* MakeText(UWidgetTree* Tree, const FText& Text, float Size, FName Face = TEXT("Default"), const FLinearColor& Color = FLinearColor::White, FName Name = NAME_None);
@@ -129,6 +132,12 @@ private:
 	UPROPERTY(Transient)
 	TObjectPtr<UTextBlock> Text;
 	FString Shown;
+	// Found by name once: the widget's tool member; per tool class: its description function and that function's text parameter
+	const FObjectPropertyBase* ToolProperty = nullptr;
+	bool bToolPropertyRead = false;
+	TWeakObjectPtr<UClass> DescribedClass;
+	TWeakObjectPtr<UFunction> DescribeFunction;
+	const FTextProperty* Result = nullptr;
 };
 
 // A question in the game's popup: its message and one game button per answer, plus Cancel unless an answer cancels. The popup's own
@@ -155,7 +164,7 @@ public:
 	// Closes the popup that shows this content, when it is the one on screen
 	void Close();
 	// The game took the question: it is on screen, waits in the popup queue, or was answered. The game adds a popup without saying
-	// whether it will ever show (AA-104)
+	// whether it will ever show
 	bool IsShownOrQueued() const;
 	// The test mode: the next questions never reach the game's popup queue
 	static bool bDropForTest;

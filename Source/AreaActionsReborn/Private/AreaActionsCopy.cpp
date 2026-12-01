@@ -9,18 +9,24 @@
 static const TCHAR* UseBuildCostKey = TEXT("UseBuildCost");
 static const TCHAR* ContainerDistanceKey = TEXT("ContainerDistance");
 #include "AreaActionsRCO.h"
+#include "FGBlueprintFunctionLibrary.h"
+#include "Misc/ScopeExit.h"
+#include "TimerManager.h"
+#include "UI/FGPopupWidget.h"
 #include "Blueprint/UserWidget.h"
 #include "Blueprint/WidgetBlueprintLibrary.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "FGFactorySettings.h"
 #include "HAL/IConsoleManager.h"
 #include "Hologram/FGHologram.h"
-#include "Kismet/GameplayStatics.h"
 #include "Resources/FGItemDescriptor.h"
 
 #define LOCTEXT_NAMESPACE "AreaActions"
 
 int32 AAreaActionsPreview::LiveGhosts = 0;
+
+// The player's game gathers an area's buildings this long a frame before the Copy or Fill window opens
+static constexpr double GatherSliceMs = 5.0;
 
 static TAutoConsoleVariable<int32> CVarPreviewHolograms(TEXT("AreaActions.PreviewHolograms"), 300,
 	TEXT("Most copies the Copy and Fill preview shows as the game's own holograms (each is an actor); the rest are instanced meshes"));
@@ -123,7 +129,7 @@ void AAreaActionsPreview::Show(const TArray<AreaActionsBuildings::FSnapshot>& Bu
 			AreaActionsBuildings::GetMeshes(GetWorld(), Source, *Own);
 		}
 		// A building without meshes of its own (ladder, foundation passthrough, vehicle path, elevator, blueprint designer) has no box
-		// either, in the world or on its class default (AA-091), so its copy shows nothing
+		// either, in the world or on its class default, so its copy shows nothing
 		for (const TPair<UStaticMesh*, FTransform>& Part : *Own)
 		{
 			TObjectPtr<UInstancedStaticMeshComponent>& Component = Meshes.FindOrAdd(Part.Key);
@@ -180,14 +186,50 @@ void AAreaActionsPreview::EndPlay(const EEndPlayReason::Type Reason)
 
 void UAreaActionPlaceCopies::Start()
 {
-	AAreaActionBase* Shell = GetShell();
-	AreaActionsBuildings::CollectAll(Shell->GetWorld(), Shell->GetArea(), Buildings);
+	GatherStarted = FPlatformTime::Seconds();
+	Gather();
+}
+
+void UAreaActionPlaceCopies::Gather()
+{
+	AAreaActionBase* Shell = GetActiveShell();
+	if (!Shell)
+	{
+		return;
+	}
+	// A whole save in one frame stopped the player's game, and a host's clients with it, for a noticeable time
+	const double SliceStart = FPlatformTime::Seconds();
+	const double EndTime = SliceStart + GatherSliceMs / 1000.0;
+	if (!bCollected)
+	{
+		bCollected = Collector.Step(Shell->GetWorld(), Shell->GetArea(), Buildings, EndTime);
+	}
+	const bool bDone = bCollected && FrameBuilder.Step(Buildings, EndTime);
+	++GatherFrames;
+	GatherMaxMs = FMath::Max(GatherMaxMs, (FPlatformTime::Seconds() - SliceStart) * 1000.0);
+	Shell->GetWorldTimerManager().SetTimerForNextTick(FTimerDelegate::CreateUObject(this, bDone ? &UAreaActionPlaceCopies::Open : &UAreaActionPlaceCopies::Gather));
+}
+
+void UAreaActionPlaceCopies::Open()
+{
+	AAreaActionBase* Shell = GetActiveShell();
+	if (!Shell)
+	{
+		return;
+	}
+	const double OpenStart = FPlatformTime::Seconds();
+	ON_SCOPE_EXIT
+	{
+		OpenMs = (FPlatformTime::Seconds() - OpenStart) * 1000.0;
+		UE_LOG(LogAreaActionsCpp, Display, TEXT("%s gathered %d buildings in %d frames, longest slice %.2f ms; window after %.2f s, opening it %.2f ms"), *GetClass()->GetName(),
+			Buildings.Num(), GatherFrames, GatherMaxMs, FPlatformTime::Seconds() - GatherStarted, OpenMs);
+	};
 	if (Buildings.IsEmpty())
 	{
 		Shell->ShowMessage(IsFill() ? LOCTEXT("FillNoneTitle", "Couldn't fill") : LOCTEXT("CopyNoneTitle", "Couldn't copy"), LOCTEXT("NoBuildings", "No buildings in the area"));
 		return;
 	}
-	Frame = AreaActionsBuildings::ComputeFrame(Buildings);
+	Frame = FrameBuilder.Frame;
 	// The action shows the area's axes above its buildings (Fill's ramp arrows), as the original's InitLocationAndRotation
 	Shell->SetActorLocationAndRotation(FVector(Frame.Position.X, Frame.Position.Y, Frame.MaxZ + 200.0), FRotator(0.0, Frame.Yaw, 0.0));
 	// The window reads the settings actor when it is made: the player's own settings go into it first (D21)
@@ -198,7 +240,7 @@ void UAreaActionPlaceCopies::Start()
 		Shell->Finish();
 		return;
 	}
-	const AActor* Settings = GetSettings();
+	const AActor* Settings = UAreaActionsPlaceWindow::FindSettings(GetShell());
 	const FBoolProperty* UseCost = Settings ? FindFProperty<FBoolProperty>(Settings->GetClass(), TEXT("UseBuildCost")) : nullptr;
 	if (UAreaActionsPlaceWindow* Place = Cast<UAreaActionsPlaceWindow>(Window); Place && UseCost)
 	{
@@ -206,29 +248,20 @@ void UAreaActionPlaceCopies::Start()
 	}
 	UE_LOG(LogAreaActionsCpp, Display, TEXT("%s: %d buildings, reference %s, yaw %.2f, pattern %s"), *GetClass()->GetName(), Buildings.Num(), *Frame.Position.ToString(), Frame.Yaw,
 		*Frame.PatternSize.ToString());
+	Opened();
 }
 
 void UAreaActionPlaceCopies::PlanCopies(const FAreaActionsPlacement& Placement, TArray<AreaActionsBuildings::FPlanned>& Out) const
 {
 	TArray<AreaActionsBuildings::FPlanned> Planned;
 	AreaActionsBuildings::Plan(Buildings, Frame, Placement, AreaActionsJobs::GetMaxSpawn(), Planned);
-	TSet<UClass*> Classes;
-	for (const AreaActionsBuildings::FPlanned& Copy : Planned)
+	// Over the limit the server refuses the request: the plan as it is says so, without reading the standing buildings
+	if (Planned.Num() > AreaActionsJobs::GetMaxSpawn())
 	{
-		Classes.Add(Buildings[Copy.Source].Class);
+		Out = MoveTemp(Planned);
+		return;
 	}
-	AreaActionsBuildings::FExisting Existing;
-	Existing.Build(GetShell()->GetWorld(), Classes);
-	Out.Reset();
-	for (const AreaActionsBuildings::FPlanned& Copy : Planned)
-	{
-		UClass* Class = Buildings[Copy.Source].Class;
-		if (!Existing.Contains(Class, Copy.Transform))
-		{
-			Existing.Add(Class, Copy.Transform);
-			Out.Add(Copy);
-		}
-	}
+	AreaActionsBuildings::DropDuplicates(GetShell()->GetWorld(), Buildings, Planned, Out);
 }
 
 void UAreaActionPlaceCopies::ShowPreview(const FAreaActionsPlacement& Placement)
@@ -240,6 +273,21 @@ void UAreaActionPlaceCopies::ShowPreview(const FAreaActionsPlacement& Placement)
 	}
 	TArray<AreaActionsBuildings::FPlanned> Copies;
 	PlanCopies(Placement, Copies);
+	if (const int32 Limit = AreaActionsJobs::GetMaxSpawn(); Copies.Num() > Limit)
+	{
+		if (Preview)
+		{
+			Preview->Clear();
+		}
+		UE_LOG(LogAreaActionsCpp, Display, TEXT("%s preview: over %d copies"), *GetClass()->GetName(), Limit);
+		// The game's popup without ending the action: the window stays for other numbers
+		if (APlayerController* Player = Cast<APlayerController>(Shell->GetOwner()))
+		{
+			UFGBlueprintFunctionLibrary::AddPopupWithCloseDelegate(Player, LOCTEXT("PreviewTooManyTitle", "Too many to preview"),
+				FText::Format(LOCTEXT("PreviewTooMany", "More than {Limit} buildings asked, at most {Limit} at once."), FFormatNamedArguments{ { TEXT("Limit"), Limit } }), FPopupClosed(), PID_OK);
+		}
+		return;
+	}
 	if (!Preview)
 	{
 		FActorSpawnParameters Parameters;
@@ -271,7 +319,7 @@ void UAreaActionPlaceCopies::Send(const FAreaActionsPlacement& Placement, bool b
 	{
 		Preview->Clear();
 	}
-	AActor* Settings = GetSettings();
+	AActor* Settings = UAreaActionsPlaceWindow::FindSettings(GetShell());
 	float Distance = 0.0f;
 	if (Settings)
 	{
@@ -291,7 +339,7 @@ void UAreaActionPlaceCopies::Send(const FAreaActionsPlacement& Placement, bool b
 
 void UAreaActionPlaceCopies::LoadSettings() const
 {
-	AActor* Settings = GetSettings();
+	AActor* Settings = UAreaActionsPlaceWindow::FindSettings(GetShell());
 	if (!Settings)
 	{
 		return;
@@ -420,13 +468,6 @@ bool UAreaActionPlaceCopies::CallWindow(FName Name, TFunctionRef<bool(UFunction*
 		It->DestroyValue_InContainer(Params);
 	}
 	return bSet;
-}
-
-AActor* UAreaActionPlaceCopies::GetSettings() const
-{
-	static const TCHAR* Path = TEXT("/AreaActionsReborn/Actions/ActionsSettings.ActionsSettings_C");
-	UClass* Class = LoadClass<AActor>(nullptr, Path);
-	return Class ? UGameplayStatics::GetActorOfClass(GetShell(), Class) : nullptr;
 }
 
 bool UAreaActionCopy::BindWindow()
@@ -566,13 +607,9 @@ void UAreaActionCopy::End()
 	}
 }
 
-void UAreaActionFill::Start()
+void UAreaActionFill::Opened()
 {
-	Super::Start();
-	if (Window)
-	{
-		UpdateRamp();
-	}
+	UpdateRamp();
 }
 
 bool UAreaActionFill::BindWindow()

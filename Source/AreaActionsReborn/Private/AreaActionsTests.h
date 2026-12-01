@@ -16,6 +16,8 @@ public:
 	static void StartFromCommandLine(UWorld* World);
 	// -AATestJoin=<host>[:<port>]: the client joins that dedicated server through the game's Server Manager, from the main menu
 	static void JoinFromCommandLine();
+	// With -AATest=: the game window losing its focus does not reach the game (it opened the pause menu in the middle of a scenario)
+	static void KeepFocusFromCommandLine();
 };
 
 #endif

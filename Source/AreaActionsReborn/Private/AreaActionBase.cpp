@@ -89,7 +89,7 @@ void AAreaActionBase::StartNative()
 
 int32 AAreaActionBase::BeginRequest()
 {
-	// One request per action: a second click on the same button (or a button of a window still closing) is not a second request (AA-081)
+	// One request per action: a second click on the same button (or a button of a window still closing) is not a second request
 	if (RequestCount > 0)
 	{
 		UE_LOG(LogAreaActionsCpp, Display, TEXT("Action %s: request already sent, click ignored"), *GetClass()->GetName());
@@ -181,7 +181,7 @@ bool AAreaActionBase::BindWindowEvent(UUserWidget* Window, FName Dispatcher, UOb
 		UE_LOG(LogAreaActionsCpp, Error, TEXT("Cannot bind %s.%s to %s.%s"), *GetNameSafe(Window), *Dispatcher.ToString(), *GetNameSafe(Target), *Function.ToString());
 		return false;
 	}
-	// A handler with other parameters than the dispatcher sends would read garbage from the call (AA-081)
+	// A handler with other parameters than the dispatcher sends would read garbage from the call
 	if (!Property->SignatureFunction || !Handler->IsSignatureCompatibleWith(Property->SignatureFunction))
 	{
 		UE_LOG(LogAreaActionsCpp, Error, TEXT("Cannot bind %s.%s to %s.%s: the signatures differ"), *GetNameSafe(Window), *Dispatcher.ToString(), *GetNameSafe(Target), *Function.ToString());
@@ -255,7 +255,7 @@ bool AAreaActionBase::OpenChoice(const FText& Title, const FText& Message, const
 	Choice = UAreaActionsChoiceContent::Open(OwnerPC, Title, Message, MoveTemp(Buttons));
 	if (Choice)
 	{
-		// AA-104: an action must not wait for a question that never reached the screen or the game's popup queue
+		// An action must not wait for a question that never reached the screen or the game's popup queue
 		FTimerHandle Handle;
 		GetWorldTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(this, [this, Asked = Choice.Get(), Name = Title.ToString()]()
 		{

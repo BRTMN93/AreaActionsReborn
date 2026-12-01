@@ -1,6 +1,8 @@
 #include "AreaActionsJobs.h"
 #include "AreaActionsBuildings.h"
 #include "AreaActionsLog.h"
+#include "AreaActionsRCO.h"
+#include "GameFramework/PlayerState.h"
 #include "Buildables/FGBuildableStorage.h"
 #include "FGBuildableSubsystem.h"
 #include "FGCentralStorageSubsystem.h"
@@ -38,8 +40,8 @@ namespace
 	};
 
 	// The return crates of one job. Stacks go in the moment they leave a building, as they are (their item state too), so a save made
-	// while the job runs finds every item either still in its building or in a crate (AA-078). A crate takes at most MaxStacks stacks
-	// (AA-085). At the end the crates are packed again (AA-093): as few crates as the stacks need, each item type whole in one crate and
+	// while the job runs finds every item either still in its building or in a crate. A crate takes at most MaxStacks stacks
+	// (a crate's limit). At the end the crates are packed again: as few crates as the stacks need, each item type whole in one crate and
 	// the stacks sorted by type; only a type with more than MaxStacks stacks of its own spans crates.
 	class FReturnCrates
 	{
@@ -119,7 +121,7 @@ namespace
 			}
 		}
 
-		// The test mode's failures (AA-085, the messages): 1 = no room next to the player, 2 = no crate anywhere
+		// The test mode's failures (for the messages): 1 = no room next to the player, 2 = no crate anywhere
 		static int32 FailForTest;
 
 	private:
@@ -450,7 +452,7 @@ namespace
 					Taken.Fluid += One.Fluid;
 				}
 			}
-			// Only buildings something was taken from count, as the player sees it (AA-079)
+			// Only buildings something was taken from count, as the player sees it
 			if (Taken.Solids > 0 || Taken.Fluid > 0)
 			{
 				Result.Items += Taken.Solids;
@@ -619,6 +621,19 @@ namespace
 					return false;
 				}
 				bCollected = true;
+				if (!CheckCount())
+				{
+					return true;
+				}
+			}
+			if (!bPlanned)
+			{
+				// The frame reads every building's box: a part per slice as the collection
+				if (!FrameBuilder.Step(Buildings, EndTime))
+				{
+					return false;
+				}
+				bPlanned = true;
 				if (!Prepare(World))
 				{
 					return true;
@@ -628,7 +643,7 @@ namespace
 			{
 				const AreaActionsBuildings::FPlanned& Copy = Copies[Next++];
 				const AreaActionsBuildings::FSnapshot& Source = Buildings[Copy.Source];
-				// D22 (AA-098): a copy is paid in the frame it is built, so a save made while the job runs holds as many copies as cost was
+				// A copy is paid in the frame it is built, so a save made while the job runs holds as many copies as cost was
 				// taken. The whole cost was there at the start; what a player used meanwhile leaves its copy unbuilt
 				const AreaActionsBuildings::FItemCounts* Cost = Sources ? &SourceCosts[Copy.Source] : nullptr;
 				// The test mode can have every Nth copy refused, as the game refuses a copy it cannot place; a refused copy costs nothing
@@ -680,19 +695,10 @@ namespace
 		}
 
 	private:
-		// Plans the copies, drops those onto an equal building, checks and takes the cost; false when nothing is to be built
-		bool Prepare(UWorld* World)
+		// The copies asked for, before anything is planned; false when there is nothing to copy or too much
+		bool CheckCount()
 		{
-			int32 SourceCount = 0;
-			TSet<UClass*> Classes;
-			for (const AreaActionsBuildings::FSnapshot& Building : Buildings)
-			{
-				if (!Building.bIgnored)
-				{
-					++SourceCount;
-					Classes.Add(Building.Class);
-				}
-			}
+			const int32 SourceCount = Algo::CountIf(Buildings, [](const AreaActionsBuildings::FSnapshot& Building) { return !Building.bIgnored; });
 			if (SourceCount == 0)
 			{
 				bNoSource = true;
@@ -716,22 +722,31 @@ namespace
 				Result.Items = Limit;
 				return false;
 			}
-			const AreaActionsBuildings::FFrame Frame = AreaActionsBuildings::ComputeFrame(Buildings);
+			return true;
+		}
+
+		// Plans the copies, drops those onto an equal building, checks and takes the cost; false when nothing is to be built
+		bool Prepare(UWorld* World)
+		{
 			TArray<AreaActionsBuildings::FPlanned> Planned;
-			AreaActionsBuildings::Plan(Buildings, Frame, Placement, Limit, Planned);
-			// shortcut: the standing buildings of the copied classes are read in one frame; fine to some 100k buildings, split it when
-			// bigger saves show long frames
-			AreaActionsBuildings::FExisting Existing;
-			Existing.Build(World, Classes);
+			AreaActionsBuildings::Plan(Buildings, FrameBuilder.Frame, Placement, AreaActionsJobs::GetMaxSpawn(), Planned);
+			// The request's numbers are each in range, but a Fill's gap times its count is not: every copy must stand where the corners
+			// of an area may be, with the same margin the request check gives a Copy's move
+			constexpr double MaxPlacement = 2.0e6;
 			for (const AreaActionsBuildings::FPlanned& Copy : Planned)
 			{
-				UClass* Class = Buildings[Copy.Source].Class;
-				if (!Existing.Contains(Class, Copy.Transform))
+				const FVector At = Copy.Transform.GetLocation();
+				if (!(At.GetAbsMax() <= MaxPlacement))
 				{
-					Existing.Add(Class, Copy.Transform);
-					Copies.Add(Copy);
+					const AFGCharacterPlayer* Player = Character.Get();
+					UE_LOG(LogAreaActionsCpp, Warning, TEXT("reject %s %s: placement out of range, a copy at %s"),
+						Player && Player->GetPlayerState() ? *Player->GetPlayerState()->GetPlayerName() : TEXT("<no player>"), GetName(), *At.ToString());
+					++UAreaActionsRCO::RejectCount;
+					Result.Code = EAreaActionsResultCode::Rejected;
+					return false;
 				}
 			}
+			AreaActionsBuildings::DropDuplicates(World, Buildings, Planned, Copies);
 			const AFGCharacterPlayer* Player = Character.Get();
 			const UFGInventoryComponent* Inventory = Player ? Player->GetInventory() : nullptr;
 			if (Copies.IsEmpty() || !bUseCost || (Inventory && Inventory->GetNoBuildCost()))
@@ -776,6 +791,8 @@ namespace
 		double ContainerDistance;
 		AreaActionsBuildings::FCollector Collector;
 		TArray<AreaActionsBuildings::FSnapshot> Buildings;
+		AreaActionsBuildings::FFrameBuilder FrameBuilder;
+		bool bPlanned = false;
 		TArray<AreaActionsBuildings::FPlanned> Copies;
 		// With a cost: where it comes from and each source building's cost (by index in Buildings)
 		TUniquePtr<FCostSources> Sources;
@@ -786,10 +803,10 @@ namespace
 		bool bNoSource = false;
 	};
 
-	// MassDismantle (AA-030) by the game's own rules (P5): every building, lightweight and crate in the area; CanDismantle decides for
+	// MassDismantle by the game's own rules: every building, lightweight and crate in the area; CanDismantle decides for
 	// actors (a lightweight has no actor to ask), an
 	// actor's refund is its GetDismantleRefund (build cost and contents, the contents only with No Build Cost), a lightweight's comes from
-	// its class. With a refund it goes into the return crates as each building goes; fluids are lost. CostOnly (AA-092): the build cost and
+	// its class. With a refund it goes into the return crates as each building goes; fluids are lost. CostOnly: the build cost and
 	// the upgrades in the buildings' potential inventories (power shards, somersloops), without the rest of what they and crates hold.
 	class FDismantleJob final : public FAreaActionsJob
 	{
@@ -864,7 +881,7 @@ namespace
 				}
 			}
 			Crates.Finish(Result);
-			// For a check by hand (AA-093 pt 4): what was dismantled per class and the refund split into build cost and contents
+			// For a check by hand: what was dismantled per class and the refund split into build cost and contents
 			const auto Text = [](const auto& Counts)
 			{
 				TArray<FString> Parts;

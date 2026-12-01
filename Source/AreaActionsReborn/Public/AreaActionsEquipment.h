@@ -52,7 +52,7 @@ public:
 	// The selection as a request carries it, read from the Blueprint's CornerLocations, MinZ and MaxZ; false when they are missing
 	bool GetArea(FAreaActionsArea& Out) const;
 
-	// The menu's "Enable flying" / "Disable flying" (AA-060): the local player's character flies or walks, the server's copy too
+	// The menu's "Enable flying" / "Disable flying": the local player's character flies or walks, the server's copy too
 	void ToggleFlying();
 	// Flying on or off for one character, where it is called (the client for its own moves, the server for the moves it takes)
 	static void ApplyFlying(ACharacter* Character, bool bFly);
@@ -61,7 +61,7 @@ public:
 	// The middle mouse button: the Build Gun takes the recipe of the building under the mouse (actor or lightweight) and goes into the hand
 	void SampleBuilding();
 
-	// The corners in order around the area, so its walls never cross (AA-074); true when the order changed
+	// The corners in order around the area, so its walls never cross; true when the order changed
 	bool OrderCorners();
 	// The recipe that builds the building's class: the one it was built with when the player has it, otherwise one of the Build Gun's
 	static TSubclassOf<UFGRecipe> FindBuildRecipe(UWorld* World, const AreaActionsBuildings::FSnapshot& Building, TSubclassOf<UObject> BuildGun);

@@ -3,6 +3,7 @@
 #include "AreaActionsEquipment.h"
 #include "AreaActionsLog.h"
 #include "Buildables/FGBuildable.h"
+#include "Buildables/FGBuildableBlueprintDesigner.h"
 #include "Buildables/FGBuildableCalendar.h"
 #include "Buildables/FGBuildableConveyorBase.h"
 #include "Buildables/FGBuildableGenerator.h"
@@ -48,19 +49,10 @@ namespace AreaActionsBuildings
 			return FMath::RoundHalfFromZero(Value * 2.0) / 2.0;
 		}
 
-		TSubclassOf<UFGRecipe> RecipeOf(UWorld* World, const FSnapshot& Building)
-		{
-			if (Building.BuiltWith)
-			{
-				return Building.BuiltWith;
-			}
-			AFGLightweightBuildableSubsystem* Lightweights = AFGLightweightBuildableSubsystem::Get(World);
-			return Lightweights ? Lightweights->GetBuiltWithRecipeForBuildableClass(Building.Class) : nullptr;
-		}
-
-		// The buildings a HUB keeps as parts of its own (terminal, bench, storage, burners, locker ...), from the members the game saves
-		// and replicates: a part's parent pointer is neither, only game code sets it
-		TSet<const AActor*> HubParts(UWorld* World)
+		// The buildings others keep as parts of their own and make themselves: a HUB's terminal, bench, storage, burners, locker ...,
+		// a Blueprint Designer's storage (a copied designer makes its own). From the members the game saves and replicates: a part's
+		// parent pointer is neither, only game code sets it
+		TSet<const AActor*> PartsOfOthers(UWorld* World)
 		{
 			TSet<const AActor*> Out;
 			for (TActorIterator<AFGBuildableTradingPost> It(World); It; ++It)
@@ -71,19 +63,26 @@ namespace AreaActionsBuildings
 					Out.Add(Each);
 				}
 			}
+			// Private to the designer, read as the game saves it
+			static const FObjectPropertyBase* DesignerStorage = FindFProperty<FObjectPropertyBase>(AFGBuildableBlueprintDesigner::StaticClass(), TEXT("mStorage"));
+			for (TActorIterator<AFGBuildableBlueprintDesigner> It(World); DesignerStorage && It; ++It)
+			{
+				Out.Add(Cast<AActor>(DesignerStorage->GetObjectPropertyValue_InContainer(*It)));
+			}
 			return Out;
 		}
 
-		void FromActor(AFGBuildable* Actor, FSnapshot& Out, const TSet<const AActor*>& PartsOfHub)
+		void FromActor(AFGBuildable* Actor, FSnapshot& Out, const TSet<const AActor*>& Parts)
 		{
 			Out.Class = Actor->GetClass();
 			Out.Transform = Actor->GetActorTransform();
 			Out.BuiltWith = Actor->GetBuiltWithRecipe();
 			Out.Customization = Actor->GetCustomizationData_Native();
 			Out.Actor = Actor;
-			// A part of an ignored building is ignored with it (the HUB's bench, storage and burners are buildings of their own)
+			// A part of an ignored building is ignored with it (the HUB's bench, storage and burners are buildings of their own), and so is a
+			// part its building makes itself (a copied Blueprint Designer makes its own storage)
 			const AActor* Parent = Actor->GetParentBuildableActor();
-			Out.bIgnored = ShouldIgnore(Out.Class) || (Parent && ShouldIgnore(Parent->GetClass())) || PartsOfHub.Contains(Actor);
+			Out.bIgnored = ShouldIgnore(Out.Class) || (Parent && ShouldIgnore(Parent->GetClass())) || Parts.Contains(Actor);
 			if (const AFGBuildableManufacturer* Machine = Cast<AFGBuildableManufacturer>(Actor))
 			{
 				Out.MachineRecipe = Machine->GetCurrentRecipe();
@@ -112,14 +111,18 @@ namespace AreaActionsBuildings
 		}
 	}
 
+	bool IsSingleInstance(const UClass* Class)
+	{
+		// The game allows one of each; its Build Gun refuses a second, a spawned copy would not be refused
+		return Class && (Class->IsChildOf<AFGBuildableTradingPost>() || Class->IsChildOf<AFGBuildableHubTerminal>() || Class->IsChildOf<AFGBuildableSpaceElevator>());
+	}
+
 	bool ShouldIgnore(const UClass* Class)
 	{
 		static const UClass* const Skipped[] = { AFGBuildableConveyorBase::StaticClass(), AFGBuildableWire::StaticClass(), AFGBuildableRailroadTrack::StaticClass(),
 			AFGBuildableRailroadSwitchControl::StaticClass(), AFGBuildablePole::StaticClass(), AFGBuildablePipeBase::StaticClass(), AFGBuildablePipeHyper::StaticClass(),
 			AFGBuildablePoleStackable::StaticClass(), AFGPipeHyperStart::StaticClass(), AFGBuildableResourceExtractor::StaticClass(),
-			AFGBuildablePipeHyperAttachment::StaticClass(),
-			// The game allows one of each; its Build Gun refuses a second, a spawned copy would not be refused
-			AFGBuildableTradingPost::StaticClass(), AFGBuildableHubTerminal::StaticClass(), AFGBuildableSpaceElevator::StaticClass() };
+			AFGBuildablePipeHyperAttachment::StaticClass() };
 		for (const UClass* Each : Skipped)
 		{
 			if (Class && Class->IsChildOf(Each))
@@ -127,7 +130,7 @@ namespace AreaActionsBuildings
 				return true;
 			}
 		}
-		return false;
+		return IsSingleInstance(Class);
 	}
 
 	bool IsLightweightClass(const UClass* Class)
@@ -184,7 +187,7 @@ namespace AreaActionsBuildings
 	{
 		if (AFGBuildable* Actor = Cast<AFGBuildable>(Hit.GetActor()))
 		{
-			FromActor(Actor, Out, HubParts(World));
+			FromActor(Actor, Out, PartsOfOthers(World));
 			return true;
 		}
 		AAbstractInstanceManager* Manager = AAbstractInstanceManager::GetInstanceManager(World);
@@ -195,7 +198,7 @@ namespace AreaActionsBuildings
 		}
 		if (AFGBuildable* Owner = Cast<AFGBuildable>(AAbstractInstanceManager::GetOwnerByHandle(Handle)))
 		{
-			FromActor(Owner, Out, HubParts(World));
+			FromActor(Owner, Out, PartsOfOthers(World));
 			return true;
 		}
 		FLightweightBuildableInstanceRef Ref;
@@ -248,13 +251,13 @@ namespace AreaActionsBuildings
 			static const TArray<AFGBuildable*> None;
 			const TArray<AFGBuildable*>& All = Buildables ? Buildables->GetAllBuildablesRef() : None;
 			// Read again in every slice: nothing of it is kept over frames
-			const TSet<const AActor*> PartsOfHub = HubParts(World);
+			const TSet<const AActor*> Parts = PartsOfOthers(World);
 			while (ActorCursor < All.Num())
 			{
 				AFGBuildable* Actor = All[ActorCursor++];
 				if (IsValid(Actor) && !Actor->GetIsLightweightTemporary() && Area.Contains(Actor->GetActorLocation()))
 				{
-					FromActor(Actor, Out.AddDefaulted_GetRef(), PartsOfHub);
+					FromActor(Actor, Out.AddDefaulted_GetRef(), Parts);
 				}
 				if (TimeUp())
 				{
@@ -304,77 +307,93 @@ namespace AreaActionsBuildings
 		}
 	}
 
-	FFrame ComputeFrame(const TArray<FSnapshot>& Buildings)
+	bool FFrameBuilder::Step(const TArray<FSnapshot>& Buildings, double EndTime)
 	{
-		FFrame Frame;
-		if (Buildings.IsEmpty())
+		int32 Seen = 0;
+		auto TimeUp = [&Seen, EndTime]() { return (++Seen & 63) == 0 && FPlatformTime::Seconds() > EndTime; };
+		auto Corner = [](const FSnapshot& Building, const FBox& Box, int32 Index)
 		{
-			return Frame;
+			return Building.Transform.TransformPosition(FVector(Index & 1 ? Box.Max.X : Box.Min.X, Index & 2 ? Box.Max.Y : Box.Min.Y, Index & 4 ? Box.Max.Z : Box.Min.Z));
+		};
+		if (!bBoxesDone)
+		{
+			// The middle of the places (the original's AreaCenter), every building counted; the lowest and highest corner; the most common
+			// rotation of the buildings the copy takes, first counted wins a tie
+			while (Cursor < Buildings.Num())
+			{
+				const FSnapshot& Building = Buildings[Cursor++];
+				Places += FVector2D(Building.Transform.GetLocation());
+				FBox& Box = Boxes.Add_GetRef(FBox(ForceInit));
+				if (GetLocalBox(Building, Box))
+				{
+					for (int32 Index = 0; Index < 8; ++Index)
+					{
+						const double Z = Corner(Building, Box, Index).Z;
+						MinZ = FMath::Min(MinZ, Z);
+						MaxZ = FMath::Max(MaxZ, Z);
+					}
+				}
+				else
+				{
+					Box.Init();
+				}
+				if (!Building.bIgnored)
+				{
+					++Yaws.FindOrAdd(FMath::RoundToInt64(Building.Transform.Rotator().Yaw * 100.0));
+				}
+				if (TimeUp())
+				{
+					return false;
+				}
+			}
+			bBoxesDone = true;
+			Cursor = 0;
+			if (Buildings.IsEmpty())
+			{
+				return true;
+			}
+			if (MinZ > MaxZ)
+			{
+				for (const FSnapshot& Building : Buildings)
+				{
+					MinZ = FMath::Min(MinZ, Building.Transform.GetLocation().Z);
+					MaxZ = FMath::Max(MaxZ, Building.Transform.GetLocation().Z);
+				}
+			}
+			int32 Best = 0;
+			for (const TPair<int64, int32>& Entry : Yaws)
+			{
+				if (Entry.Value > Best)
+				{
+					Best = Entry.Value;
+					Frame.Yaw = FMath::Fmod(Entry.Key / 100.0, 90.0);
+				}
+			}
+			Frame.Position = FVector(Places.GetCenter(), MinZ);
+			Frame.MaxZ = MaxZ;
 		}
-		// The middle of the places (the original's AreaCenter), every building counted
-		FBox2D Places(ForceInit);
-		for (const FSnapshot& Building : Buildings)
+		// The pattern's size along the area's axes (Fill)
+		const FRotator Axes(0.0, Frame.Yaw, 0.0);
+		while (Cursor < Buildings.Num())
 		{
-			Places += FVector2D(Building.Transform.GetLocation());
-		}
-		const FVector2D Center = Places.GetCenter();
-		// Lowest and highest corner; the most common rotation of the buildings the copy takes, first counted wins a tie
-		double MinZ = TNumericLimits<double>::Max(), MaxZ = TNumericLimits<double>::Lowest();
-		TMap<int64, int32> Yaws;
-		TArray<TArray<FVector>> Corners;
-		for (const FSnapshot& Building : Buildings)
-		{
-			FBox Box;
-			TArray<FVector>& World = Corners.AddDefaulted_GetRef();
-			if (GetLocalBox(Building, Box))
+			const int32 Building = Cursor++;
+			if (Boxes[Building].IsValid)
 			{
 				for (int32 Index = 0; Index < 8; ++Index)
 				{
-					const FVector Corner = Building.Transform.TransformPosition(FVector(Index & 1 ? Box.Max.X : Box.Min.X, Index & 2 ? Box.Max.Y : Box.Min.Y, Index & 4 ? Box.Max.Z : Box.Min.Z));
-					World.Add(Corner);
-					MinZ = FMath::Min(MinZ, Corner.Z);
-					MaxZ = FMath::Max(MaxZ, Corner.Z);
+					Extent += FVector2D(Axes.UnrotateVector(Corner(Buildings[Building], Boxes[Building], Index) - Frame.Position));
 				}
 			}
-			if (!Building.bIgnored)
+			if (TimeUp())
 			{
-				++Yaws.FindOrAdd(FMath::RoundToInt64(Building.Transform.Rotator().Yaw * 100.0));
-			}
-		}
-		if (MinZ > MaxZ)
-		{
-			for (const FSnapshot& Building : Buildings)
-			{
-				MinZ = FMath::Min(MinZ, Building.Transform.GetLocation().Z);
-				MaxZ = FMath::Max(MaxZ, Building.Transform.GetLocation().Z);
-			}
-		}
-		int32 Best = 0;
-		for (const TPair<int64, int32>& Entry : Yaws)
-		{
-			if (Entry.Value > Best)
-			{
-				Best = Entry.Value;
-				Frame.Yaw = FMath::Fmod(Entry.Key / 100.0, 90.0);
-			}
-		}
-		Frame.Position = FVector(Center, MinZ);
-		Frame.MaxZ = MaxZ;
-		// The pattern's size along the area's axes (Fill)
-		const FRotator Axes(0.0, Frame.Yaw, 0.0);
-		FBox2D Extent(ForceInit);
-		for (const TArray<FVector>& World : Corners)
-		{
-			for (const FVector& Corner : World)
-			{
-				Extent += FVector2D(Axes.UnrotateVector(Corner - Frame.Position));
+				return false;
 			}
 		}
 		if (Extent.bIsValid)
 		{
 			Frame.PatternSize = FVector(RoundHalf((Extent.Max.X - Extent.Min.X) / 100.0), RoundHalf((Extent.Max.Y - Extent.Min.Y) / 100.0), RoundHalf((MaxZ - MinZ) / 100.0)) * 100.0;
 		}
-		return Frame;
+		return true;
 	}
 
 	void FillSteps(int32 Amount, TArray<int32>& Out)
@@ -467,14 +486,62 @@ namespace AreaActionsBuildings
 		}
 	}
 
-	void FExisting::Build(UWorld* World, const TSet<UClass*>& Classes)
+	void DropDuplicates(UWorld* World, const TArray<FSnapshot>& Buildings, const TArray<FPlanned>& Planned, TArray<FPlanned>& Out)
 	{
-		Places.Reset();
+		Out.Reset();
+		if (Planned.IsEmpty())
+		{
+			return;
+		}
+		// Only the standing buildings of the copied classes near the copies count: a whole save of foundations is not read into the map
+		TSet<UClass*> Classes;
+		FBox Near(ForceInit);
+		for (const FPlanned& Copy : Planned)
+		{
+			Classes.Add(Buildings[Copy.Source].Class);
+			Near += Copy.Transform.GetLocation();
+		}
+		Near = Near.ExpandBy(2.0 * CellSize);
+		TMap<const UClass*, TMultiMap<FIntVector, FTransform>> Places;
+		auto Add = [&Places](const UClass* Class, const FTransform& Transform)
+		{
+			Places.FindOrAdd(Class).Add(Cell(Transform.GetLocation()), Transform);
+		};
+		auto Contains = [&Places](const UClass* Class, const FTransform& Transform)
+		{
+			const TMultiMap<FIntVector, FTransform>* OfClass = Places.Find(Class);
+			if (!OfClass)
+			{
+				return false;
+			}
+			const FIntVector Center = Cell(Transform.GetLocation());
+			TArray<const FTransform*> Found;
+			for (int32 X = -1; X <= 1; ++X)
+			{
+				for (int32 Y = -1; Y <= 1; ++Y)
+				{
+					for (int32 Z = -1; Z <= 1; ++Z)
+					{
+						Found.Reset();
+						OfClass->MultiFindPointer(Center + FIntVector(X, Y, Z), Found);
+						for (const FTransform* Other : Found)
+						{
+							if (FVector::Dist(Other->GetLocation(), Transform.GetLocation()) <= SameDistance
+								&& FMath::RadiansToDegrees(Other->GetRotation().AngularDistance(Transform.GetRotation())) <= SameDegrees)
+							{
+								return true;
+							}
+						}
+					}
+				}
+			}
+			return false;
+		};
 		if (AFGBuildableSubsystem* Buildables = AFGBuildableSubsystem::Get(World))
 		{
 			for (const AFGBuildable* Actor : Buildables->GetAllBuildablesRef())
 			{
-				if (IsValid(Actor) && Classes.Contains(Actor->GetClass()))
+				if (IsValid(Actor) && Classes.Contains(Actor->GetClass()) && Near.IsInsideOrOn(Actor->GetActorLocation()))
 				{
 					Add(Actor->GetClass(), Actor->GetActorTransform());
 				}
@@ -490,59 +557,37 @@ namespace AreaActionsBuildings
 				}
 				for (const FRuntimeBuildableInstanceData& Data : Entry.Value)
 				{
-					if (Data.IsValid())
+					if (Data.IsValid() && Near.IsInsideOrOn(Data.Transform.GetLocation()))
 					{
 						Add(Entry.Key.Get(), Data.Transform);
 					}
 				}
 			}
 		}
-	}
-
-	void FExisting::Add(const UClass* Class, const FTransform& Transform)
-	{
-		Places.FindOrAdd(Class).Add(Cell(Transform.GetLocation()), Transform);
-	}
-
-	bool FExisting::Contains(const UClass* Class, const FTransform& Transform) const
-	{
-		const TMultiMap<FIntVector, FTransform>* OfClass = Places.Find(Class);
-		if (!OfClass)
+		for (const FPlanned& Copy : Planned)
 		{
-			return false;
-		}
-		const FIntVector Center = Cell(Transform.GetLocation());
-		TArray<const FTransform*> Found;
-		for (int32 X = -1; X <= 1; ++X)
-		{
-			for (int32 Y = -1; Y <= 1; ++Y)
+			UClass* Class = Buildings[Copy.Source].Class;
+			if (!Contains(Class, Copy.Transform))
 			{
-				for (int32 Z = -1; Z <= 1; ++Z)
-				{
-					Found.Reset();
-					OfClass->MultiFindPointer(Center + FIntVector(X, Y, Z), Found);
-					for (const FTransform* Other : Found)
-					{
-						if (FVector::Dist(Other->GetLocation(), Transform.GetLocation()) <= SameDistance
-							&& FMath::RadiansToDegrees(Other->GetRotation().AngularDistance(Transform.GetRotation())) <= SameDegrees)
-						{
-							return true;
-						}
-					}
-				}
+				Add(Class, Copy.Transform);
+				Out.Add(Copy);
 			}
 		}
-		return false;
 	}
 
 	TSubclassOf<UFGRecipe> GetRecipe(UWorld* World, const FSnapshot& Building)
 	{
-		return RecipeOf(World, Building);
+		if (Building.BuiltWith)
+		{
+			return Building.BuiltWith;
+		}
+		AFGLightweightBuildableSubsystem* Lightweights = AFGLightweightBuildableSubsystem::Get(World);
+		return Lightweights ? Lightweights->GetBuiltWithRecipeForBuildableClass(Building.Class) : nullptr;
 	}
 
 	void AddCost(UWorld* World, const FSnapshot& Building, FItemCounts& InOut)
 	{
-		const TSubclassOf<UFGRecipe> Recipe = RecipeOf(World, Building);
+		const TSubclassOf<UFGRecipe> Recipe = GetRecipe(World, Building);
 		if (!Recipe)
 		{
 			return;
@@ -563,7 +608,7 @@ namespace AreaActionsBuildings
 
 	bool Spawn(UWorld* World, const FSnapshot& Building, const FTransform& Transform)
 	{
-		const TSubclassOf<UFGRecipe> Recipe = RecipeOf(World, Building);
+		const TSubclassOf<UFGRecipe> Recipe = GetRecipe(World, Building);
 		if (IsLightweightClass(Building.Class))
 		{
 			AFGLightweightBuildableSubsystem* Lightweights = AFGLightweightBuildableSubsystem::Get(World);

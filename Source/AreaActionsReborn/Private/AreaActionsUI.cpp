@@ -120,6 +120,23 @@ namespace AreaActionsUI
 		return true;
 	}
 
+	void RemoveFromTool(UUserWidget* Widget, UObject* Tool)
+	{
+		UFunction* Remove = Tool ? Tool->FindFunction(TEXT("RemoveWidget")) : nullptr;
+		FObjectPropertyBase* Param = Remove ? CastField<FObjectPropertyBase>(Remove->ChildProperties) : nullptr;
+		if (Param && Widget->IsA(Param->PropertyClass))
+		{
+			TArray<uint8> Params;
+			Params.SetNumZeroed(Remove->ParmsSize);
+			Param->SetObjectPropertyValue_InContainer(Params.GetData(), Widget);
+			Tool->ProcessEvent(Remove, Params.GetData());
+		}
+		else
+		{
+			Widget->RemoveFromParent();
+		}
+	}
+
 	bool CallBool(UObject* Object, FName Function, bool bValue)
 	{
 		UFunction* Found = Object ? Object->FindFunction(Function) : nullptr;
@@ -378,21 +395,7 @@ void UAreaActionsWindow::CloseClicked()
 
 void UAreaActionsWindow::CloseWindow()
 {
-	// Equip_AreaActions.RemoveWidget(Widget): off the tool's stack, the input back to the game when it was the last window
-	UObject* Tool = mInteractObject;
-	UFunction* Remove = Tool ? Tool->FindFunction(TEXT("RemoveWidget")) : nullptr;
-	FObjectPropertyBase* Param = Remove ? CastField<FObjectPropertyBase>(Remove->ChildProperties) : nullptr;
-	if (Param && IsA(Param->PropertyClass))
-	{
-		TArray<uint8> Params;
-		Params.SetNumZeroed(Remove->ParmsSize);
-		Param->SetObjectPropertyValue_InContainer(Params.GetData(), this);
-		Tool->ProcessEvent(Remove, Params.GetData());
-	}
-	else
-	{
-		RemoveFromParent();
-	}
+	AreaActionsUI::RemoveFromTool(this, mInteractObject);
 }
 
 void UAreaActionsWindow::NativeDestruct()
@@ -423,19 +426,7 @@ void UAreaActionsMessageShim::NativeConstruct()
 	{
 		World->GetTimerManager().SetTimerForNextTick(FTimerDelegate::CreateWeakLambda(this, [this]()
 		{
-			UFunction* Remove = mInteractObject ? mInteractObject->FindFunction(TEXT("RemoveWidget")) : nullptr;
-			FObjectPropertyBase* Param = Remove ? CastField<FObjectPropertyBase>(Remove->ChildProperties) : nullptr;
-			if (Param && IsA(Param->PropertyClass))
-			{
-				TArray<uint8> Params;
-				Params.SetNumZeroed(Remove->ParmsSize);
-				Param->SetObjectPropertyValue_InContainer(Params.GetData(), this);
-				mInteractObject->ProcessEvent(Remove, Params.GetData());
-			}
-			else
-			{
-				RemoveFromParent();
-			}
+			AreaActionsUI::RemoveFromTool(this, mInteractObject);
 		}));
 	}
 }
@@ -469,17 +460,31 @@ TSharedRef<SWidget> UAreaActionsStatusWidget::RebuildWidget()
 void UAreaActionsStatusWidget::NativeTick(const FGeometry& Geometry, float DeltaTime)
 {
 	Super::NativeTick(Geometry, DeltaTime);
-	// Equip_AreaActions.GetCurrentStateDescription(): the text of the tool's selection mode
-	const FObjectPropertyBase* ToolProperty = FindFProperty<FObjectPropertyBase>(GetClass(), TEXT("AreaActionEquip"));
-	UObject* Tool = ToolProperty ? ToolProperty->GetObjectPropertyValue_InContainer(this) : nullptr;
-	UFunction* Describe = Tool ? Tool->FindFunction(TEXT("GetCurrentStateDescription")) : nullptr;
-	// Its text comes back in an output parameter ("Current state")
-	const FTextProperty* Result = nullptr;
-	for (TFieldIterator<FProperty> It(Describe); Describe && It && !Result; ++It)
+	// Equip_AreaActions.GetCurrentStateDescription(): the text of the tool's selection mode. The names are looked up once, and again
+	// only for another tool class
+	if (!bToolPropertyRead)
 	{
-		Result = It->HasAnyPropertyFlags(CPF_OutParm | CPF_ReturnParm) ? CastField<FTextProperty>(*It) : nullptr;
+		ToolProperty = FindFProperty<FObjectPropertyBase>(GetClass(), TEXT("AreaActionEquip"));
+		bToolPropertyRead = true;
 	}
-	if (!Result || !Text)
+	UObject* Tool = ToolProperty ? ToolProperty->GetObjectPropertyValue_InContainer(this) : nullptr;
+	if (!Tool || !Text)
+	{
+		return;
+	}
+	if (DescribedClass.Get() != Tool->GetClass())
+	{
+		DescribedClass = Tool->GetClass();
+		DescribeFunction = Tool->FindFunction(TEXT("GetCurrentStateDescription"));
+		// Its text comes back in an output parameter ("Current state")
+		Result = nullptr;
+		for (TFieldIterator<FProperty> It(DescribeFunction.Get()); DescribeFunction.IsValid() && It && !Result; ++It)
+		{
+			Result = It->HasAnyPropertyFlags(CPF_OutParm | CPF_ReturnParm) ? CastField<FTextProperty>(*It) : nullptr;
+		}
+	}
+	UFunction* Describe = DescribeFunction.Get();
+	if (!Describe || !Result)
 	{
 		return;
 	}
@@ -583,6 +588,17 @@ UAreaActionsChoiceContent* UAreaActionsChoiceContent::Open(APlayerController* Pl
 
 bool UAreaActionsChoiceContent::bDropForTest = false;
 
+namespace
+{
+	// The game UI keeps a popup in three places: shown, queued and pending (between the queue and the screen); the pending one is no
+	// UPROPERTY, reflection cannot read it. Never instantiated.
+	struct FBaseUIAccess : UFGBaseUI
+	{
+		static const TArray<FPopupData>& Queue(const UFGBaseUI* UI) { return UI->*(&FBaseUIAccess::mPopupDataQueue); }
+		static const TOptional<FPopupData>& Pending(const UFGBaseUI* UI) { return UI->*(&FBaseUIAccess::mPendingPopup); }
+	};
+}
+
 bool UAreaActionsChoiceContent::IsShownOrQueued() const
 {
 	if (bDone || mPopupWidget)
@@ -600,22 +616,11 @@ bool UAreaActionsChoiceContent::IsShownOrQueued() const
 	{
 		return true;
 	}
-	// The queue is the game UI's own (a protected UPROPERTY)
-	const FArrayProperty* Queue = FindFProperty<FArrayProperty>(UFGBaseUI::StaticClass(), TEXT("mPopupDataQueue"));
-	const FStructProperty* Entry = Queue ? CastField<FStructProperty>(Queue->Inner) : nullptr;
-	if (!Entry || Entry->Struct != FPopupData::StaticStruct())
+	if (const TOptional<FPopupData>& Pending = FBaseUIAccess::Pending(BaseUI); Pending.IsSet() && Pending->PopupContent == this)
 	{
-		return false;
+		return true;
 	}
-	FScriptArrayHelper Waiting(Queue, Queue->ContainerPtrToValuePtr<void>(BaseUI));
-	for (int32 Index = 0; Index < Waiting.Num(); ++Index)
-	{
-		if (reinterpret_cast<const FPopupData*>(Waiting.GetRawPtr(Index))->PopupContent == this)
-		{
-			return true;
-		}
-	}
-	return false;
+	return FBaseUIAccess::Queue(BaseUI).ContainsByPredicate([this](const FPopupData& Data) { return Data.PopupContent == this; });
 }
 
 void UAreaActionsChoiceContent::PopupClosed(bool bConfirmed)
