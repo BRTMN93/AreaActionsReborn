@@ -438,7 +438,7 @@ namespace
 
 		virtual void Apply(AActor* Actor) override
 		{
-			// Power shards and somersloops are upgrades, not contents (D11)
+			// Power shards and somersloops are upgrades, not contents
 			const AFGBuildableFactory* Factory = Cast<AFGBuildableFactory>(Actor);
 			const UFGInventoryComponent* Upgrades = Factory ? Factory->GetPotentialInventory() : nullptr;
 			TInlineComponentArray<UFGInventoryComponent*> Inventories(Actor);
@@ -506,7 +506,7 @@ namespace
 		bool bLoad;
 	};
 
-	// The build cost's sources in the order the player's items go first (D18)
+	// The build cost's sources in the order the player's items go first
 	class FCostSources
 	{
 	public:
@@ -755,7 +755,7 @@ namespace
 			{
 				return !Copies.IsEmpty();
 			}
-			// Each source building's cost once; the copies are paid one by one as they are built (D22)
+			// Each source building's cost once; the copies are paid one by one as they are built
 			SourceCosts.SetNum(Buildings.Num());
 			TBitArray<> Priced(false, Buildings.Num());
 			AreaActionsBuildings::FItemCounts Cost;

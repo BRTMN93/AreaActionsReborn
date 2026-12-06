@@ -4,6 +4,8 @@
 #include "Module/WorldModuleManager.h"
 #include "AreaActionsServerSubsystem.h"
 #include "AreaActionsTests.h"
+#include "AreaActionsUpdateCheck.h"
+#include "Misc/CommandLine.h"
 
 uint8 UAreaActionsWorldModule::PhasesSeen = 0;
 
@@ -36,10 +38,21 @@ void UAreaActionsWorldModule::DispatchLifecycleEvent(ELifecyclePhase Phase)
 	const UWorld* World = GetWorld();
 	UE_LOG(LogAreaActionsCpp, Display, TEXT("World module %s, net mode %d"), *LifecyclePhaseToString(Phase), World ? static_cast<int32>(World->GetNetMode()) : -1);
 
-#if AA_WITH_TESTS
 	if (Phase == ELifecyclePhase::POST_INITIALIZATION)
 	{
+		// Test runs stay off the network unless the run asks for the check (-AATestUpdateCheck)
+		FString Test;
+		if (!FParse::Value(FCommandLine::Get(), TEXT("AATest="), Test) || FParse::Param(FCommandLine::Get(), TEXT("AATestUpdateCheck")))
+		{
+			AreaActionsUpdateCheck::Start(this);
+		}
+#if AA_WITH_TESTS
 		FAreaActionsTests::StartFromCommandLine(GetWorld());
-	}
 #endif
+	}
+}
+
+void UAreaActionsWorldModule::OnUpdateNoticeClosed(bool ConfirmClicked)
+{
+	AreaActionsUpdateCheck::Closed();
 }

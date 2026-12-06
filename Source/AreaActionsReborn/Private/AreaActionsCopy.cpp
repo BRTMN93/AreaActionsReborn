@@ -232,7 +232,7 @@ void UAreaActionPlaceCopies::Open()
 	Frame = FrameBuilder.Frame;
 	// The action shows the area's axes above its buildings (Fill's ramp arrows), as the original's InitLocationAndRotation
 	Shell->SetActorLocationAndRotation(FVector(Frame.Position.X, Frame.Position.Y, Frame.MaxZ + 200.0), FRotator(0.0, Frame.Yaw, 0.0));
-	// The window reads the settings actor when it is made: the player's own settings go into it first (D21)
+	// The window reads the settings actor when it is made: the player's own settings go into it first
 	LoadSettings();
 	Window = Shell->OpenWindow(Shell->ParamsWidgetClass);
 	if (!Window || !BindWindow() || !AAreaActionBase::BindWindowEvent(Window, TEXT("WidgetCanceled"), this, GET_FUNCTION_NAME_CHECKED(UAreaActionPlaceCopies, Canceled)))

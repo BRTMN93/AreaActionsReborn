@@ -11,7 +11,7 @@ class AREAACTIONSREBORN_API UAreaActionsEditorTools : public UBlueprintFunctionL
 	GENERATED_BODY()
 
 public:
-	// Empties a Widget Blueprint's designer tree and its property bindings (its window is built in C++, D23); false outside the editor
+	// Empties a Widget Blueprint's designer tree and its property bindings (its window is built in C++); false outside the editor
 	UFUNCTION(BlueprintCallable, Category = "Area Actions|Editor")
 	static bool ClearWidgetTree(UObject* WidgetBlueprint);
 };

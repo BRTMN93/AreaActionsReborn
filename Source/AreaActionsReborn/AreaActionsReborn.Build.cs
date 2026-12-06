@@ -39,6 +39,8 @@ public class AreaActionsReborn : ModuleRules
 		// AbstractInstance: the lightweight instance data. UBT warns that the .uplugin does not list the plugin; the game ships it inside
 		// FactoryGame, so it stays out of the .uplugin.
 		PublicDependencyModuleNames.AddRange(new string[] { "FactoryGame", "SML", "AbstractInstance" });
+		// The notice of newer versions on ficsit.app
+		PrivateDependencyModuleNames.AddRange(new string[] { "HTTP", "Json" });
 
 		// Developer test mode (-AATest=<Scenario>). The release gate decides whether a release build keeps it.
 		bool bWithTests = true;

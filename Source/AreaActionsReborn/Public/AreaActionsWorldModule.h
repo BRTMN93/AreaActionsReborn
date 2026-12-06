@@ -29,4 +29,8 @@ public:
 
 	// Phases seen in this process, one bit per ELifecyclePhase value (the test mode checks them)
 	static uint8 PhasesSeen;
+
+	// The OK of the notice of newer versions of the author's mods (AreaActionsUpdateCheck)
+	UFUNCTION()
+	void OnUpdateNoticeClosed(bool ConfirmClicked);
 };

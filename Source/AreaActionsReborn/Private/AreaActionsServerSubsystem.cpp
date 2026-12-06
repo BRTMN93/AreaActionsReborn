@@ -13,6 +13,7 @@ static TAutoConsoleVariable<float> CVarServerBudgetMs(TEXT("AreaActions.ServerBu
 	TEXT("Time per frame the server spends on area actions, for all players together (ms); 0 = one building per frame"));
 
 int32 AAreaActionsServerSubsystem::FinishedJobs = 0;
+double AAreaActionsServerSubsystem::LastMaxSliceMs = 0.0;
 int32 AAreaActionsServerSubsystem::ResultsWithoutPlayer = 0;
 
 void FAreaActionsJob::Finish(UWorld* World)
@@ -103,6 +104,7 @@ void AAreaActionsServerSubsystem::Tick(float DeltaSeconds)
 		UE_LOG(LogAreaActionsCpp, Display, TEXT("AAJOB %s items=%d frames=%d maxslice=%.2f code=%d buildings=%d"),
 			Job.GetName(), Job.GetItems(), Job.Frames, Job.MaxSliceMs, static_cast<int32>(Job.Result.Code), Job.Result.Buildings);
 		++FinishedJobs;
+		LastMaxSliceMs = Job.MaxSliceMs;
 		if (Job.HasPlayer())
 		{
 			Job.Rco->ClientResult(Job.RequestId, Job.Result);

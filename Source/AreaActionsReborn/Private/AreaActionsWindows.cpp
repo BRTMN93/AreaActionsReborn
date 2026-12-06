@@ -213,7 +213,7 @@ UWidget* UAreaActionsPlaceWindow::MakeCostAndDistance()
 	Unit->SetPadding(FMargin(6.0f, 0.0f, 0.0f, 0.0f));
 	Box->AddChildToVerticalBox(DistanceRow);
 
-	// The values the player used last (the settings actor, D21)
+	// The values the player used last (the settings actor)
 	if (const AActor* Settings = FindSettings(GetOwningPlayer()))
 	{
 		const FDoubleProperty* Now = FindFProperty<FDoubleProperty>(Settings->GetClass(), TEXT("ContainerDistance"));

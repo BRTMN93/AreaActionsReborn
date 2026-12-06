@@ -33,7 +33,7 @@ enum class EAreaActionsResultCode : uint8
 	Busy,
 	// Nothing in the area the action works on
 	NothingInArea,
-	// Every building the action works on already has the asked state (SetRecipe, decision D12)
+	// Every building the action works on already has the asked state (SetRecipe)
 	AlreadySet,
 	// Copy and Fill: the player has not got the build cost; Missing lists what lacks, nothing was built or taken
 	MissingItems,

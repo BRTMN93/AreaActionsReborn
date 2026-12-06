@@ -102,7 +102,7 @@ AAreaActionsTutorialSubsystem::AAreaActionsTutorialSubsystem()
 
 void AAreaActionsTutorialSubsystem::OnEquip(bool& ShowHelp)
 {
-	// The help shows by itself until the player saw it to its end, in any save (D21; the original kept it in the save)
+	// The help shows by itself until the player saw it to its end, in any save (the original kept it in the save)
 	ShowHelp = !AreaActionsSettings::GetBool(AreaActionsSettings::HelpDoneKey, false);
 	HasDoneFirstEquip = true;
 	UE_LOG(LogAreaActionsCpp, Display, TEXT("Tutorial OnEquip: help shows by itself %d"), ShowHelp ? 1 : 0);

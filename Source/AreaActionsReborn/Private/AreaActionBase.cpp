@@ -206,7 +206,7 @@ bool AAreaActionBase::OpenChoice(const FText& Title, const FText& Message, const
 		UE_LOG(LogAreaActionsCpp, Error, TEXT("%s: a question needs 2 answers and the player (%d answers)"), *GetClass()->GetName(), Answers.Num());
 		return false;
 	}
-	// The game's popup (D23): the first two answers keep the names the old window's buttons had (YesButton, NoButton), the others
+	// The game's popup: the first two answers keep the names the old window's buttons had (YesButton, NoButton), the others
 	// ChoiceButton<n>; a question without a Cancel answer gets one, which (as Escape) ends the action
 	TArray<UAreaActionsChoiceContent::FAnswer> Buttons;
 	bool bHasCancel = false;
@@ -291,7 +291,7 @@ void AAreaActionBase::ShowMessage(const FText& Title, const FText& Message)
 		Finish();
 		return;
 	}
-	// The game's own popup with its Confirm button (D23); closing it ends the action
+	// The game's own popup with its Confirm button; closing it ends the action
 	FPopupClosed Closed;
 	Closed.BindUFunction(this, GET_FUNCTION_NAME_CHECKED(AAreaActionBase, MessageClosed));
 	UFGBlueprintFunctionLibrary::AddPopupWithCloseDelegate(OwnerPC, Title, Message, Closed, PID_OK);

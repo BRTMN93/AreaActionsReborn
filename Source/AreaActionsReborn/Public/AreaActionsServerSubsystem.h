@@ -67,6 +67,8 @@ public:
 
 	// Jobs finished in this process, one per AAJOB result line (the test mode counts them)
 	static int32 FinishedJobs;
+	// The longest frame slice of the last finished job (ms), as its AAJOB line says
+	static double LastMaxSliceMs;
 	// Of those, the ones whose player had left, so the result went to nobody
 	static int32 ResultsWithoutPlayer;
 

@@ -7,7 +7,7 @@
 class UBorder;
 class UTextBlock;
 
-// Parent of the tool's menu Widget_AreaActionPopup, built here from the game's widgets (D23): Fly and Help buttons, the selection modes
+// Parent of the tool's menu Widget_AreaActionPopup, built here from the game's widgets: Fly and Help buttons, the selection modes
 // and the actions as the game's list buttons, the help steps under them. The Blueprint keeps its dispatchers (BuildStatusSelected,
 // ActionSelected), which the tool binds, and the help's texts (HelpMessages, NextText, DoneText, the *MessagesIdx lists).
 UCLASS(Abstract)

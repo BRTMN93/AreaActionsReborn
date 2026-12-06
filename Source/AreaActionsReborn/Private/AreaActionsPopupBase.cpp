@@ -314,7 +314,7 @@ void UAreaActionsPopupBase::NextClicked()
 		UpdateTutorial();
 		return;
 	}
-	// Done: the help does not show by itself again (the player's settings file, D21)
+	// Done: the help does not show by itself again (the player's settings file)
 	TutorialStep = INDEX_NONE;
 	UpdateTutorial();
 	TArray<AActor*> Found;

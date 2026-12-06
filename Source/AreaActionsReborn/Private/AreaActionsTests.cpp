@@ -102,6 +102,10 @@
 #include "Misc/CommandLine.h"
 #include "Misc/OutputDeviceRedirector.h"
 #include "Misc/FileHelper.h"
+#include "AreaActionsConfig.h"
+#include "AreaActionsUpdateCheck.h"
+#include "HAL/PlatformMisc.h"
+#include "HAL/FileManager.h"
 #include "Misc/Paths.h"
 #if !UE_SERVER
 #include "FGServerManager.h"
@@ -1414,7 +1418,7 @@ namespace
 		return true;
 	}
 
-	// The game's popup the player sees (the mod's messages and questions, D23), if any
+	// The game's popup the player sees (the mod's messages and questions), if any
 	UFGPopupWidget* ShownPopup(const FRun& R)
 	{
 		APlayerController* Player = R.GetPlayer();
@@ -1471,7 +1475,7 @@ namespace
 		return Array.Num() > 0 ? Cast<UUserWidget>(CastField<FObjectPropertyBase>(Property->Inner)->GetObjectPropertyValue(Array.GetRawPtr(Array.Num() - 1))) : nullptr;
 	}
 
-	// The scenarios name the windows as the original did; D23 made them the game's popups and C++ windows
+	// The scenarios name the windows as the original did; the port made them the game's popups and C++ windows
 	bool IsWindow(const UUserWidget* Window, const TCHAR* Name)
 	{
 		if (!Window)
@@ -1898,7 +1902,7 @@ namespace
 			const AFGBuildableManufacturer* Assembler = Machine(*S, 3);
 			Self.Check(Assembler && Assembler->GetCurrentRecipe() == Recipe(Asset::ReinforcedPlate), TEXT("Assembler keeps its recipe"));
 			CheckControlMachines(Self, *S, Asset::IronPlate, 6);
-			// D8: one crate with exactly the machines' items, sorted (AA-093)
+			// One crate with exactly the machines' items, sorted (AA-093)
 			const TArray<AFGCrate*> Crates = NewCrates(Self, *S);
 			const FCratesSeen Seen = SeeCrates(Crates, Self.ActingPlace());
 			if (Self.bClient)
@@ -1917,7 +1921,7 @@ namespace
 		});
 	}
 
-	// Machines that cannot take the recipe, or (D12) already use it: nothing changes and no crate appears
+	// Machines that cannot take the recipe, or already use it: nothing changes and no crate appears
 	void AddSetRecipeUnchanged(FRun& R, const TCHAR* MachinesRecipe, const TCHAR* PickRecipe, const TCHAR* Expected)
 	{
 		FSceneRef S = MakeShared<FScene>();
@@ -1997,7 +2001,7 @@ namespace
 			Self.Check(Water == 2000, FString::Printf(TEXT("water in the Constructor's input: %d of 2000"), Water));
 			Scene.Inside.Add(SpawnStorage(Self, Scene.Slot(3), 0, 0));
 			Scene.Inside.Add(SpawnBuildable(Self, Asset::Splitter, Scene.Slot(4)));
-			// D11: a power shard in the machine's upgrade slot stays
+			// A power shard in the machine's upgrade slot stays
 			// The slot filter refuses shards until research unlocks the slots, which a new game lacks
 			UFGInventoryComponent* Upgrades = Constructor && !Self.bClient ? Constructor->GetPotentialInventory() : nullptr;
 			int32 Shards = 0;
@@ -2042,7 +2046,7 @@ namespace
 			const AFGBuildableManufacturer* Constructor = Machine(*S, 2);
 			Self.Check(MachineItems(Constructor) == 0, FString::Printf(TEXT("Constructor empty: %d"), MachineItems(Constructor)));
 			const int32 Shards = Constructor ? Constructor->GetPotentialInventory()->GetNumItems(nullptr) : -1;
-			Self.Check(Shards == 1, FString::Printf(TEXT("power shard kept (D11): %d"), Shards));
+			Self.Check(Shards == 1, FString::Printf(TEXT("power shard kept: %d"), Shards));
 			const int32 CrateItems = Crate->IsValid() ? (*Crate)->GetInventory()->GetNumItems(nullptr) : 0;
 			Self.Check(CrateItems == 0, FString::Printf(TEXT("crate empty or gone: %d items, %s"), CrateItems, Crate->IsValid() ? TEXT("still there") : TEXT("gone")));
 			for (int32 Index = 0; Index < S->Controls.Num(); ++Index)
@@ -3025,6 +3029,14 @@ namespace
 			{
 				Cost.FindOrAdd(Ingredient.ItemClass) += Ingredient.Amount * Times;
 			}
+			// A Blueprint Designer's copy comes with its storage, which the game's hologram charges with it
+			if (const AFGBuildableBlueprintDesigner* Designer = Cast<AFGBuildableBlueprintDesigner>(Piece.Class->GetDefaultObject()); Designer && Designer->mDefaultStorageRecipe)
+			{
+				for (const FItemAmount& Ingredient : UFGRecipe::GetIngredients(R.GetWorld(), Designer->mDefaultStorageRecipe))
+				{
+					Cost.FindOrAdd(Ingredient.ItemClass) += Ingredient.Amount;
+				}
+			}
 		}
 		return Cost;
 	}
@@ -3163,14 +3175,14 @@ namespace
 	}
 
 	// A copy scene: the pattern and the area; the world's counts after it
-	void AddCopyScene(FRun& R, const FSceneRef& S, const FCopyRef& C, TFunction<void(FRun&, FScene&, FCopyState&)> Build)
+	void AddCopyScene(FRun& R, const FSceneRef& S, const FCopyRef& C, TFunction<void(FRun&, FScene&, FCopyState&)> Build, double Side = 0.0)
 	{
 		AddScene(R, S, 4000.0, [C, Build](FRun& Self, FScene& Scene)
 		{
 			Build(Self, Scene, *C);
 			C->Pivot = PlacesCenter(*C);
 			Self.Step(FString::Printf(TEXT("pattern: %d pieces at %s, places centre %s"), C->Pattern.Num(), *C->Base.ToCompactString(), *C->Pivot.ToCompactString()));
-		});
+		}, Side);
 		AddBoth(R, [C](FRun& Self)
 		{
 			CountWorld(Self, *C);
@@ -3344,6 +3356,113 @@ namespace
 		});
 	}
 
+	// The cost of a Blueprint Designer's copy is the designer's recipe plus its storage's (mDefaultStorageRecipe): first the inventory
+	// holds the designer's part only (one item short of it when the storage's recipe has no ingredients), so nothing is built or taken;
+	// then the whole cost, taken to the item
+	void AddCopyCostDesigner(FRun& R)
+	{
+		FSceneRef S = MakeShared<FScene>();
+		FCopyRef C = MakeShared<FCopyState>();
+		AddCopyScene(R, S, C, [](FRun& Self, FScene& Scene, FCopyState& State)
+		{
+			State.Base = Ground(Self, Scene.Center);
+			AFGBuildable* Designer = AddActor(Self, Scene, State, TEXT("Build_BlueprintDesigner"), TEXT("Recipe_BlueprintDesigner"), FTransform(State.Base));
+			// The game's hologram builds the storage with the designer; a spawned one gets it as the copy's does
+			if (Designer)
+			{
+				const AFGBuildable* Storage = AreaActionsBuildings::MakeDesignerStorage(Cast<AFGBuildableBlueprintDesigner>(Designer), nullptr);
+				Self.Check(Storage != nullptr, FString::Printf(TEXT("the designer's storage: %s"), *GetNameSafe(Storage)));
+			}
+			AddControlStorages(Self, Scene);
+		});
+		// The designers around the scene and its copy 100 m along X, and how many of them have their storage
+		const auto Designers = [S](FRun& Self, int32& Count, int32& WithStorage)
+		{
+			static const FObjectPropertyBase* Property = FindFProperty<FObjectPropertyBase>(AFGBuildableBlueprintDesigner::StaticClass(), TEXT("mStorage"));
+			const FBox Near(S->Center - FVector(5000.0, 5000.0, 5000.0), S->Center + FVector(15000.0, 5000.0, 5000.0));
+			Count = WithStorage = 0;
+			for (TActorIterator<AFGBuildableBlueprintDesigner> It(Self.GetWorld()); It; ++It)
+			{
+				if (!Near.IsInsideOrOn(It->GetActorLocation()))
+				{
+					continue;
+				}
+				++Count;
+				WithStorage += Property && Property->GetObjectPropertyValue_InContainer(*It) ? 1 : 0;
+			}
+		};
+		R.Steps.Add([C](FRun& Self)
+		{
+			SetCostSources(Self, *C, CostNone, CostNone, CostNone, CostNone);
+			// The designer's own recipe only: the storage's items are missing
+			UFGInventoryComponent* Inventory = PlayerInventory(Self);
+			AreaActionsBuildings::FItemCounts Part;
+			for (const FItemAmount& Ingredient : UFGRecipe::GetIngredients(Self.GetWorld(), C->Pattern[0].BuiltWith))
+			{
+				Part.FindOrAdd(Ingredient.ItemClass) += Ingredient.Amount;
+			}
+			const AFGBuildableBlueprintDesigner* Default = Cast<AFGBuildableBlueprintDesigner>(C->Pattern[0].Class->GetDefaultObject());
+			const TSubclassOf<UFGRecipe> StorageRecipe = Default ? Default->mDefaultStorageRecipe : nullptr;
+			AreaActionsBuildings::FItemCounts Storage;
+			for (const FItemAmount& Ingredient : UFGRecipe::GetIngredients(Self.GetWorld(), StorageRecipe))
+			{
+				Storage.FindOrAdd(Ingredient.ItemClass) += Ingredient.Amount;
+			}
+			Self.Step(FString::Printf(TEXT("the designer's recipe %s; its storage's recipe %s: %s"), *ItemsText(Part), *GetNameSafe(StorageRecipe),
+				Storage.IsEmpty() ? TEXT("no ingredients") : *ItemsText(Storage)));
+			int32 Whole = 0, Own = 0;
+			for (const TPair<TSubclassOf<UFGItemDescriptor>, int32>& Entry : C->Cost)
+			{
+				Whole += Entry.Value;
+				Own += Part.FindRef(Entry.Key) + Storage.FindRef(Entry.Key);
+			}
+			// The cost is the designer's plus the storage's, to the item; a storage recipe without ingredients adds nothing, and then one item
+			// of the designer's own short stands for the missing part
+			Self.Check(Whole == Own && C->Cost.Num() >= Part.Num(),
+				FString::Printf(TEXT("the cost %s is the designer's %s plus the storage's"), *ItemsText(C->Cost), *ItemsText(Part)));
+			if (Storage.IsEmpty() && !Part.IsEmpty())
+			{
+				for (TPair<TSubclassOf<UFGItemDescriptor>, int32>& Entry : Part)
+				{
+					--Entry.Value;
+					break;
+				}
+			}
+			for (const TPair<TSubclassOf<UFGItemDescriptor>, int32>& Entry : Part)
+			{
+				if (Entry.Value > 0)
+				{
+					Inventory->AddStack(FInventoryStack(Entry.Value, Entry.Key), true);
+				}
+				C->Inventory.Add(Entry.Key, Inventory->GetNumItems(Entry.Key));
+			}
+			return EStep::Next;
+		});
+		AddCopy(R, S, C, FVector(100, 0, 0), 0.0, true);
+		R.Steps.Add([S, C, Designers](FRun& Self)
+		{
+			Self.Check(S->Message.StartsWith(TEXT("Missing: ")), FString::Printf(TEXT("designer's part only: result '%s' lists what is missing"), *S->Message));
+			CheckSources(Self, *C, CostNone, CostNone, CostNone, TEXT("designer's part only, nothing taken"));
+			CheckNothingBuilt(Self, *C, TEXT("designer's part only, nothing built"));
+			int32 Count = 0, WithStorage = 0;
+			Designers(Self, Count, WithStorage);
+			Self.Check(Count == 1 && WithStorage == 1, FString::Printf(TEXT("designer's part only: designers %d, with storage %d (want 1, 1)"), Count, WithStorage));
+			return EStep::Next;
+		});
+		R.Steps.Add([C](FRun& Self) { SetCostSources(Self, *C, CostAll, CostNone, CostNone, CostNone); return EStep::Next; });
+		AddCopy(R, S, C, FVector(100, 0, 0), 0.0, true);
+		AddCheckMessage(R, S, TEXT("Copied 1 buildings."));
+		R.Steps.Add(WaitFrames(30));
+		R.Steps.Add([C, Designers](FRun& Self)
+		{
+			CheckSources(Self, *C, CostAll, CostNone, CostNone, TEXT("whole cost, paid"));
+			int32 Count = 0, WithStorage = 0;
+			Designers(Self, Count, WithStorage);
+			Self.Check(Count == 2 && WithStorage == 2, FString::Printf(TEXT("whole cost: designers %d, with storage %d (want 2, 2)"), Count, WithStorage));
+			return EStep::Next;
+		});
+	}
+
 	void AddCopyNoCost(FRun& R)
 	{
 		FSceneRef S = MakeShared<FScene>();
@@ -3491,7 +3610,7 @@ namespace
 		R.Steps.Add([C](FRun& Self)
 		{
 			Self.Check(AAreaActionsPreview::LiveGhosts == 9, FString::Printf(TEXT("ghosts %d (want 9)"), AAreaActionsPreview::LiveGhosts));
-			// D20: the game's own holograms, except the beam (its length)
+			// The game's own holograms, except the beam (its length)
 			int32 Holograms = 0;
 			// The build gun's colour comes from the custom depth stencil: each hologram's building meshes have the valid one (its guidelines,
 			// ports and clearance keep their own, as in the build gun), and so has every instanced mesh of the preview
@@ -3526,7 +3645,7 @@ namespace
 		});
 	}
 
-	// D7: the preview shows ghosts, not buildings; Cancel and the tool put away leave none; a save made meanwhile has no copies
+	// The preview shows ghosts, not buildings; Cancel and the tool put away leave none; a save made meanwhile has no copies
 	void AddPreview(FRun& R)
 	{
 		FSceneRef S = MakeShared<FScene>();
@@ -3664,6 +3783,108 @@ namespace
 		R.Steps.Add([C](FRun& Self)
 		{
 			CheckNothingBuilt(Self, *C, TEXT("refused request"));
+			Self.StepTimeoutSec = 30.0;
+			return EStep::Next;
+		});
+	}
+
+	// The standing lightweight buildings of one class
+	int32 LightweightCountOf(UWorld* World, UClass* Class)
+	{
+		int32 Count = 0;
+		AFGLightweightBuildableSubsystem* Lightweights = AFGLightweightBuildableSubsystem::Get(World);
+		if (const TArray<FRuntimeBuildableInstanceData>* Instances = Lightweights && Class ? Lightweights->GetAllLightweightBuildableInstances().Find(Class) : nullptr)
+		{
+			Count = Algo::CountIf(*Instances, [](const FRuntimeBuildableInstanceData& Data) { return Data.IsValid(); });
+		}
+		return Count;
+	}
+
+	// Not a gate scenario, a tool (AA-121): one Fill of 170,000 foundations of one class over a big save, 25 m above the test place, with
+	// the request limit raised for it; the result is saved as AA_Gate_BigSave300 (some 300,000 buildings) for BigSaveFill300
+	void AddGrowBigSave(FRun& R)
+	{
+		FSceneRef S = MakeShared<FScene>();
+		FCopyRef C = MakeShared<FCopyState>();
+		TSharedRef<int32> Saved = MakeShared<int32>(-1);
+		AddCopyScene(R, S, C, [](FRun& Self, FScene& Scene, FCopyState& State)
+		{
+			State.Base = Ground(Self, Scene.Center) + FVector(0, 0, 2500);
+			AddLightweight(Self, State, TEXT("Build_Foundation_8x1_01"), TEXT("Recipe_Foundation_8x1_01"), FTransform(State.Base));
+			AddControlStorages(Self, Scene);
+			Scene.Inside.Add(Scene.Controls[0]);
+		});
+		R.Steps.Add([](FRun& Self)
+		{
+			IConsoleVariable* Limit = IConsoleManager::Get().FindConsoleVariable(TEXT("AreaActions.MaxSpawnPerRequest"));
+			if (Self.Check(Limit != nullptr, TEXT("request limit raised to 200000")))
+			{
+				Limit->Set(200000, ECVF_SetByCode);
+			}
+			Self.StepTimeoutSec = 3600.0;
+			return EStep::Next;
+		});
+		AddOpenAction(R, TEXT("Fill"));
+		AddFillWindow(R, FVector(0, 0, 0), FIntVector(100, 100, 17), FVector2D(0, 0), false);
+		AddResultWindow(R, S);
+		AddCheckMessage(R, S, TEXT("Filled with 169,999 buildings."));
+		R.Steps.Add([Saved](FRun& Self)
+		{
+			IConsoleManager::Get().FindConsoleVariable(TEXT("AreaActions.MaxSpawnPerRequest"))->Set(10000, ECVF_SetByCode);
+			Self.Step(FString::Printf(TEXT("the save now: %d building actors, %d lightweight buildings, %d foundations 8x1"), ActorCount(Self.GetWorld()), LightweightCount(Self.GetWorld()),
+				LightweightCountOf(Self.GetWorld(), GameClass(TEXT("Build_Foundation_8x1_01")))));
+			UFGSaveSession* Session = UFGSaveSession::Get(Self.GetWorld());
+			if (Self.Check(Session != nullptr, TEXT("save session")))
+			{
+				Session->SaveGame(TEXT("AA_Gate_BigSave300"), FOnSaveGameComplete::CreateLambda([Saved](bool bOk, const FText& Error, void*)
+				{
+					*Saved = bOk ? 1 : 0;
+					UE_LOG(LogAreaActionsCpp, Display, TEXT("AATEST save done: %d %s"), bOk, *Error.ToString());
+				}), nullptr);
+			}
+			return EStep::Next;
+		});
+		R.Steps.Add([Saved](FRun& Self)
+		{
+			if (*Saved < 0)
+			{
+				return EStep::Wait;
+			}
+			Self.Check(*Saved == 1, TEXT("saved AA_Gate_BigSave300"));
+			Self.StepTimeoutSec = 30.0;
+			return EStep::Next;
+		});
+	}
+
+	// AA-121: on a save of at least 300,000 buildings, 100,000 of them foundations of one class, a small Fill of that class: the server's
+	// check of the standing buildings (DropDuplicates) reads all of them, the mod's longest slice of the job stays within 50 ms
+	void AddBigSaveFill300(FRun& R)
+	{
+		FSceneRef S = MakeShared<FScene>();
+		FCopyRef C = MakeShared<FCopyState>();
+		// 150 m to the side of the test place: GrowBigSave's foundations stand from the test place along +X and +Y
+		AddCopyScene(R, S, C, BuildSingle, -15000.0);
+		R.Steps.Add([](FRun& Self)
+		{
+			const int32 Total = ActorCount(Self.GetWorld()) + LightweightCount(Self.GetWorld());
+			const int32 OfClass = LightweightCountOf(Self.GetWorld(), GameClass(TEXT("Build_Foundation_8x1_01")));
+			// Set by the Fill's job alone: a job that never ran leaves -1 and fails below
+			AAreaActionsServerSubsystem::LastMaxSliceMs = -1.0;
+			Self.Check(Total >= 300000 && OfClass >= 100000, FString::Printf(TEXT("the save: %d buildings (300,000), %d foundations 8x1 (100,000)"), Total, OfClass));
+			Self.MaxFrameMs = 0.0;
+			Self.bMeasureFrames = true;
+			Self.StepTimeoutSec = 600.0;
+			return EStep::Next;
+		});
+		AddOpenAction(R, TEXT("Fill"));
+		AddFillWindow(R, FVector(1, 1, 0), FIntVector(10, 10, 1), FVector2D(0, 0), false);
+		AddResultWindow(R, S);
+		AddCheckMessage(R, S, TEXT("Filled with 99 buildings."));
+		R.Steps.Add(StopMeasuring());
+		R.Steps.Add([](FRun& Self)
+		{
+			Self.Check(AAreaActionsServerSubsystem::LastMaxSliceMs >= 0.0 && AAreaActionsServerSubsystem::LastMaxSliceMs <= 50.0, FString::Printf(TEXT("Fill on the big save: the mod's longest server slice %.2f ms (50); longest frame %.1f ms"),
+				AAreaActionsServerSubsystem::LastMaxSliceMs, Self.MaxFrameMs));
 			Self.StepTimeoutSec = 30.0;
 			return EStep::Next;
 		});
@@ -4470,7 +4691,7 @@ namespace
 		AddOpenAction(R, TEXT("MassDismantle"));
 		AddOnWindow(R, TEXT("Widget_MessageYesNo"), [ButtonName, Want](FRun& Self, UUserWidget* Window)
 		{
-			// The answers are named after what they do (D16)
+			// The answers are named after what they do
 			// The game's button (Widget_StandardButton) keeps its label in mText
 			const UWidget* Button = Window->GetWidgetFromName(ButtonName);
 			const FTextProperty* Text = Button ? FindFProperty<FTextProperty>(Button->GetClass(), TEXT("mText")) : nullptr;
@@ -5028,7 +5249,7 @@ namespace
 
 	// AA-098 (1): Copy (a pattern of 25 foundations) and Fill (one foundation, 29 copies) with build cost, one copy a frame, a save while
 	// the job is half done, the save loaded: the items in the cost's sources and the cost of the copies that stand add up to what the
-	// sources held before, to the item (D22: each copy is paid in the frame it is built)
+	// sources held before, to the item (each copy is paid in the frame it is built)
 	void AddSaveDuringCopy(FRun& R, bool bFill)
 	{
 		struct FCopySave
@@ -5758,7 +5979,7 @@ namespace
 
 	// AA-095: the client fills with build cost, paid from a container next to it; the server builds one copy a frame (budget 0) and the
 	// client leaves on the way. The server builds every copy and takes the cost once. With bRefuse every 10th copy counts as refused by
-	// the game: a copy is paid when it is built (D22), so a refused one costs nothing and no crate is made
+	// the game: a copy is paid when it is built, so a refused one costs nothing and no crate is made
 	// bOwn: the cost is in the leaving player's own inventory instead (AA-102 point 4): what the server makes of it is written down
 	void AddDisconnectCopy(FRun& R, bool bRefuse, bool bOwn = false)
 	{
@@ -5847,7 +6068,7 @@ namespace
 					FString::Printf(TEXT("cost taken once: %s near container %d (want %d), far %d (want %d), depot %d (want %d)"), *GetNameSafe(Entry.Key), Near, WantNear,
 						StorageCount(C->FarBox, Entry.Key), C->Far.FindRef(Entry.Key), DepotCount(Self.GetWorld(), Entry.Key), C->Depot.FindRef(Entry.Key)));
 			}
-			// D22: the refused copies were never paid, nothing goes back
+			// The refused copies were never paid, nothing goes back
 			const TArray<AFGCrate*> Crates = NewCrates(Self, *S);
 			Self.Check(Crates.IsEmpty(), FString::Printf(TEXT("%d refused copies cost nothing with the player gone: %d crates (want 0)"), Refused, Crates.Num()));
 			return EStep::Next;
@@ -6305,7 +6526,7 @@ namespace
 	}
 
 	// AA-060 point 2: the help in the menu, its Next, Prev and Done buttons; after Done it does not come back by itself (another taking of
-	// the tool, a save and a load), the Help button shows it always. The player's settings file keeps Done (D21).
+	// the tool, a save and a load), the Help button shows it always. The player's settings file keeps Done.
 	void AddTutorial(FRun& R)
 	{
 		AddEquipTool(R);
@@ -7705,6 +7926,190 @@ namespace
 		});
 	}
 
+	// AA-123: the notice of newer versions of the author's mods, with pretended answers and a pretended second mod (RailDispatch 1.6.0):
+	// one question with aliases for the loaded mods only, one window for all, OK remembers the versions in the shared file, the marker
+	// keeps a second mod of the protocol quiet, a failed question shows nothing and logs no Error, the setting switches it off
+	void AddUpdateNoticeGroup(FRun& R)
+	{
+		namespace Upd = AreaActionsUpdateCheck;
+		struct FState
+		{
+			int32 Notices = 0;
+			TSharedPtr<FErrorCounter> Errors;
+		};
+		TSharedRef<FState> State = MakeShared<FState>();
+		const auto Answer = [](const FString& First, const FString& Second)
+		{
+			return FString::Printf(TEXT("{\"data\":{\"m0\":{\"latestVersions\":{\"release\":{\"version\":\"%s\"}}},\"m1\":{\"latestVersions\":{\"release\":{\"version\":\"%s\"}}}}}"), *First, *Second);
+		};
+		const auto Mods = []()
+		{
+			FVersion Rd;
+			FString Why;
+			Rd.ParseVersion(TEXT("1.6.0"), Why);
+			TArray<Upd::FMod> Both = { { TEXT("AreaActionsReborn"), TEXT("Area Actions Reborn"), FVersion(2, 0, 2) }, { TEXT("RailDispatch"), TEXT("RailDispatch"), Rd } };
+			return Both;
+		};
+		const auto Bytes = [](const FString& Text)
+		{
+			FTCHARToUTF8 Utf8(*Text);
+			return TArray<uint8>(reinterpret_cast<const uint8*>(Utf8.Get()), Utf8.Length());
+		};
+		// What the module and the answer reader do, without the network
+		R.Steps.Add([Answer, Mods, Bytes](FRun& Self)
+		{
+			// The test runs load SML and this mod only (run_scenario.ps1); a game with RailDispatch loaded asks about both
+			const TArray<Upd::FMod> Loaded = Upd::Installed(Self.GetWorld());
+			Self.Check(Loaded.Num() == 1 && Loaded[0].Reference == TEXT("AreaActionsReborn"), FString::Printf(TEXT("loaded mods of the author: %d, first %s (want 1, AreaActionsReborn)"),
+				Loaded.Num(), Loaded.IsEmpty() ? TEXT("none") : *Loaded[0].Reference));
+			const FString One = Upd::BuildQuery(Loaded);
+			Self.Check(One == TEXT("{\"query\":\"{m0:getModByReference(modReference:\\\"AreaActionsReborn\\\"){latestVersions{release{version}}}}\"}"),
+				FString::Printf(TEXT("question for the loaded mod only, references only: %s"), *One));
+			const FString Two = Upd::BuildQuery(Mods());
+			Self.Check(Two.Contains(TEXT("m0:getModByReference(modReference:\\\"AreaActionsReborn\\\")")) && Two.Contains(TEXT("m1:getModByReference(modReference:\\\"RailDispatch\\\")")),
+				FString::Printf(TEXT("one question with an alias per mod: %s"), *Two));
+			TMap<FString, FString> Latest;
+			FString Why;
+			bool bRead = Upd::ReadLatest(200, Bytes(Answer(TEXT("9.0.0"), TEXT("9.1.0"))), Mods(), Latest, Why);
+			Self.Check(bRead && Latest.FindRef(TEXT("AreaActionsReborn")) == TEXT("9.0.0") && Latest.FindRef(TEXT("RailDispatch")) == TEXT("9.1.0"),
+				FString::Printf(TEXT("answer read: %d mods"), Latest.Num()));
+			bRead = Upd::ReadLatest(200, Bytes(Answer(TEXT("9.0.0-beta"), TEXT("\xFF11.0.0"))), Mods(), Latest, Why);
+			Self.Check(bRead && Latest.IsEmpty(), FString::Printf(TEXT("versions not x.y.z left out: %d"), Latest.Num()));
+			bRead = Upd::ReadLatest(200, Bytes(TEXT("{\"data\":{\"m0\":null,\"m1\":{\"latestVersions\":{\"release\":{\"version\":\"9.1.0\"}}}}}")), Mods(), Latest, Why);
+			Self.Check(bRead && Latest.Num() == 1 && Latest.Contains(TEXT("RailDispatch")), FString::Printf(TEXT("a mod missing on the site left out: %d"), Latest.Num()));
+			// The reason is read after the call: the message's arguments may be evaluated before the condition's
+			bRead = Upd::ReadLatest(200, Bytes(FString::ChrN(5000, TEXT(' ')) + TEXT("{}")), Mods(), Latest, Why);
+			Self.Check(!bRead && Why.Contains(TEXT("bytes")), FString::Printf(TEXT("too big: %s"), *Why));
+			bRead = Upd::ReadLatest(200, Bytes(TEXT("<html>")), Mods(), Latest, Why);
+			Self.Check(!bRead && Why.Contains(TEXT("JSON")), FString::Printf(TEXT("not JSON: %s"), *Why));
+			bRead = Upd::ReadLatest(500, Bytes(Answer(TEXT("9.0.0"), TEXT("9.1.0"))), Mods(), Latest, Why);
+			Self.Check(!bRead && Why.Contains(TEXT("500")), FString::Printf(TEXT("HTTP 500: %s"), *Why));
+			const TMap<FString, FString> Newer = { { TEXT("AreaActionsReborn"), TEXT("9.0.0") }, { TEXT("RailDispatch"), TEXT("9.1.0") } };
+			const TMap<FString, FString> SameAsOwn = { { TEXT("AreaActionsReborn"), TEXT("2.0.2") }, { TEXT("RailDispatch"), TEXT("1.6.0") } };
+			const TMap<FString, FString> OneNewer = { { TEXT("AreaActionsReborn"), TEXT("2.0.2") }, { TEXT("RailDispatch"), TEXT("1.6.1") } };
+			Self.Check(Upd::ToShow(Mods(), Newer, {}).Num() == 2 && Upd::ToShow(Mods(), OneNewer, {}).Num() == 1 && Upd::ToShow(Mods(), SameAsOwn, {}).IsEmpty()
+				&& Upd::ToShow(Mods(), Newer, Newer).IsEmpty() && Upd::ToShow(Mods(), Newer, { { TEXT("RailDispatch"), TEXT("not a version") } }).Num() == 2,
+				TEXT("mods to show: 2 newer, 1 newer, none newer, all closed, a bad closed version"));
+			// The real start after this test's load was skipped (a test run without -AATestUpdateCheck): the marker is still free
+			Self.Check(Upd::ClaimMarker(TEXT("AreaActionsReborn")) && Upd::ClaimMarker(TEXT("AreaActionsReborn")) && !Upd::ClaimMarker(TEXT("RailDispatch")),
+				TEXT("marker: taken by Area Actions Reborn, a second mod of the protocol (pretended RailDispatch) stays quiet"));
+			return EStep::Next;
+		});
+		// Both mods newer: one question, one window with both
+		R.Steps.Add([State, Answer, Mods](FRun& Self)
+		{
+			Upd::bTestFile = true;
+			IFileManager::Get().Delete(*Upd::DismissedPath(), false, true, true);
+			Upd::TestInstalled = Mods();
+			Upd::TestAnswer = Answer(TEXT("9.0.0"), TEXT("9.1.0"));
+			Upd::bKnown = false;
+			Upd::bAsked = false;
+			Upd::Questions = 0;
+			State->Notices = Upd::Notices;
+			const Upd::EStart Started = Upd::Start(UAreaActionsWorldModule::Get(Self.GetWorld()));
+			Self.Check(Started == Upd::EStart::Asked && Upd::Questions == 1, FString::Printf(TEXT("first load: asked %d, questions %d"), Started == Upd::EStart::Asked, Upd::Questions));
+			Self.StepTimeoutSec = 30.0;
+			return EStep::Next;
+		});
+		const auto AddNotice = [&R, State](const TArray<FString>& Want, const TArray<FString>& NotWanted, const TCHAR* When)
+		{
+			R.Steps.Add([State, Want, NotWanted, When](FRun& Self)
+			{
+				UFGPopupWidget* Popup = ShownPopup(Self);
+				const FString Body = PopupBody(Popup);
+				if (!Body.Contains(TEXT("Newer versions")))
+				{
+					return EStep::Wait;
+				}
+				Self.Check(Upd::Notices == State->Notices + 1, FString::Printf(TEXT("%s: one notice (%d)"), When, Upd::Notices - State->Notices));
+				for (const FString& Line : Want)
+				{
+					Self.Check(Body.Contains(Line), FString::Printf(TEXT("%s: notice has '%s'"), When, *Line));
+				}
+				for (const FString& Line : NotWanted)
+				{
+					Self.Check(!Body.Contains(Line), FString::Printf(TEXT("%s: notice without '%s'"), When, *Line));
+				}
+				Self.Check(PressButton(Popup, TEXT("OkButton")), FString::Printf(TEXT("%s: OK"), When));
+				State->Notices = Upd::Notices;
+				return EStep::Next;
+			});
+			R.Steps.Add(WaitFrames(10));
+		};
+		AddNotice({ TEXT("Area Actions Reborn 9.0.0 (you have 2.0.2)"), TEXT("RailDispatch 9.1.0 (you have 1.6.0)") }, {}, TEXT("both newer"));
+		// OK remembered both; the next load asks nothing and shows nothing
+		R.Steps.Add([State](FRun& Self)
+		{
+			const TMap<FString, FString> Dismissed = Upd::ReadDismissed();
+			Self.Check(Dismissed.FindRef(TEXT("AreaActionsReborn")) == TEXT("9.0.0") && Dismissed.FindRef(TEXT("RailDispatch")) == TEXT("9.1.0"),
+				FString::Printf(TEXT("remembered in %s: %d versions"), *FPaths::GetCleanFilename(Upd::DismissedPath()), Dismissed.Num()));
+			const Upd::EStart Started = Upd::Start(UAreaActionsWorldModule::Get(Self.GetWorld()));
+			Self.Check(Started == Upd::EStart::Known && Upd::Questions == 1, FString::Printf(TEXT("next load: from the known answer %d, questions %d"), Started == Upd::EStart::Known, Upd::Questions));
+			return EStep::Next;
+		});
+		R.Steps.Add(WaitSeconds(4.0));
+		R.Steps.Add([State](FRun& Self)
+		{
+			Self.Check(Upd::Notices == State->Notices && !PopupBody(ShownPopup(Self)).Contains(TEXT("Newer versions")), TEXT("next load: no notice"));
+			// A newer version of one mod comes out
+			Upd::KnownLatest.Add(TEXT("AreaActionsReborn"), TEXT("9.0.1"));
+			Upd::Start(UAreaActionsWorldModule::Get(Self.GetWorld()));
+			return EStep::Next;
+		});
+		AddNotice({ TEXT("Area Actions Reborn 9.0.1 (you have 2.0.2)") }, { TEXT("RailDispatch") }, TEXT("one newer"));
+		// The setting off, then another mod's marker
+		R.Steps.Add([State](FRun& Self)
+		{
+			UAreaActionsWorldModule* Module = UAreaActionsWorldModule::Get(Self.GetWorld());
+			UAreaActionsConfig::SetCheckForUpdatesForTest(Self.GetWorld(), false);
+			Self.Check(Upd::Start(Module) == Upd::EStart::SwitchedOff, TEXT("setting off: no question"));
+			Self.Check(Upd::WithoutSwitchedOff(Upd::TestInstalled).Num() == 1, TEXT("setting off: in the shared file, so another mod that asks leaves this one out"));
+			UAreaActionsConfig::SetCheckForUpdatesForTest(Self.GetWorld(), true);
+			FPlatformMisc::SetEnvironmentVar(Upd::MarkerName, TEXT("RailDispatch"));
+			Self.Check(Upd::Start(Module) == Upd::EStart::OtherOwner && Upd::Questions == 1, TEXT("marker of another mod: no question"));
+			FPlatformMisc::SetEnvironmentVar(Upd::MarkerName, TEXT("AreaActionsReborn"));
+			// Start wrote this mod's setting back on; a pretended RailDispatch with its setting off is left out of the question and of the notice
+			Upd::WriteSwitchedOff(TEXT("RailDispatch"), true);
+			const TArray<Upd::FMod> Asked = Upd::WithoutSwitchedOff(Upd::TestInstalled);
+			Self.Check(Asked.Num() == 1 && Asked[0].Reference == TEXT("AreaActionsReborn"), FString::Printf(TEXT("RailDispatch switched off: %d mods asked about"), Asked.Num()));
+			Upd::WriteSwitchedOff(TEXT("RailDispatch"), false);
+			// No network: the question to a closed port fails
+			Upd::bKnown = false;
+			Upd::bAsked = false;
+			Upd::TestAnswer.Reset();
+			Upd::TestUrl = TEXT("http://127.0.0.1:9/");
+			State->Errors = MakeShared<FErrorCounter>();
+			State->Notices = Upd::Notices;
+			Self.Check(Upd::Start(Module) == Upd::EStart::Asked, TEXT("no network: asked"));
+			return EStep::Next;
+		});
+		R.Steps.Add([State](FRun& Self)
+		{
+			if (Upd::LastFailure.IsEmpty())
+			{
+				return EStep::Wait;
+			}
+			Self.Check(Upd::LastFailure.Contains(TEXT("no answer")) && Upd::Notices == State->Notices && State->Errors->Errors == 0,
+				FString::Printf(TEXT("no network: '%s', notices %d, mod Error lines %d"), *Upd::LastFailure, Upd::Notices - State->Notices, State->Errors->Errors));
+			// One question per process, also after a failed one
+			Self.Check(Upd::Start(UAreaActionsWorldModule::Get(Self.GetWorld())) == Upd::EStart::Known && Upd::Questions == 2, FString::Printf(TEXT("after the failed question: no second one (questions %d)"), Upd::Questions));
+			// A too big answer the same way
+			Upd::bAsked = false;
+			Upd::TestUrl.Reset();
+			Upd::TestAnswer = FString::ChrN(5000, TEXT(' '));
+			Upd::Start(UAreaActionsWorldModule::Get(Self.GetWorld()));
+			Self.Check(Upd::LastFailure.Contains(TEXT("bytes")) && Upd::Notices == State->Notices && State->Errors->Errors == 0,
+				FString::Printf(TEXT("too big answer: '%s', no notice, no Error"), *Upd::LastFailure));
+			State->Errors.Reset();
+			Upd::TestAnswer.Reset();
+			Upd::TestInstalled.Reset();
+			IFileManager::Get().Delete(*Upd::DismissedPath(), false, true, true);
+			Upd::bTestFile = false;
+			Self.StepTimeoutSec = 30.0;
+			return EStep::Next;
+		});
+	}
+
 	// Not a gate scenario, a measurement: the world's own long frames while no action runs (with -AATestHitchStacks the log says where
 	// the game thread is in them)
 	void AddIdleFrames(FRun& R)
@@ -8045,6 +8450,11 @@ namespace
 			AddCopyNoCost(R);
 			return true;
 		}
+		if (R.Scenario == TEXT("CopyCostDesigner"))
+		{
+			AddCopyCostDesigner(R);
+			return true;
+		}
 		if (R.Scenario == TEXT("CopyCostDepot"))
 		{
 			AddCopyCostDepot(R);
@@ -8093,6 +8503,21 @@ namespace
 		if (R.Scenario == TEXT("SelectLightweight"))
 		{
 			AddSelectLightweight(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("UpdateNoticeGroup"))
+		{
+			AddUpdateNoticeGroup(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("GrowBigSave"))
+		{
+			AddGrowBigSave(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("BigSaveFill300"))
+		{
+			AddBigSaveFill300(R);
 			return true;
 		}
 		if (R.Scenario == TEXT("FillLarge"))
@@ -8592,7 +9017,7 @@ void FAreaActionsTests::StartFromCommandLine(UWorld* World)
 		UE_LOG(LogAreaActionsCpp, Display, TEXT("AATEST %s step dedicated server in %s, waiting for the game map"), *Name, *World->GetMapName());
 		return;
 	}
-	// Every scenario starts as a player who never used the tool (D21: the settings file of the test mode)
+	// Every scenario starts as a player who never used the tool (the settings file of the test mode)
 	AreaActionsSettings::ResetForTest();
 	Run = MakeUnique<FRun>();
 	Run->Name = Name;
