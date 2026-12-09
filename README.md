@@ -48,6 +48,6 @@ The module has a test mode for development: the game started with `-AATest=<Scen
 
 ## Credits and licence
 
-Original mod: Mircea Roata. Port to Satisfactory 1.x: BRTMN. The icon is based on the icon of the original Area Actions.
+Original mod: Mircea Roata. Port to Satisfactory 1.x: BRTMN. The icon is based on the icon of the original Area Actions. Credit for the original icon, which is not covered by the GPL-3.0 licence of this mod: Icon by Deantendo based on icon made by [Freepik](https://www.flaticon.com/authors/freepik) from [www.flaticon.com](http://www.flaticon.com/)
 
 GPL-3.0, see [LICENSE](LICENSE).
