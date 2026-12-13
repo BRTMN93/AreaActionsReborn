@@ -1,5 +1,6 @@
 #include "AreaActionsWindows.h"
 #include "AreaActionsLog.h"
+#include "AreaActionsServerSubsystem.h"
 #include "Blueprint/WidgetBlueprintLibrary.h"
 #include "Blueprint/WidgetTree.h"
 #include "Buildables/FGBuildableManufacturer.h"
@@ -49,6 +50,7 @@ FText UAreaActionsRecipeWindow::GetWindowTitle() const
 
 UWidget* UAreaActionsRecipeWindow::BuildContent()
 {
+	FAreaActionsModTime ModTime;
 	UWidgetTree* Tree = WidgetTree;
 	UVerticalBox* Root = Tree->ConstructWidget<UVerticalBox>(UVerticalBox::StaticClass(), TEXT("RecipeRoot"));
 	if (UUserWidget* Search = AreaActionsUI::MakeGame(Tree, AreaActionsUI::InputBoxPath, TEXT("SearchBox")))
@@ -379,6 +381,7 @@ FText UAreaActionsCopyWindow::GetWindowTitle() const
 
 UWidget* UAreaActionsCopyWindow::BuildContent()
 {
+	FAreaActionsModTime ModTime;
 	UWidgetTree* Tree = WidgetTree;
 	UVerticalBox* Root = Tree->ConstructWidget<UVerticalBox>(UVerticalBox::StaticClass(), TEXT("CopyRoot"));
 	UHorizontalBox* Columns = Tree->ConstructWidget<UHorizontalBox>();
@@ -479,6 +482,7 @@ FText UAreaActionsFillWindow::GetWindowTitle() const
 
 UWidget* UAreaActionsFillWindow::BuildContent()
 {
+	FAreaActionsModTime ModTime;
 	UWidgetTree* Tree = WidgetTree;
 	UVerticalBox* Root = Tree->ConstructWidget<UVerticalBox>(UVerticalBox::StaticClass(), TEXT("FillRoot"));
 	UHorizontalBox* Columns = Tree->ConstructWidget<UHorizontalBox>();

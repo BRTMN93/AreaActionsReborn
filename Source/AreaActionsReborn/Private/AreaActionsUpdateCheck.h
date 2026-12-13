@@ -63,8 +63,8 @@ namespace AreaActionsUpdateCheck
 	// own "Check for updates" switched off, so the owner of the check leaves it out)
 	FString DismissedPath();
 	TMap<FString, FString> ReadDismissed();
-	void WriteDismissed(const TArray<FUpdate>& Updates);
-	// False when the shared file was left as it was because it cannot be read
+	// Both false when the shared file was left as it was because it cannot be read
+	bool WriteDismissed(const TArray<FUpdate>& Updates);
 	bool WriteSwitchedOff(const TCHAR* Reference, bool bOff);
 	// An existing shared file that cannot be read is never written: the other mods' keys would be lost
 	bool Readable();

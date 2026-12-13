@@ -217,33 +217,47 @@ namespace AreaActionsUpdateCheck
 		}
 	}
 
-	void WriteDismissed(const TArray<FUpdate>& Updates)
+	// One read of the shared file for a write: false when it is there but cannot be read (then it is never written over)
+	static bool LoadForWrite(const FString& Path, FConfigFile& File)
 	{
-		const FString Path = DismissedPath();
-		if (!Readable())
+		if (!FPaths::FileExists(Path))
+		{
+			return true;
+		}
+		FString Text;
+		if (!FFileHelper::LoadFileToString(Text, *Path))
 		{
 			UE_LOG(LogAreaActionsCpp, Warning, TEXT("Update check: %s cannot be read, not written"), *FPaths::GetCleanFilename(Path));
-			return;
+			return false;
 		}
+		File.ProcessInputFileContents(Text, Path);
+		return true;
+	}
+
+	bool WriteDismissed(const TArray<FUpdate>& Updates)
+	{
+		const FString Path = DismissedPath();
 		FConfigFile File;
-		File.Read(Path);
+		if (!LoadForWrite(Path, File))
+		{
+			return false;
+		}
 		for (const FUpdate& Update : Updates)
 		{
 			File.SetString(DismissedSection, *Update.Reference, *Update.Latest);
 		}
 		Save(File, Path);
+		return true;
 	}
 
 	bool WriteSwitchedOff(const TCHAR* Reference, bool bOff)
 	{
 		const FString Path = DismissedPath();
-		if (!Readable())
+		FConfigFile File;
+		if (!LoadForWrite(Path, File))
 		{
-			UE_LOG(LogAreaActionsCpp, Warning, TEXT("Update check: %s cannot be read, not written"), *FPaths::GetCleanFilename(Path));
 			return false;
 		}
-		FConfigFile File;
-		File.Read(Path);
 		FString Now;
 		if (File.GetString(OffSection, Reference, Now) && Now == (bOff ? TEXT("True") : TEXT("False")))
 		{
@@ -501,8 +515,9 @@ namespace AreaActionsUpdateCheck
 
 	void Closed()
 	{
-		WriteDismissed(Shown);
-		UE_LOG(LogAreaActionsCpp, Display, TEXT("Update check: notice closed, %d versions remembered in %s"), Shown.Num(), *FPaths::GetCleanFilename(DismissedPath()));
+		const bool bWritten = WriteDismissed(Shown);
+		UE_LOG(LogAreaActionsCpp, Display, TEXT("Update check: notice closed, %d versions %s %s"), Shown.Num(), bWritten ? TEXT("remembered in") : TEXT("not remembered, no write to"),
+			*FPaths::GetCleanFilename(DismissedPath()));
 		Shown.Reset();
 	}
 }

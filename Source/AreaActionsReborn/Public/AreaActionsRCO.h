@@ -63,10 +63,11 @@ public:
 
 	// Requests refused in this process (the test mode checks them)
 	static int32 RejectCount;
-	// Fly answers ignored as out of date, and held back by the test mode, in this process
+	// Fly answers ignored as out of date in this process
 	static int32 StaleFlyAnswers;
-	static int32 HeldFlyAnswers;
 #if AA_WITH_TESTS
+	// Fly answers held back by the test mode in this process
+	static int32 HeldFlyAnswers;
 	// Server, test mode: the next this many fly answers leave TestHoldFlyAnswerSec late
 	static int32 TestHoldFlyAnswers;
 	static float TestHoldFlyAnswerSec;

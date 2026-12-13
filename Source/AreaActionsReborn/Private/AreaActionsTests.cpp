@@ -267,8 +267,18 @@ namespace
 			}
 			::CloseHandle(Handle);
 		}
+		// Another program's title is untrusted text in the log: printable ASCII only, and no AATEST (it would fake a test line)
+		FString Clean = FString(Title).Left(80);
+		for (TCHAR& C : Clean)
+		{
+			if (C < 32 || C > 126)
+			{
+				C = TEXT('?');
+			}
+		}
+		Clean.ReplaceInline(TEXT("AATEST"), TEXT("AA-TEST"), ESearchCase::IgnoreCase);
 		return FString::Printf(TEXT("%s, pid %u%s, title '%s'"), *Process, static_cast<uint32>(Pid), Pid == ::GetCurrentProcessId() ? TEXT(" (this game)") : TEXT(""),
-			*FString(Title).Replace(TEXT("\n"), TEXT(" ")).Replace(TEXT("\r"), TEXT(" ")).Left(80));
+			*Clean);
 #else
 		return TEXT("not known on this platform");
 #endif
@@ -285,7 +295,8 @@ namespace
 		HWND Front = ::GetForegroundWindow();
 		const DWORD Own = ::GetCurrentThreadId();
 		const DWORD Theirs = Front ? ::GetWindowThreadProcessId(Front, nullptr) : 0;
-		const bool bAttached = Theirs && Theirs != Own && ::AttachThreadInput(Own, Theirs, true);
+		// A hung window's thread would hang this one too once their input is joined
+		const bool bAttached = Theirs && Theirs != Own && !::IsHungAppWindow(Front) && ::AttachThreadInput(Own, Theirs, true);
 		::BringWindowToTop(Window);
 		const bool bTaken = ::SetForegroundWindow(Window) != 0 && ::GetForegroundWindow() == Window;
 		if (bAttached)
@@ -4007,7 +4018,6 @@ namespace
 
 	// --- Action windows (AA-081) and the tool's menu (AA-075) ---
 
-	// Counts the Error lines of the mod's C++ category while it lives
 	// The update check's log lines while it lives, one per line. The log reaches its devices on its own thread: Read flushes it first
 	struct FUpdateLines : public FOutputDevice
 	{
@@ -4035,6 +4045,7 @@ namespace
 		FString Text;
 	};
 
+	// Counts the Error lines of the mod's C++ category while it lives
 	struct FErrorCounter : public FOutputDevice
 	{
 		int32 Errors = 0;
@@ -8309,8 +8320,9 @@ namespace
 			FUpdateLines Lines;
 			State->Notices = Upd::Notices;
 			const Upd::EStart Started = Upd::Start(UAreaActionsWorldModule::Get(Self.GetWorld()));
-			Self.Check(Started == Upd::EStart::Asked && FPlatformMisc::GetEnvironmentVariable(Upd::MarkerName) == TEXT("AreaActionsReborn"),
-				FString::Printf(TEXT("a foreign marker value: this mod took the marker (%s) and asked"), *FPlatformMisc::GetEnvironmentVariable(Upd::MarkerName)));
+			// The marker may still hold the foreign value here: print only whether it is ours, never the value (it would fake a log line)
+			const bool bOurs = FPlatformMisc::GetEnvironmentVariable(Upd::MarkerName) == TEXT("AreaActionsReborn");
+			Self.Check(Started == Upd::EStart::Asked && bOurs, FString::Printf(TEXT("a foreign marker value: this mod took the marker (ours %d) and asked"), bOurs ? 1 : 0));
 			// Another mod of the list holds the marker: only a value of the list is logged
 			FPlatformMisc::SetEnvironmentVar(Upd::MarkerName, TEXT("RailDispatch"));
 			Upd::Start(UAreaActionsWorldModule::Get(Self.GetWorld()));
@@ -8980,8 +8992,13 @@ namespace
 		{
 			return;
 		}
-		// AA-116: the series goes on in this process: to the main menu, from there a new game for the next scenario
-		if (!R.bMp && SeriesIndex + 1 < Series.Num())
+		// AA-116: the series goes on in this process: to the main menu, from there a new game for the next scenario. Only after a PASS: a
+		// failed scenario may leave settings behind, so the runner starts the rest in a new process
+		if (!R.bMp && SeriesIndex + 1 < Series.Num() && !bPass)
+		{
+			UE_LOG(LogAreaActionsCpp, Display, TEXT("AATEST series: %s failed, the rest in a new process"), *R.Name);
+		}
+		if (!R.bMp && SeriesIndex + 1 < Series.Num() && bPass)
 		{
 			++SeriesIndex;
 			bSeriesNext = true;

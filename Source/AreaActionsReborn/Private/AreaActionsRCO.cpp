@@ -44,8 +44,8 @@ namespace
 
 int32 UAreaActionsRCO::RejectCount = 0;
 int32 UAreaActionsRCO::StaleFlyAnswers = 0;
-int32 UAreaActionsRCO::HeldFlyAnswers = 0;
 #if AA_WITH_TESTS
+int32 UAreaActionsRCO::HeldFlyAnswers = 0;
 int32 UAreaActionsRCO::TestHoldFlyAnswers = 0;
 float UAreaActionsRCO::TestHoldFlyAnswerSec = 1.0f;
 #endif
@@ -315,8 +315,7 @@ void UAreaActionsRCO::AnswerFlying(int32 RequestId, bool bFly)
 void UAreaActionsRCO::ClientSetFlying_Implementation(int32 RequestId, bool bFly)
 {
 	FAreaActionsModTime ModTime;
-	// An answer to an older request is out of date: the request sent after it has its own answer coming (the host's own requests have no
-	// number to compare, its character is the server's anyway)
+	// An answer to an older request is out of date: the request sent after it has its own answer coming
 	if (RequestId != FlyRequest)
 	{
 		++StaleFlyAnswers;

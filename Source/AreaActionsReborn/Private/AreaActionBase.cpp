@@ -2,6 +2,7 @@
 #include "AreaActionsEquipment.h"
 #include "AreaActionsLog.h"
 #include "AreaActionsRCO.h"
+#include "AreaActionsServerSubsystem.h"
 #include "AreaActionsUI.h"
 #include "FGBlueprintFunctionLibrary.h"
 #include "UI/FGPopupWidget.h"
@@ -67,6 +68,7 @@ void AAreaActionBase::EndPlay(const EEndPlayReason::Type Reason)
 
 void AAreaActionBase::StartNative()
 {
+	FAreaActionsModTime ModTime;
 	if (!IsActive())
 	{
 		return;
