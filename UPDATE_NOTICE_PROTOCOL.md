@@ -2,9 +2,7 @@
 
 This file describes how the mods of this author share one notice about newer versions. Every mod of the list below follows it, so a
 player who has several of them gets one window, not one per mod. Area Actions Reborn implements it in
-`Source/AreaActionsReborn/Private/AreaActionsUpdateCheck.cpp`. This text is the protocol from Area Actions Reborn 2.1.0 on: the
-code in this commit still follows the earlier text (no `[Off]` write at start or on change, no marker given back, a marker value
-outside the list silences the mods, the earlier window text) and is brought to this text in 2.1.0.
+`Source/AreaActionsReborn/Private/AreaActionsUpdateCheck.cpp` (from version 2.1.0 on as written here).
 
 ## The mods
 

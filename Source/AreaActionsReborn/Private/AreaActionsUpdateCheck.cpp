@@ -13,6 +13,7 @@
 #include "HAL/PlatformMisc.h"
 #include "HttpModule.h"
 #include "Interfaces/IHttpResponse.h"
+#include "Misc/CommandLine.h"
 #include "Misc/ConfigCacheIni.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
@@ -152,19 +153,40 @@ namespace AreaActionsUpdateCheck
 		return Updates;
 	}
 
+	FString NoticeTitle(const TArray<FUpdate>& Updates)
+	{
+		return Updates.Num() == 1 ? TEXT("Mod update") : TEXT("Mod updates");
+	}
+
 	FString NoticeText(const TArray<FUpdate>& Updates)
 	{
-		FString Text = TEXT("Good news, Pioneer! Newer versions of your mods are on ficsit.app:\n");
+		// The protocol's text (UPDATE_NOTICE_PROTOCOL.md); of the network's answer only plain x.y.z versions are in it
+		const bool bOne = Updates.Num() == 1;
+		FString Text = bOne ? TEXT("Good news, Pionier!\nYour mod got a new update :D\n") : TEXT("Good news, Pionier!\nYour mods got new updates :D\n");
 		for (const FUpdate& Update : Updates)
 		{
 			Text += FString::Printf(TEXT("\n%s %s (you have %s)"), *Update.Name, *Update.Latest, *Update.Own);
 		}
-		return Text + TEXT("\n\nYou can get them in Satisfactory Mod Manager.");
+		return Text + (bOne ? TEXT("\n\nYou can find it in SMM right now!") : TEXT("\n\nYou can find them in SMM right now!"));
+	}
+
+	bool IsTestRun()
+	{
+		FString Test;
+		return FParse::Value(FCommandLine::Get(), TEXT("AATest="), Test);
 	}
 
 	FString DismissedPath()
 	{
-		return FPaths::Combine(FPaths::ProjectSavedDir(), bTestFile ? TEXT("BRTMN93ModUpdates_Test.ini") : TEXT("BRTMN93ModUpdates.ini"));
+		// A test run never touches the player's file
+		return FPaths::Combine(FPaths::ProjectSavedDir(), bTestFile || IsTestRun() ? TEXT("BRTMN93ModUpdates_Test.ini") : TEXT("BRTMN93ModUpdates.ini"));
+	}
+
+	bool Readable()
+	{
+		const FString Path = DismissedPath();
+		FString Text;
+		return !FPaths::FileExists(Path) || FFileHelper::LoadFileToString(Text, *Path);
 	}
 
 	TMap<FString, FString> ReadDismissed()
@@ -198,6 +220,11 @@ namespace AreaActionsUpdateCheck
 	void WriteDismissed(const TArray<FUpdate>& Updates)
 	{
 		const FString Path = DismissedPath();
+		if (!Readable())
+		{
+			UE_LOG(LogAreaActionsCpp, Warning, TEXT("Update check: %s cannot be read, not written"), *FPaths::GetCleanFilename(Path));
+			return;
+		}
 		FConfigFile File;
 		File.Read(Path);
 		for (const FUpdate& Update : Updates)
@@ -207,18 +234,24 @@ namespace AreaActionsUpdateCheck
 		Save(File, Path);
 	}
 
-	void WriteSwitchedOff(const TCHAR* Reference, bool bOff)
+	bool WriteSwitchedOff(const TCHAR* Reference, bool bOff)
 	{
 		const FString Path = DismissedPath();
+		if (!Readable())
+		{
+			UE_LOG(LogAreaActionsCpp, Warning, TEXT("Update check: %s cannot be read, not written"), *FPaths::GetCleanFilename(Path));
+			return false;
+		}
 		FConfigFile File;
 		File.Read(Path);
 		FString Now;
 		if (File.GetString(OffSection, Reference, Now) && Now == (bOff ? TEXT("True") : TEXT("False")))
 		{
-			return;
+			return true;
 		}
 		File.SetString(OffSection, Reference, bOff ? TEXT("True") : TEXT("False"));
 		Save(File, Path);
+		return true;
 	}
 
 	TArray<FMod> WithoutSwitchedOff(const TArray<FMod>& Mods)
@@ -232,10 +265,40 @@ namespace AreaActionsUpdateCheck
 		});
 	}
 
+	void SwitchedOff(const TCHAR* Reference, bool bOff, const TCHAR* Why)
+	{
+		const bool bWritten = WriteSwitchedOff(Reference, bOff);
+		if (FCString::Strcmp(Reference, OwnMod) == 0)
+		{
+			++SettingWrites;
+			LastSettingWhy = Why;
+		}
+		UE_LOG(LogAreaActionsCpp, Display, TEXT("Update check: setting of %s %s, %s %s (%s)"), Reference, bOff ? TEXT("off") : TEXT("on"),
+			bWritten ? TEXT("written to") : TEXT("not written to"), *FPaths::GetCleanFilename(DismissedPath()), Why);
+		if (bOff && FPlatformMisc::GetEnvironmentVariable(MarkerName) == Reference)
+		{
+			FPlatformMisc::SetEnvironmentVar(MarkerName, TEXT(""));
+			UE_LOG(LogAreaActionsCpp, Display, TEXT("Update check: switched off (%s), the marker of this process given back"), Why);
+		}
+	}
+
+	bool IsListed(const FString& Reference)
+	{
+		for (const TCHAR* Each : AuthorMods)
+		{
+			if (Reference == Each)
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
 	bool ClaimMarker(const TCHAR* Reference)
 	{
 		const FString Owner = FPlatformMisc::GetEnvironmentVariable(MarkerName);
-		if (Owner.IsEmpty())
+		// A value that names no mod of the list (one a parent process passed on, say) counts as no marker
+		if (!IsListed(Owner))
 		{
 			FPlatformMisc::SetEnvironmentVar(MarkerName, Reference);
 			return true;
@@ -262,9 +325,10 @@ namespace AreaActionsUpdateCheck
 		}
 		Shown = Updates;
 		++Notices;
+		LastTitle = NoticeTitle(Updates);
 		FPopupClosed OnClosed;
 		OnClosed.BindUFunction(Module.Get(), GET_FUNCTION_NAME_CHECKED(UAreaActionsWorldModule, OnUpdateNoticeClosed));
-		UFGBlueprintFunctionLibrary::AddPopupWithCloseDelegate(Controller, FText::FromString(TEXT("Mod updates")), FText::FromString(NoticeText(Updates)), OnClosed, PID_OK);
+		UFGBlueprintFunctionLibrary::AddPopupWithCloseDelegate(Controller, FText::FromString(LastTitle), FText::FromString(NoticeText(Updates)), OnClosed, PID_OK);
 		UE_LOG(LogAreaActionsCpp, Display, TEXT("Update check: notice shown with %d mods"), Updates.Num());
 	}
 
@@ -290,17 +354,24 @@ namespace AreaActionsUpdateCheck
 			UE_LOG(LogAreaActionsCpp, Display, TEXT("Update check: none on a dedicated server"));
 			return EStart::DedicatedServer;
 		}
+		return StartAs(Module, OwnMod, UAreaActionsConfig::CheckForUpdates(Module));
+	}
+
+	EStart StartAs(UAreaActionsWorldModule* Module, const TCHAR* Self, bool bOn)
+	{
 		// The setting goes into the shared file first: another mod of the author that owns the check leaves this one out when it is off
-		const bool bOn = UAreaActionsConfig::CheckForUpdates(Module);
-		WriteSwitchedOff(OwnMod, !bOn);
+		SwitchedOff(Self, !bOn, TEXT("at the check"));
 		if (!bOn)
 		{
 			UE_LOG(LogAreaActionsCpp, Display, TEXT("Update check: switched off in the settings, no question sent"));
 			return EStart::SwitchedOff;
 		}
-		if (!ClaimMarker(OwnMod))
+		if (!ClaimMarker(Self))
 		{
-			UE_LOG(LogAreaActionsCpp, Display, TEXT("Update check: another mod of the author (%s) asks and shows the notice"), *FPlatformMisc::GetEnvironmentVariable(MarkerName).Left(40));
+			// The marker's value goes to the log only when it is one of the list: the environment is not trusted (a line break could fake a line)
+			const FString Owner = FPlatformMisc::GetEnvironmentVariable(MarkerName);
+			UE_LOG(LogAreaActionsCpp, Display, TEXT("Update check: another mod of the author (%s) asks and shows the notice"),
+				IsListed(Owner) ? *Owner : *FString::Printf(TEXT("a value of %d characters"), Owner.Len()));
 			return EStart::OtherOwner;
 		}
 		const TArray<FMod> Mods = WithoutSwitchedOff(TestInstalled.IsEmpty() ? Installed(Module) : TestInstalled);
@@ -324,8 +395,9 @@ namespace AreaActionsUpdateCheck
 		}
 		bAsked = true;
 		const FString Query = BuildQuery(Mods);
-		const FMod* Self = Mods.FindByPredicate([](const FMod& Mod) { return Mod.Reference == OwnMod; });
-		const FString Own = Self ? Self->Own.ToString() : TEXT("0.0.0");
+		LastQuery = Query;
+		const FMod* OwnEntry = Mods.FindByPredicate([](const FMod& Mod) { return Mod.Reference == OwnMod; });
+		const FString Own = OwnEntry ? OwnEntry->Own.ToString() : TEXT("0.0.0");
 		++Questions;
 		LastFailure.Reset();
 		if (!TestAnswer.IsEmpty())

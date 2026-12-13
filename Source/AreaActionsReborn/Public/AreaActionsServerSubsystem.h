@@ -48,6 +48,28 @@ public:
 	double MaxSliceMs = 0.0;
 };
 
+// The time the mod's own code takes in a frame (W5 measures it): every entry point of the mod's per-frame work holds one of these.
+// Only the outermost one counts, so an entry point called from another (a result in the frame of the job's last slice) is not counted
+// twice. The test mode moves FrameSec to LastFrameSec at the start of each frame.
+struct AREAACTIONSREBORN_API FAreaActionsModTime
+{
+	FAreaActionsModTime() : Start(Depth++ == 0 ? FPlatformTime::Seconds() : 0.0) {}
+	~FAreaActionsModTime()
+	{
+		--Depth;
+		FrameSec += Start > 0.0 ? FPlatformTime::Seconds() - Start : 0.0;
+	}
+	FAreaActionsModTime(const FAreaActionsModTime&) = delete;
+	FAreaActionsModTime& operator=(const FAreaActionsModTime&) = delete;
+
+	static double FrameSec;
+	static double LastFrameSec;
+
+private:
+	static int32 Depth;
+	double Start;
+};
+
 // The server's side of the actions: the job queue, run in Tick within AreaActions.ServerBudgetMs per frame for all players together
 UCLASS()
 class AREAACTIONSREBORN_API AAreaActionsServerSubsystem : public AModSubsystem

@@ -1,4 +1,5 @@
 #include "AreaActionsCopy.h"
+#include "AreaActionsServerSubsystem.h"
 #include "AreaActionsWindows.h"
 #include "AkComponent.h"
 #include "AreaActionsEquipment.h"
@@ -75,6 +76,7 @@ AAreaActionsPreview::AAreaActionsPreview()
 
 void AAreaActionsPreview::Show(const TArray<AreaActionsBuildings::FSnapshot>& Buildings, const TArray<AreaActionsBuildings::FPlanned>& Copies)
 {
+	FAreaActionsModTime ModTime;
 	Clear();
 	const UFGFactorySettings* Settings = UFGFactorySettings::Get();
 	UMaterialInterface* Material = Settings ? Settings->mDefaultValidPlacementMaterial.Get() : nullptr;
@@ -158,6 +160,7 @@ void AAreaActionsPreview::Show(const TArray<AreaActionsBuildings::FSnapshot>& Bu
 
 void AAreaActionsPreview::Clear()
 {
+	FAreaActionsModTime ModTime;
 	for (const TPair<TObjectPtr<UStaticMesh>, TObjectPtr<UInstancedStaticMeshComponent>>& Entry : Meshes)
 	{
 		if (Entry.Value)
@@ -192,6 +195,7 @@ void UAreaActionPlaceCopies::Start()
 
 void UAreaActionPlaceCopies::Gather()
 {
+	FAreaActionsModTime ModTime;
 	AAreaActionBase* Shell = GetActiveShell();
 	if (!Shell)
 	{
@@ -212,6 +216,7 @@ void UAreaActionPlaceCopies::Gather()
 
 void UAreaActionPlaceCopies::Open()
 {
+	FAreaActionsModTime ModTime;
 	AAreaActionBase* Shell = GetActiveShell();
 	if (!Shell)
 	{
@@ -266,6 +271,7 @@ void UAreaActionPlaceCopies::PlanCopies(const FAreaActionsPlacement& Placement, 
 
 void UAreaActionPlaceCopies::ShowPreview(const FAreaActionsPlacement& Placement)
 {
+	FAreaActionsModTime ModTime;
 	AAreaActionBase* Shell = GetActiveShell();
 	if (!Shell)
 	{
@@ -303,6 +309,7 @@ void UAreaActionPlaceCopies::ShowPreview(const FAreaActionsPlacement& Placement)
 
 void UAreaActionPlaceCopies::Send(const FAreaActionsPlacement& Placement, bool bUseCost)
 {
+	FAreaActionsModTime ModTime;
 	AAreaActionBase* Shell = GetActiveShell();
 	UAreaActionsRCO* Rco = Shell ? Shell->GetRco() : nullptr;
 	if (!Rco)
@@ -357,6 +364,7 @@ void UAreaActionPlaceCopies::LoadSettings() const
 
 void UAreaActionPlaceCopies::Canceled()
 {
+	FAreaActionsModTime ModTime;
 	if (AAreaActionBase* Shell = GetActiveShell())
 	{
 		End();
@@ -366,6 +374,7 @@ void UAreaActionPlaceCopies::Canceled()
 
 void UAreaActionPlaceCopies::End()
 {
+	FAreaActionsModTime ModTime;
 	if (Preview)
 	{
 		Preview->Destroy();
@@ -375,6 +384,7 @@ void UAreaActionPlaceCopies::End()
 
 void UAreaActionPlaceCopies::OnResult(const FAreaActionsResult& Result)
 {
+	FAreaActionsModTime ModTime;
 	AAreaActionBase* Shell = GetShell();
 	if (Shell->ShowFailure(Result.Code))
 	{

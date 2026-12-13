@@ -17,4 +17,12 @@ public:
 
 	// Phases seen in this process, one bit per ELifecyclePhase value (the test mode checks them)
 	static uint8 PhasesSeen;
+
+private:
+	// "Check for updates" changed in the mod menu: the shared file of the author's mods gets it at once (UPDATE_NOTICE_PROTOCOL.md)
+	UFUNCTION()
+	void OnCheckForUpdatesChanged();
+
+	UPROPERTY()
+	TObjectPtr<class UConfigPropertyBool> CheckForUpdates;
 };

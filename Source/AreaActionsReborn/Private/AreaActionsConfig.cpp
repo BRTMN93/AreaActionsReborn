@@ -31,11 +31,15 @@ namespace
 	UConfigPropertyBool* CheckProperty(const UObject* WorldContext)
 	{
 		const UWorld* World = WorldContext ? WorldContext->GetWorld() : nullptr;
-		const UGameInstance* GameInstance = World ? World->GetGameInstance() : nullptr;
-		const UConfigManager* Manager = GameInstance ? GameInstance->GetSubsystem<UConfigManager>() : nullptr;
-		const UConfigPropertySection* Root = Manager ? Manager->GetConfigurationRootSection(ModConfigId) : nullptr;
-		return Root ? Cast<UConfigPropertyBool>(Root->SectionProperties.FindRef(CheckKey)) : nullptr;
+		return UAreaActionsConfig::GetCheckForUpdates(World ? World->GetGameInstance() : nullptr);
 	}
+}
+
+UConfigPropertyBool* UAreaActionsConfig::GetCheckForUpdates(const UGameInstance* GameInstance)
+{
+	const UConfigManager* Manager = GameInstance ? GameInstance->GetSubsystem<UConfigManager>() : nullptr;
+	const UConfigPropertySection* Root = Manager ? Manager->GetConfigurationRootSection(ModConfigId) : nullptr;
+	return Root ? Cast<UConfigPropertyBool>(Root->SectionProperties.FindRef(CheckKey)) : nullptr;
 }
 
 UAreaActionsConfig::UAreaActionsConfig()
@@ -69,10 +73,14 @@ bool UAreaActionsConfig::CheckForUpdates(const UObject* WorldContext)
 	return !Property || Property->Value;
 }
 
-void UAreaActionsConfig::SetCheckForUpdatesForTest(const UObject* WorldContext, bool bValue)
+void UAreaActionsConfig::SetCheckForUpdatesForTest(const UObject* WorldContext, bool bValue, bool bAsMenu)
 {
 	if (UConfigPropertyBool* Property = CheckProperty(WorldContext))
 	{
 		Property->Value = bValue;
+		if (bAsMenu)
+		{
+			Property->OnPropertyValueChanged.Broadcast();
+		}
 	}
 }

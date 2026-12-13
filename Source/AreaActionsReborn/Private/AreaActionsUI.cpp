@@ -1,4 +1,5 @@
 #include "AreaActionsUI.h"
+#include "AreaActionsServerSubsystem.h"
 #include "AreaActionsEquipment.h"
 #include "AreaActionsLog.h"
 #include "Blueprint/WidgetTree.h"
@@ -459,6 +460,7 @@ TSharedRef<SWidget> UAreaActionsStatusWidget::RebuildWidget()
 
 void UAreaActionsStatusWidget::NativeTick(const FGeometry& Geometry, float DeltaTime)
 {
+	FAreaActionsModTime ModTime;
 	Super::NativeTick(Geometry, DeltaTime);
 	// Equip_AreaActions.GetCurrentStateDescription(): the text of the tool's selection mode. The names are looked up once, and again
 	// only for another tool class

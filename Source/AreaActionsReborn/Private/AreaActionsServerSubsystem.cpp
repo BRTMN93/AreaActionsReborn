@@ -15,6 +15,9 @@ static TAutoConsoleVariable<float> CVarServerBudgetMs(TEXT("AreaActions.ServerBu
 int32 AAreaActionsServerSubsystem::FinishedJobs = 0;
 double AAreaActionsServerSubsystem::LastMaxSliceMs = 0.0;
 int32 AAreaActionsServerSubsystem::ResultsWithoutPlayer = 0;
+double FAreaActionsModTime::FrameSec = 0.0;
+double FAreaActionsModTime::LastFrameSec = 0.0;
+int32 FAreaActionsModTime::Depth = 0;
 
 void FAreaActionsJob::Finish(UWorld* World)
 {
@@ -82,6 +85,7 @@ void AAreaActionsServerSubsystem::Tick(float DeltaSeconds)
 	{
 		return;
 	}
+	FAreaActionsModTime ModTime;
 	const double Start = FPlatformTime::Seconds();
 	const double Share = FMath::Max(0.0f, CVarServerBudgetMs.GetValueOnGameThread()) / 1000.0 / Jobs.Num();
 	for (int32 Index = 0; Index < Jobs.Num();)

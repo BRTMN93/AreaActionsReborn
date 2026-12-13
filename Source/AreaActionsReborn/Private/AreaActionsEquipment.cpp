@@ -1,4 +1,5 @@
 #include "AreaActionsEquipment.h"
+#include "AreaActionsServerSubsystem.h"
 #include "AreaActionBase.h"
 #include "AreaActionsBuildings.h"
 #include "AreaActionsLog.h"
@@ -96,7 +97,7 @@ void AAreaActionsEquipment::ToggleFlying()
 	{
 		ApplyFlying(Character, bFly);
 	}
-	Rco->ServerSetFlying(bFly);
+	Rco->RequestFlying(bFly);
 }
 
 TSubclassOf<UFGRecipe> AAreaActionsEquipment::FindBuildRecipe(UWorld* World, const AreaActionsBuildings::FSnapshot& Building, TSubclassOf<UObject> BuildGun)
@@ -162,6 +163,7 @@ void AAreaActionsEquipment::WasEquipped_Implementation()
 
 void AAreaActionsEquipment::ProcessEvent(UFunction* Function, void* Parameters)
 {
+	FAreaActionsModTime ModTime;
 	static const FName UnEquippedName(TEXT("WasUnEquipped")), TickName(TEXT("ReceiveTick"));
 	const FName Name = Function ? Function->GetFName() : NAME_None;
 	// Only for the log lines

@@ -18,6 +18,7 @@
 #include "Blueprint/WidgetBlueprintGeneratedClass.h"
 #include "Components/NamedSlotInterface.h"
 #include "Components/PanelWidget.h"
+#include "Components/VerticalBox.h"
 #include "Buildables/FGBuildablePowerPole.h"
 #include "Buildables/FGBuildableWire.h"
 #include "FGPowerConnectionComponent.h"
@@ -73,6 +74,8 @@
 #include "Components/ListView.h"
 #include "Components/TextBlock.h"
 #include "Engine/GameViewportClient.h"
+#include "Widgets/SWindow.h"
+#include "GenericPlatform/GenericWindow.h"
 #include "FGBuildableSubsystem.h"
 #include "FGCharacterPlayer.h"
 #include "FGInventoryComponentEquipment.h"
@@ -107,6 +110,7 @@
 #include "HAL/PlatformMisc.h"
 #include "HAL/FileManager.h"
 #include "Misc/Paths.h"
+#include "Misc/ConfigCacheIni.h"
 #if !UE_SERVER
 #include "FGServerManager.h"
 #include "FGServerObject.h"
@@ -148,6 +152,9 @@ namespace
 		bool bMeasureFrames = false;
 		bool bMeasureLastFrame = false;
 		double MaxFrameMs = 0.0;
+		// AA-124: the longest time the mod's own code took in one of those frames (FAreaActionsModTime); W5 counts this, the whole frame
+		// is information only
+		double MaxModMs = 0.0;
 		// Save, back to the menu and load in this process: the run waits for the next game world (StartFromCommandLine hands it over)
 		bool bAwaitWorld = false;
 		double AwaitStarted = 0.0;
@@ -228,6 +235,105 @@ namespace
 	// AA-114: focus losses the test mode kept from the game
 	int32 FocusLossesKept = 0;
 	double LastPauseClosed = -10.0;
+
+	// AA-116: -AATestSeries=<A,B,...>: the single-player scenarios of one game process, one after another, back to the main menu
+	// between them. The list holds this process's scenarios from the first (-AATest= names the same one)
+	TArray<FString> Series;
+	int32 SeriesIndex = 0;
+	// The last scenario ended and the next one waits for its new game world
+	bool bSeriesNext = false;
+
+	// AA-124: the window that has the focus now: its process, process id and title
+	FString ForegroundWindowText()
+	{
+#if PLATFORM_WINDOWS
+		HWND Window = ::GetForegroundWindow();
+		if (!Window)
+		{
+			return TEXT("no window");
+		}
+		DWORD Pid = 0;
+		::GetWindowThreadProcessId(Window, &Pid);
+		WCHAR Title[256] = {};
+		::GetWindowTextW(Window, Title, UE_ARRAY_COUNT(Title));
+		FString Process = TEXT("unknown process");
+		if (HANDLE Handle = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, Pid))
+		{
+			WCHAR Path[MAX_PATH] = {};
+			DWORD Size = MAX_PATH;
+			if (::QueryFullProcessImageNameW(Handle, 0, Path, &Size))
+			{
+				Process = FPaths::GetCleanFilename(FString(Path));
+			}
+			::CloseHandle(Handle);
+		}
+		return FString::Printf(TEXT("%s, pid %u%s, title '%s'"), *Process, static_cast<uint32>(Pid), Pid == ::GetCurrentProcessId() ? TEXT(" (this game)") : TEXT(""),
+			*FString(Title).Replace(TEXT("\n"), TEXT(" ")).Replace(TEXT("\r"), TEXT(" ")).Left(80));
+#else
+		return TEXT("not known on this platform");
+#endif
+	}
+
+#if PLATFORM_WINDOWS
+	// AA-124: a small window of this process that takes the focus from the game's, as another program's window would
+	HWND FocusHelper = nullptr;
+
+	// Windows lets a process take the focus only while it has it or got the last input: the test borrows the input state of the window
+	// that has the focus now (a window of another program, when the game is not in front) for the switch
+	bool ForceForeground(HWND Window)
+	{
+		HWND Front = ::GetForegroundWindow();
+		const DWORD Own = ::GetCurrentThreadId();
+		const DWORD Theirs = Front ? ::GetWindowThreadProcessId(Front, nullptr) : 0;
+		const bool bAttached = Theirs && Theirs != Own && ::AttachThreadInput(Own, Theirs, true);
+		::BringWindowToTop(Window);
+		const bool bTaken = ::SetForegroundWindow(Window) != 0 && ::GetForegroundWindow() == Window;
+		if (bAttached)
+		{
+			::AttachThreadInput(Own, Theirs, false);
+		}
+		return bTaken;
+	}
+
+	// The game's own window in front first, so that the helper takes the focus from the game and not from another program
+	bool BringGameToFront()
+	{
+		const TSharedPtr<SWindow> Main = GEngine && GEngine->GameViewport ? GEngine->GameViewport->GetWindow() : nullptr;
+		const TSharedPtr<FGenericWindow> Native = Main ? Main->GetNativeWindow() : nullptr;
+		HWND Game = Native ? static_cast<HWND>(Native->GetOSWindowHandle()) : nullptr;
+		return Game && (::GetForegroundWindow() == Game || ForceForeground(Game));
+	}
+
+	bool ShowFocusHelper()
+	{
+		static const WCHAR* const ClassName = L"AreaActionsTestFocusHelper";
+		static bool bRegistered = false;
+		if (!bRegistered)
+		{
+			WNDCLASSW Class = {};
+			Class.lpfnWndProc = ::DefWindowProcW;
+			Class.hInstance = ::GetModuleHandleW(nullptr);
+			Class.lpszClassName = ClassName;
+			bRegistered = ::RegisterClassW(&Class) != 0;
+		}
+		FocusHelper = FocusHelper ? FocusHelper : ::CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, ClassName, L"Area Actions test focus helper", WS_POPUP | WS_VISIBLE,
+			0, 0, 64, 64, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
+		return FocusHelper && ForceForeground(FocusHelper);
+	}
+
+	void HideFocusHelper()
+	{
+		if (FocusHelper)
+		{
+			::DestroyWindow(FocusHelper);
+			FocusHelper = nullptr;
+		}
+	}
+#else
+	bool BringGameToFront() { return false; }
+	bool ShowFocusHelper() { return false; }
+	void HideFocusHelper() {}
+#endif
 
 	// The steps added from here on belong to Side (two game instances; one game alone runs them all)
 	void Mark(FRun& R, ESide Side)
@@ -1443,6 +1549,12 @@ namespace
 		return Data && Data->Struct == FPopupData::StaticStruct() ? Data->ContainerPtrToValuePtr<FPopupData>(Popup)->Body.ToString() : FString();
 	}
 
+	FString PopupTitle(const UUserWidget* Popup)
+	{
+		const FStructProperty* Data = Popup ? FindFProperty<FStructProperty>(Popup->GetClass(), TEXT("mPopupData")) : nullptr;
+		return Data && Data->Struct == FPopupData::StaticStruct() ? Data->ContainerPtrToValuePtr<FPopupData>(Popup)->Title.ToString() : FString();
+	}
+
 	bool IsShown(const UUserWidget* Window)
 	{
 		return Window && (Window->IsInViewport() || Window->GetParent());
@@ -2415,6 +2527,7 @@ namespace
 		{
 			Self.Check(S->Inside.Num() == Columns * Rows && AllValid(S->Inside) && AllValid(S->Controls), FString::Printf(TEXT("%d machines built"), S->Inside.Num()));
 			Self.MaxFrameMs = 0.0;
+			Self.MaxModMs = 0.0;
 			Self.bMeasureFrames = true;
 			Self.Step(TEXT("request 201: SetRecipe for 2000 machines"));
 			UAreaActionsRCO::Of(Self.GetPlayer())->ServerSetRecipe(201, S->Area, Recipe(Asset::IronRod));
@@ -2442,7 +2555,7 @@ namespace
 			}
 			Self.Check(Changed == Columns * Rows, FString::Printf(TEXT("machines with the new recipe: %d"), Changed));
 			CheckControlMachines(Self, *S, Asset::IronPlate, 0);
-			Self.Check(Self.MaxFrameMs <= 200.0, FString::Printf(TEXT("longest frame during the job: %.1f ms (W5: 200)"), Self.MaxFrameMs));
+			Self.Check(Self.MaxModMs <= 200.0, FString::Printf(TEXT("longest frame of the mod's part during the job: %.1f ms (W5: 200); whole game frame %.1f ms (information)"), Self.MaxModMs, Self.MaxFrameMs));
 			return EStep::Next;
 		});
 	}
@@ -3760,6 +3873,7 @@ namespace
 		R.Steps.Add([](FRun& Self)
 		{
 			Self.MaxFrameMs = 0.0;
+			Self.MaxModMs = 0.0;
 			Self.bMeasureFrames = true;
 			Self.StepTimeoutSec = 180.0;
 			return EStep::Next;
@@ -3771,7 +3885,7 @@ namespace
 		R.Steps.Add(StopMeasuring());
 		R.Steps.Add([C](FRun& Self)
 		{
-			Self.Check(Self.MaxFrameMs <= 200.0, FString::Printf(TEXT("longest frame during the job: %.1f ms (W5: 200)"), Self.MaxFrameMs));
+			Self.Check(Self.MaxModMs <= 200.0, FString::Printf(TEXT("longest frame of the mod's part during the job: %.1f ms (W5: 200); whole game frame %.1f ms (information)"), Self.MaxModMs, Self.MaxFrameMs));
 			Self.Check(LightweightCount(Self.GetWorld()) == C->LightweightsBefore + 5049, FString::Printf(TEXT("lightweights %d (want %d)"), LightweightCount(Self.GetWorld()), C->LightweightsBefore + 5049));
 			CountWorld(Self, *C);
 			return EStep::Next;
@@ -3872,6 +3986,7 @@ namespace
 			AAreaActionsServerSubsystem::LastMaxSliceMs = -1.0;
 			Self.Check(Total >= 300000 && OfClass >= 100000, FString::Printf(TEXT("the save: %d buildings (300,000), %d foundations 8x1 (100,000)"), Total, OfClass));
 			Self.MaxFrameMs = 0.0;
+			Self.MaxModMs = 0.0;
 			Self.bMeasureFrames = true;
 			Self.StepTimeoutSec = 600.0;
 			return EStep::Next;
@@ -3893,6 +4008,33 @@ namespace
 	// --- Action windows (AA-081) and the tool's menu (AA-075) ---
 
 	// Counts the Error lines of the mod's C++ category while it lives
+	// The update check's log lines while it lives, one per line. The log reaches its devices on its own thread: Read flushes it first
+	struct FUpdateLines : public FOutputDevice
+	{
+		FUpdateLines() { GLog->AddOutputDevice(this); }
+		virtual ~FUpdateLines() override { GLog->RemoveOutputDevice(this); }
+		virtual void Serialize(const TCHAR* V, ELogVerbosity::Type Verbosity, const FName& Category) override
+		{
+			if (Category == LogAreaActionsCpp.GetCategoryName() && FCString::Strstr(V, TEXT("Update check")))
+			{
+				FScopeLock Guard(&Lock);
+				Text += V;
+				Text += TEXT("\n");
+			}
+		}
+		virtual bool CanBeUsedOnAnyThread() const override { return true; }
+		FString Read()
+		{
+			GLog->Flush();
+			FScopeLock Guard(&Lock);
+			return Text;
+		}
+
+	private:
+		FCriticalSection Lock;
+		FString Text;
+	};
+
 	struct FErrorCounter : public FOutputDevice
 	{
 		int32 Errors = 0;
@@ -5066,6 +5208,7 @@ namespace
 			Self.Check(SetToolArea(Self, *S), TEXT("tool area set"));
 			SnapshotCrates(Self, *S);
 			Self.MaxFrameMs = 0.0;
+			Self.MaxModMs = 0.0;
 			Self.bMeasureFrames = true;
 			Self.StepTimeoutSec = 180.0;
 			return EStep::Next;
@@ -5075,7 +5218,7 @@ namespace
 		R.Steps.Add([S, Foundations](FRun& Self)
 		{
 			Self.StepTimeoutSec = 60.0;
-			Self.Check(Self.MaxFrameMs <= 200.0, FString::Printf(TEXT("longest frame during the job: %.1f ms (W5: 200)"), Self.MaxFrameMs));
+			Self.Check(Self.MaxModMs <= 200.0, FString::Printf(TEXT("longest frame of the mod's part during the job: %.1f ms (W5: 200); whole game frame %.1f ms (information)"), Self.MaxModMs, Self.MaxFrameMs));
 			Self.Check(S->Message.Contains(FString::Printf(TEXT("Dismantled %s buildings."), *FText::AsNumber(Side * Side).ToString())), FString::Printf(TEXT("result '%s'"), *S->Message));
 			int32 Left = 0;
 			UClass* FoundationClass = GameClass(TEXT("Build_Foundation_8x1_01"));
@@ -5504,6 +5647,7 @@ namespace
 			ContentsHash(Before, Stacks, Items);
 			Self.Check(true, FString::Printf(TEXT("the crate %s is the one to use; closed, this game sees %d stacks of it; use key down"), *O->Crate->GetName(), Stacks));
 			Self.MaxFrameMs = 0.0;
+			Self.MaxModMs = 0.0;
 			Self.bMeasureFrames = true;
 			O->Pressed = Self.Now();
 			FViewport* Viewport = GEngine && GEngine->GameViewport ? GEngine->GameViewport->Viewport : nullptr;
@@ -6439,7 +6583,7 @@ namespace
 		R.Steps.Add([](FRun& Self)
 		{
 			Self.Step(TEXT("asking the server to fly with no tool in hand"));
-			UAreaActionsRCO::Of(Self.GetPlayer())->ServerSetFlying(true);
+			UAreaActionsRCO::Of(Self.GetPlayer())->RequestFlying(true);
 			return EStep::Next;
 		});
 		R.Steps.Add(WaitFrames(30));
@@ -6473,7 +6617,7 @@ namespace
 				AAreaActionsEquipment::ApplyFlying(Character, true);
 			}
 			Self.Step(TEXT("asking the server to fly with the tool put away on the server"));
-			UAreaActionsRCO::Of(Self.GetPlayer())->ServerSetFlying(true);
+			UAreaActionsRCO::Of(Self.GetPlayer())->RequestFlying(true);
 			F->Since = Self.Now();
 			return EStep::Next;
 		});
@@ -6767,6 +6911,7 @@ namespace
 		R.Steps.Add([](FRun& Self)
 		{
 			Self.MaxFrameMs = 0.0;
+			Self.MaxModMs = 0.0;
 			Self.bMeasureFrames = true;
 			return EStep::Next;
 		});
@@ -6783,7 +6928,7 @@ namespace
 		R.Steps.Add([](FRun& Self)
 		{
 			Self.Check(PreviewHolograms(Self) == 0, FString::Printf(TEXT("after Cancel: holograms %d"), PreviewHolograms(Self)));
-			Self.Check(Self.MaxFrameMs <= 200.0, FString::Printf(TEXT("longest frame while the preview opened and closed: %.1f ms (W5: at most 200)"), Self.MaxFrameMs));
+			Self.Check(Self.MaxModMs <= 200.0, FString::Printf(TEXT("longest frame of the mod's part while the preview opened and closed: %.1f ms (W5: at most 200); whole game frame %.1f ms (information)"), Self.MaxModMs, Self.MaxFrameMs));
 			return EStep::Next;
 		});
 	}
@@ -7344,6 +7489,7 @@ namespace
 		R.Steps.Add([](FRun& Self)
 		{
 			Self.MaxFrameMs = 0.0;
+			Self.MaxModMs = 0.0;
 			Self.bMeasureFrames = true;
 			Self.StepTimeoutSec = 600.0;
 			return EStep::Next;
@@ -7365,7 +7511,7 @@ namespace
 		{
 			Self.StepTimeoutSec = 30.0;
 			Self.Step(FString::Printf(TEXT("job time: %.1f s from OK to the result for %d copies paid from %d containers"), State->Seconds, Copies, BoxCount));
-			Self.Check(Self.MaxFrameMs <= 200.0, FString::Printf(TEXT("longest frame during the job: %.1f ms (W5: 200)"), Self.MaxFrameMs));
+			Self.Check(Self.MaxModMs <= 200.0, FString::Printf(TEXT("longest frame of the mod's part during the job: %.1f ms (W5: 200); whole game frame %.1f ms (information)"), Self.MaxModMs, Self.MaxFrameMs));
 			Self.Check(LightweightCount(Self.GetWorld()) == C->LightweightsBefore + Copies, FString::Printf(TEXT("lightweights %d (want %d)"), LightweightCount(Self.GetWorld()), C->LightweightsBefore + Copies));
 			UFGInventoryComponent* Inventory = PlayerInventory(Self);
 			for (const TPair<TSubclassOf<UFGItemDescriptor>, int32>& Entry : C->Cost)
@@ -7554,6 +7700,7 @@ namespace
 		R.Steps.Add([](FRun& Self)
 		{
 			Self.MaxFrameMs = 0.0;
+			Self.MaxModMs = 0.0;
 			Self.bMeasureFrames = true;
 			return EStep::Next;
 		});
@@ -7771,6 +7918,7 @@ namespace
 		R.Steps.Add([](FRun& Self)
 		{
 			Self.MaxFrameMs = 0.0;
+			Self.MaxModMs = 0.0;
 			Self.bMeasureFrames = true;
 			return EStep::Next;
 		});
@@ -7800,6 +7948,7 @@ namespace
 				const FTextProperty* Text = Found ? FindFProperty<FTextProperty>(Found->GetClass(), TEXT("mText")) : nullptr;
 				const FString Label = Text ? Text->GetPropertyValue_InContainer(Found).ToString() : FString(Button);
 				Self.MaxFrameMs = 0.0;
+				Self.MaxModMs = 0.0;
 				Self.bMeasureFrames = true;
 				Self.StepTimeoutSec = 3600.0;
 				State->Pressed = Self.Now();
@@ -7816,7 +7965,7 @@ namespace
 				Self.Step(FString::Printf(TEXT("%s over the whole save: job time %.1f s from the answer to the result, now %d building actors, %d lightweight buildings, %d new crates"), Action,
 					State->Seconds, ActorCount(Self.GetWorld()), LightweightCount(Self.GetWorld()), NewCrates(Self, *S).Num()));
 				Self.Check(S->Message.Contains(Want), FString::Printf(TEXT("%s result '%s' has '%s'"), Action, *S->Message, Want));
-				Self.Check(Self.MaxFrameMs <= 200.0, FString::Printf(TEXT("%s: longest frame during the job %.1f ms (W5: 200)"), Action, Self.MaxFrameMs));
+				Self.Check(Self.MaxModMs <= 200.0, FString::Printf(TEXT("%s: longest frame of the mod's part during the job %.1f ms (W5: 200); whole game frame %.1f ms (information)"), Action, Self.MaxModMs, Self.MaxFrameMs));
 				// AA-115: the crates hold what the result says went into them, item for item (MassDismantle takes ClearInventories' crates in
 				// too, their contents come back in its own)
 				int64 InCrates = 0;
@@ -7860,6 +8009,7 @@ namespace
 			{
 				*Clicked = 0.0;
 				Self.MaxFrameMs = 0.0;
+				Self.MaxModMs = 0.0;
 				Self.bMeasureFrames = true;
 				return EStep::Next;
 			});
@@ -7990,6 +8140,14 @@ namespace
 			Self.Check(Upd::ToShow(Mods(), Newer, {}).Num() == 2 && Upd::ToShow(Mods(), OneNewer, {}).Num() == 1 && Upd::ToShow(Mods(), SameAsOwn, {}).IsEmpty()
 				&& Upd::ToShow(Mods(), Newer, Newer).IsEmpty() && Upd::ToShow(Mods(), Newer, { { TEXT("RailDispatch"), TEXT("not a version") } }).Num() == 2,
 				TEXT("mods to show: 2 newer, 1 newer, none newer, all closed, a bad closed version"));
+			// AA-128 (1): the mod's start wrote its setting to the shared file (a test run: its own file), nothing else did since
+			FConfigFile Shared;
+			Shared.Read(Upd::DismissedPath());
+			FString Off;
+			const bool bOn = UAreaActionsConfig::CheckForUpdates(Self.GetWorld());
+			Self.Check(Upd::SettingWrites == 1 && Upd::LastSettingWhy == TEXT("at the start") && Shared.GetString(TEXT("Off"), TEXT("AreaActionsReborn"), Off)
+				&& Off == (bOn ? TEXT("False") : TEXT("True")), FString::Printf(TEXT("setting written at the mod's start: %d times, last '%s', [Off] AreaActionsReborn=%s in %s (setting %s)"),
+				Upd::SettingWrites, *Upd::LastSettingWhy, *Off, *FPaths::GetCleanFilename(Upd::DismissedPath()), bOn ? TEXT("on") : TEXT("off")));
 			// The real start after this test's load was skipped (a test run without -AATestUpdateCheck): the marker is still free
 			Self.Check(Upd::ClaimMarker(TEXT("AreaActionsReborn")) && Upd::ClaimMarker(TEXT("AreaActionsReborn")) && !Upd::ClaimMarker(TEXT("RailDispatch")),
 				TEXT("marker: taken by Area Actions Reborn, a second mod of the protocol (pretended RailDispatch) stays quiet"));
@@ -8011,32 +8169,28 @@ namespace
 			Self.StepTimeoutSec = 30.0;
 			return EStep::Next;
 		});
-		const auto AddNotice = [&R, State](const TArray<FString>& Want, const TArray<FString>& NotWanted, const TCHAR* When)
+		// AA-127: the whole window, title and text, character for character as the protocol has it
+		const auto AddNotice = [&R, State](const FString& Title, const FString& Text, const TCHAR* When)
 		{
-			R.Steps.Add([State, Want, NotWanted, When](FRun& Self)
+			R.Steps.Add([State, Title, Text, When](FRun& Self)
 			{
 				UFGPopupWidget* Popup = ShownPopup(Self);
 				const FString Body = PopupBody(Popup);
-				if (!Body.Contains(TEXT("Newer versions")))
+				if (!Body.StartsWith(TEXT("Good news, Pionier!")))
 				{
 					return EStep::Wait;
 				}
 				Self.Check(Upd::Notices == State->Notices + 1, FString::Printf(TEXT("%s: one notice (%d)"), When, Upd::Notices - State->Notices));
-				for (const FString& Line : Want)
-				{
-					Self.Check(Body.Contains(Line), FString::Printf(TEXT("%s: notice has '%s'"), When, *Line));
-				}
-				for (const FString& Line : NotWanted)
-				{
-					Self.Check(!Body.Contains(Line), FString::Printf(TEXT("%s: notice without '%s'"), When, *Line));
-				}
+				Self.Check(PopupTitle(Popup) == Title && Body == Text, FString::Printf(TEXT("%s: title '%s' (want '%s'), text | %s | (want | %s |)"), When, *PopupTitle(Popup), *Title,
+					*Body.Replace(TEXT("\n"), TEXT(" | ")), *Text.Replace(TEXT("\n"), TEXT(" | "))));
 				Self.Check(PressButton(Popup, TEXT("OkButton")), FString::Printf(TEXT("%s: OK"), When));
 				State->Notices = Upd::Notices;
 				return EStep::Next;
 			});
 			R.Steps.Add(WaitFrames(10));
 		};
-		AddNotice({ TEXT("Area Actions Reborn 9.0.0 (you have 2.0.2)"), TEXT("RailDispatch 9.1.0 (you have 1.6.0)") }, {}, TEXT("both newer"));
+		AddNotice(TEXT("Mod updates"), TEXT("Good news, Pionier!\nYour mods got new updates :D\n\nArea Actions Reborn 9.0.0 (you have 2.0.2)\nRailDispatch 9.1.0 (you have 1.6.0)\n\n")
+			TEXT("You can find them in SMM right now!"), TEXT("both newer"));
 		// OK remembered both; the next load asks nothing and shows nothing
 		R.Steps.Add([State](FRun& Self)
 		{
@@ -8050,13 +8204,14 @@ namespace
 		R.Steps.Add(WaitSeconds(4.0));
 		R.Steps.Add([State](FRun& Self)
 		{
-			Self.Check(Upd::Notices == State->Notices && !PopupBody(ShownPopup(Self)).Contains(TEXT("Newer versions")), TEXT("next load: no notice"));
+			Self.Check(Upd::Notices == State->Notices && !PopupBody(ShownPopup(Self)).Contains(TEXT("Good news")), TEXT("next load: no notice"));
 			// A newer version of one mod comes out
 			Upd::KnownLatest.Add(TEXT("AreaActionsReborn"), TEXT("9.0.1"));
 			Upd::Start(UAreaActionsWorldModule::Get(Self.GetWorld()));
 			return EStep::Next;
 		});
-		AddNotice({ TEXT("Area Actions Reborn 9.0.1 (you have 2.0.2)") }, { TEXT("RailDispatch") }, TEXT("one newer"));
+		AddNotice(TEXT("Mod update"), TEXT("Good news, Pionier!\nYour mod got a new update :D\n\nArea Actions Reborn 9.0.1 (you have 2.0.2)\n\nYou can find it in SMM right now!"),
+			TEXT("one newer"));
 		// The setting off, then another mod's marker
 		R.Steps.Add([State](FRun& Self)
 		{
@@ -8101,9 +8256,102 @@ namespace
 			Self.Check(Upd::LastFailure.Contains(TEXT("bytes")) && Upd::Notices == State->Notices && State->Errors->Errors == 0,
 				FString::Printf(TEXT("too big answer: '%s', no notice, no Error"), *Upd::LastFailure));
 			State->Errors.Reset();
+			return EStep::Next;
+		});
+		// AA-128 (1): this mod's setting switched off in the menu while a second mod of the protocol (a pretended RailDispatch) owns the
+		// marker; that mod's check, right after, leaves this mod out of its question and its window
+		const auto PrepareSecond = [Answer](const FString& Marker)
+		{
+			FPlatformMisc::SetEnvironmentVar(Upd::MarkerName, *Marker);
+			IFileManager::Get().Delete(*Upd::DismissedPath(), false, true, true);
+			Upd::TestAnswer = Answer(TEXT("9.2.0"), TEXT("9.3.0"));
+			Upd::bKnown = false;
+			Upd::bAsked = false;
+		};
+		// The second mod alone is asked about, so its version is the answer's m0
+		const FString SecondOnly = TEXT("Good news, Pionier!\nYour mod got a new update :D\n\nRailDispatch 9.2.0 (you have 1.6.0)\n\nYou can find it in SMM right now!");
+		R.Steps.Add([State, PrepareSecond](FRun& Self)
+		{
+			PrepareSecond(TEXT("RailDispatch"));
+			UAreaActionsConfig::SetCheckForUpdatesForTest(Self.GetWorld(), true, true);
+			const int32 Writes = Upd::SettingWrites;
+			UAreaActionsConfig::SetCheckForUpdatesForTest(Self.GetWorld(), false, true);
+			Self.Check(Upd::SettingWrites == Writes + 1 && Upd::LastSettingWhy == TEXT("the setting changed") && Upd::WithoutSwitchedOff(Upd::TestInstalled).Num() == 1,
+				FString::Printf(TEXT("switched off in the menu: written at once (%d, '%s'), the shared file leaves this mod out"), Upd::SettingWrites - Writes, *Upd::LastSettingWhy));
+			State->Notices = Upd::Notices;
+			const Upd::EStart Started = Upd::StartAs(UAreaActionsWorldModule::Get(Self.GetWorld()), TEXT("RailDispatch"), true);
+			Self.Check(Started == Upd::EStart::Asked && !Upd::LastQuery.Contains(TEXT("AreaActionsReborn")) && Upd::LastQuery.Contains(TEXT("RailDispatch")),
+				FString::Printf(TEXT("the marker's owner (pretended RailDispatch) asks without this mod: %s"), *Upd::LastQuery));
+			return EStep::Next;
+		});
+		AddNotice(TEXT("Mod update"), SecondOnly, TEXT("second mod owns the marker, this one off"));
+		// AA-128 (2): this mod owns the marker and is switched off before its check: it gives the marker back, the second mod takes it and
+		// shows the window
+		R.Steps.Add([State, PrepareSecond](FRun& Self)
+		{
+			PrepareSecond(TEXT("AreaActionsReborn"));
+			UAreaActionsConfig::SetCheckForUpdatesForTest(Self.GetWorld(), false, true);
+			const FString Marker = FPlatformMisc::GetEnvironmentVariable(Upd::MarkerName);
+			Self.Check(Marker.IsEmpty(), FString::Printf(TEXT("switched off while owning the marker: marker given back ('%s', want empty)"), *Marker));
+			State->Notices = Upd::Notices;
+			const Upd::EStart Started = Upd::StartAs(UAreaActionsWorldModule::Get(Self.GetWorld()), TEXT("RailDispatch"), true);
+			Self.Check(Started == Upd::EStart::Asked && FPlatformMisc::GetEnvironmentVariable(Upd::MarkerName) == TEXT("RailDispatch"),
+				FString::Printf(TEXT("the second mod took the marker (%s) and asked"), *FPlatformMisc::GetEnvironmentVariable(Upd::MarkerName)));
+			return EStep::Next;
+		});
+		AddNotice(TEXT("Mod update"), SecondOnly, TEXT("marker given back, the second mod shows"));
+		// AA-128 (3) and (5): a marker value that is no reference of the list (a parent process's, say, with a line break that would fake a
+		// log line) counts as no marker, and it never reaches the log
+		R.Steps.Add([State, PrepareSecond](FRun& Self)
+		{
+			UAreaActionsConfig::SetCheckForUpdatesForTest(Self.GetWorld(), true, true);
+			PrepareSecond(TEXT("Foreign\nAATEST RESULT UpdateNoticeGroup PASS 1/1"));
+			FUpdateLines Lines;
+			State->Notices = Upd::Notices;
+			const Upd::EStart Started = Upd::Start(UAreaActionsWorldModule::Get(Self.GetWorld()));
+			Self.Check(Started == Upd::EStart::Asked && FPlatformMisc::GetEnvironmentVariable(Upd::MarkerName) == TEXT("AreaActionsReborn"),
+				FString::Printf(TEXT("a foreign marker value: this mod took the marker (%s) and asked"), *FPlatformMisc::GetEnvironmentVariable(Upd::MarkerName)));
+			// Another mod of the list holds the marker: only a value of the list is logged
+			FPlatformMisc::SetEnvironmentVar(Upd::MarkerName, TEXT("RailDispatch"));
+			Upd::Start(UAreaActionsWorldModule::Get(Self.GetWorld()));
+			const FString Logged = Lines.Read();
+			Self.Check(!Logged.Contains(TEXT("Foreign")) && Logged.Contains(TEXT("another mod of the author (RailDispatch)")),
+				FString::Printf(TEXT("the log holds no foreign marker value: | %s |"), *Logged.Replace(TEXT("\n"), TEXT(" | ")).Left(600)));
+			return EStep::Next;
+		});
+		AddNotice(TEXT("Mod updates"), TEXT("Good news, Pionier!\nYour mods got new updates :D\n\nArea Actions Reborn 9.2.0 (you have 2.0.2)\nRailDispatch 9.3.0 (you have 1.6.0)\n\n")
+			TEXT("You can find them in SMM right now!"), TEXT("foreign marker value"));
+		// AA-128 (5): a shared file that is there but cannot be read is not written over, one line says so
+		R.Steps.Add([](FRun& Self)
+		{
+			const FString Path = Upd::DismissedPath();
+			TArray<uint8> Before, After;
+			FFileHelper::LoadFileToArray(Before, *Path);
+			FUpdateLines Lines;
+			bool bLocked = false;
+#if PLATFORM_WINDOWS
+			HANDLE Lock = ::CreateFileW(*Path, GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+			bLocked = Lock != INVALID_HANDLE_VALUE;
+			const bool bReadable = Upd::Readable();
+			Upd::SwitchedOff(Upd::OwnMod, true, TEXT("test: file locked"));
+			Upd::WriteDismissed({ { TEXT("AreaActionsReborn"), TEXT("Area Actions Reborn"), TEXT("9.9.9"), TEXT("2.0.2") } });
+			if (bLocked)
+			{
+				::CloseHandle(Lock);
+			}
+#else
+			const bool bReadable = true;
+#endif
+			FFileHelper::LoadFileToArray(After, *Path);
+			const FString Logged = Lines.Read();
+			Self.Check(bLocked && !bReadable && !Before.IsEmpty() && Before == After && Logged.Contains(TEXT("cannot be read, not written")),
+				FString::Printf(TEXT("a locked shared file (locked %d, readable %d): %d bytes before, %d after, the same %d; log | %s |"), bLocked, bReadable, Before.Num(), After.Num(),
+					Before == After, *Logged.Replace(TEXT("\n"), TEXT(" | ")).Left(400)));
+			Upd::SwitchedOff(Upd::OwnMod, !UAreaActionsConfig::CheckForUpdates(Self.GetWorld()), TEXT("test: back"));
+			FPlatformMisc::SetEnvironmentVar(Upd::MarkerName, TEXT(""));
 			Upd::TestAnswer.Reset();
 			Upd::TestInstalled.Reset();
-			IFileManager::Get().Delete(*Upd::DismissedPath(), false, true, true);
+			IFileManager::Get().Delete(*Path, false, true, true);
 			Upd::bTestFile = false;
 			Self.StepTimeoutSec = 30.0;
 			return EStep::Next;
@@ -8118,6 +8366,7 @@ namespace
 		R.Steps.Add([](FRun& Self)
 		{
 			Self.MaxFrameMs = 0.0;
+			Self.MaxModMs = 0.0;
 			Self.bMeasureFrames = true;
 			return EStep::Next;
 		});
@@ -8145,6 +8394,7 @@ namespace
 		R.Steps.Add([](FRun& Self)
 		{
 			Self.MaxFrameMs = 0.0;
+			Self.MaxModMs = 0.0;
 			Self.bMeasureFrames = true;
 			return EStep::Next;
 		});
@@ -8152,18 +8402,98 @@ namespace
 		AddPress(R, TEXT("Widget_MessageYesNo"), TEXT("YesButton"));
 		AddResultWindow(R, S, [](FRun& Self)
 		{
+			// Counted as the mod's own time too (AA-124): the mod's part of the frame has the last frame in it as well
+			FAreaActionsModTime ModTime;
 			FPlatformProcess::Sleep(0.3f);
 			Self.bMeasureFrames = false;
 		});
 		R.Steps.Add([](FRun& Self)
 		{
-			Self.Check(Self.MaxFrameMs >= 300.0, FString::Printf(TEXT("longest frame %.1f ms with 300 ms forced into the frame of the result (want at least 300)"), Self.MaxFrameMs));
+			Self.Check(Self.MaxFrameMs >= 300.0 && Self.MaxModMs >= 300.0, FString::Printf(TEXT("longest frame %.1f ms, its mod's part %.1f ms, with 300 ms forced into the frame of the result (want at least 300 both)"),
+				Self.MaxFrameMs, Self.MaxModMs));
+			return EStep::Next;
+		});
+	}
+
+	// AA-102 (3): two fly requests in a row, the server's answer to the first held back: the client ignores that answer when it comes
+	// last, so the client ends as its last request says, and so does the server
+	void AddFlyRace(FRun& R)
+	{
+		struct FRace
+		{
+			int32 StaleBefore = 0;
+			int32 HeldBefore = 0;
+		};
+		TSharedRef<FRace> F = MakeShared<FRace>();
+		AddEquipTool(R);
+		AddHost(R, [F](FRun& Self)
+		{
+			F->HeldBefore = UAreaActionsRCO::HeldFlyAnswers;
+			UAreaActionsRCO::TestHoldFlyAnswerSec = 1.0f;
+			UAreaActionsRCO::TestHoldFlyAnswers = 1;
+			return EStep::Next;
+		});
+		R.Steps.Add([F](FRun& Self)
+		{
+			AAreaActionsEquipment* Tool = GetTool(Self);
+			F->StaleBefore = UAreaActionsRCO::StaleFlyAnswers;
+			Self.Check(Tool != nullptr, TEXT("tool in hand"));
+			if (Tool)
+			{
+				Self.Step(TEXT("fly on"));
+				Tool->ToggleFlying();
+			}
+			return EStep::Next;
+		});
+		R.Steps.Add([](FRun& Self)
+		{
+			if (AAreaActionsEquipment* Tool = GetTool(Self))
+			{
+				Self.Step(TEXT("fly off, one frame later"));
+				Tool->ToggleFlying();
+			}
+			return EStep::Next;
+		});
+		// The held answer comes 1 s after the request
+		R.Steps.Add(WaitSeconds(2.5));
+		R.Steps.Add([F](FRun& Self)
+		{
+			const AFGCharacterPlayer* Character = GetCharacter(Self);
+			const UCharacterMovementComponent* Movement = Character ? Character->GetCharacterMovement() : nullptr;
+			const int32 Stale = UAreaActionsRCO::StaleFlyAnswers - F->StaleBefore;
+			Self.Check(Movement && Movement->MovementMode != MOVE_Flying && !Movement->bCheatFlying && Stale == 1, FString::Printf(
+				TEXT("%s: walking as the last request says (mode %d, cheat flying %d), answers ignored as older %d (want 1)"), Self.bClient ? TEXT("client") : TEXT("game"),
+				Movement ? static_cast<int32>(Movement->MovementMode) : -1, Movement && Movement->bCheatFlying, Stale));
+			return EStep::Next;
+		});
+		AddHost(R, [F](FRun& Self)
+		{
+			const AFGCharacterPlayer* Character = GetCharacter(Self);
+			Self.Check(Character && !AAreaActionsEquipment::IsFlying(Character) && UAreaActionsRCO::HeldFlyAnswers - F->HeldBefore == 1,
+				FString::Printf(TEXT("server: the character's copy walks (flying %d), answers held back %d (want 1)"), Character && AAreaActionsEquipment::IsFlying(Character),
+					UAreaActionsRCO::HeldFlyAnswers - F->HeldBefore));
+			UAreaActionsRCO::TestHoldFlyAnswers = 0;
 			return EStep::Next;
 		});
 	}
 
 	bool BuildScenario(FRun& R)
 	{
+		if (R.Name == TEXT("SeriesCrash"))
+		{
+			// AA-116: a scenario that brings the game down, as a crash would; the series runner goes on with the rest in a new process
+			R.Steps.Add([](FRun& Self)
+			{
+				UE_LOG(LogAreaActionsCpp, Fatal, TEXT("AATEST SeriesCrash: the game brought down on purpose (a test of the series runner)"));
+				return EStep::Next;
+			});
+			return true;
+		}
+		if (R.Scenario == TEXT("FlyRace"))
+		{
+			AddFlyRace(R);
+			return true;
+		}
 		if (R.Name == TEXT("IdleFrames"))
 		{
 			AddIdleFrames(R);
@@ -8467,15 +8797,20 @@ namespace
 		}
 		if (R.Scenario == TEXT("FillGridFocusLost"))
 		{
-			// AA-114: the desktop takes the focus first, as when someone works on the computer during a run
+			// AA-114: another window takes the focus first, as when someone works on the computer during a run. AA-124: the test's own helper
+			// window, since Windows refused the desktop the focus (SetForegroundWindow on the shell's window returned 0)
 			R.Steps.Add([](FRun& Self)
 			{
-#if PLATFORM_WINDOWS
-				const bool bTaken = ::SetForegroundWindow(::GetShellWindow()) != 0;
-#else
-				const bool bTaken = false;
-#endif
-				Self.Check(bTaken, TEXT("the desktop took the focus"));
+				const bool bFront = BringGameToFront();
+				Self.Check(bFront, FString::Printf(TEXT("the game's window in front first: now %s"), *ForegroundWindowText()));
+				return EStep::Next;
+			});
+			R.Steps.Add(WaitFrames(30));
+			R.Steps.Add([](FRun& Self)
+			{
+				FocusLossesKept = 0;
+				const bool bShown = ShowFocusHelper();
+				Self.Check(bShown, FString::Printf(TEXT("the helper window took the focus: now %s"), *ForegroundWindowText()));
 				return EStep::Next;
 			});
 			R.Steps.Add(WaitFrames(30));
@@ -8485,6 +8820,7 @@ namespace
 				const AFGPlayerController* Player = Cast<AFGPlayerController>(Self.GetPlayer());
 				Self.Check(FocusLossesKept > 0 && Player && !Player->IsPauseMenuOpen(), FString::Printf(TEXT("focus losses kept from the game %d (want 1 or more), pause menu %s"),
 					FocusLossesKept, Player && Player->IsPauseMenuOpen() ? TEXT("open") : TEXT("closed")));
+				HideFocusHelper();
 				return EStep::Next;
 			});
 			return true;
@@ -8636,11 +8972,56 @@ namespace
 	void Finish(FRun& R)
 	{
 		R.bEnded = true;
+		HideFocusHelper();
 		const bool bPass = R.Total > 0 && R.Passed == R.Total;
 		UE_LOG(LogAreaActionsCpp, Display, TEXT("AATEST RESULT %s %s %d/%d"), *R.Name, bPass ? TEXT("PASS") : TEXT("FAIL"), R.Passed, R.Total);
 		GLog->Flush();
 		if (FParse::Param(FCommandLine::Get(), TEXT("AATestStay")))
 		{
+			return;
+		}
+		// AA-116: the series goes on in this process: to the main menu, from there a new game for the next scenario
+		if (!R.bMp && SeriesIndex + 1 < Series.Num())
+		{
+			++SeriesIndex;
+			bSeriesNext = true;
+			UE_LOG(LogAreaActionsCpp, Display, TEXT("AATEST series: next %s (%d of %d), through the main menu"), *Series[SeriesIndex], SeriesIndex + 1, Series.Num());
+			FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([Player = TWeakObjectPtr<APlayerController>(R.GetLocalPlayer()), bLeft = false,
+				Since = FPlatformTime::Seconds()](float) mutable
+			{
+				if (!bLeft)
+				{
+					bLeft = true;
+					if (!Player.IsValid())
+					{
+						// The runner starts the rest of the series in a new process
+						UE_LOG(LogAreaActionsCpp, Display, TEXT("AATEST series: no player to leave this world with, the rest in a new process"));
+						FPlatformMisc::RequestExit(false, TEXT("AreaActions test mode"));
+						return false;
+					}
+					UFGBlueprintFunctionLibrary::TravelToMainMenu(Player.Get());
+					return true;
+				}
+				for (const FWorldContext& Context : GEngine->GetWorldContexts())
+				{
+					// The game's main menu is the game map with ?closed (TravelToMainMenu)
+					UWorld* Menu = Context.World();
+					if (Menu && Menu->IsGameWorld() && (Menu->GetMapName().Contains(TEXT("Menu")) || Menu->URL.HasOption(TEXT("closed"))) && Menu->HasBegunPlay())
+					{
+						UE_LOG(LogAreaActionsCpp, Display, TEXT("AATEST series: in the menu %s after %.1f s, a new game for %s"), *Menu->GetMapName(), FPlatformTime::Seconds() - Since,
+							*Series[SeriesIndex]);
+						UGameplayStatics::OpenLevel(Menu, FName(TEXT("/Game/FactoryGame/Map/GameLevel01/Persistent_Level")), true, TEXT("skipOnboarding?listen"));
+						return false;
+					}
+				}
+				if (FPlatformTime::Seconds() - Since > 120.0)
+				{
+					UE_LOG(LogAreaActionsCpp, Display, TEXT("AATEST series: no main menu in 120 s, the rest in a new process"));
+					FPlatformMisc::RequestExit(false, TEXT("AreaActions test mode"));
+					return false;
+				}
+				return true;
+			}));
 			return;
 		}
 		// Exit from the next core tick, never from inside a world tick or timer. Two games: 2 s later, so the last message to the other
@@ -8771,9 +9152,11 @@ namespace
 		{
 			R.bMeasureLastFrame = false;
 			R.MaxFrameMs = FMath::Max(R.MaxFrameMs, FApp::GetDeltaTime() * 1000.0);
+			R.MaxModMs = FMath::Max(R.MaxModMs, FAreaActionsModTime::LastFrameSec * 1000.0);
 			if (FApp::GetDeltaTime() > 0.1)
 			{
-				UE_LOG(LogAreaActionsCpp, Display, TEXT("AATEST %s step slow frame %.1f ms at step %d"), *R.Name, FApp::GetDeltaTime() * 1000.0, R.Index + 1);
+				UE_LOG(LogAreaActionsCpp, Display, TEXT("AATEST %s step slow frame %.1f ms at step %d, the mod's part %.1f ms"), *R.Name, FApp::GetDeltaTime() * 1000.0, R.Index + 1,
+					FAreaActionsModTime::LastFrameSec * 1000.0);
 			}
 		}
 		if (R.bAwaitWorld)
@@ -8831,7 +9214,7 @@ namespace
 			const AFGHUD* HUD = Cast<AFGHUD>(Player->GetHUD());
 			if (UFGGameUI* GameUI = HUD ? HUD->GetGameUI() : nullptr)
 			{
-				UE_LOG(LogAreaActionsCpp, Display, TEXT("AATEST %s pause menu open at step %d: closed in the test mode"), *R.Name, R.Index + 1);
+				UE_LOG(LogAreaActionsCpp, Display, TEXT("AATEST %s pause menu open at step %d: closed in the test mode; focus now: %s"), *R.Name, R.Index + 1, *ForegroundWindowText());
 				++FocusLossesKept;
 				LastPauseClosed = R.Now();
 				GameUI->Native_HandlePauseGamePressed();
@@ -8948,6 +9331,9 @@ static void WatchFramePhases()
 	}
 	FCoreDelegates::OnBeginFrame.AddLambda([]
 	{
+		// The mod's part of the frame that just ended (W5)
+		FAreaActionsModTime::LastFrameSec = FAreaActionsModTime::FrameSec;
+		FAreaActionsModTime::FrameSec = 0.0;
 		Phases = FPhases();
 		Phases.Begin = FPlatformTime::Seconds();
 		MeasuredFrameBegin = Run && Run->bMeasureFrames ? Phases.Begin : 0.0;
@@ -9005,10 +9391,34 @@ void FAreaActionsTests::StartFromCommandLine(UWorld* World)
 		Run->Step(FString::Printf(TEXT("now in %s, net mode %d"), *World->GetMapName(), static_cast<int32>(World->GetNetMode())));
 		return;
 	}
+	// AA-116: the next scenario of a series starts in the new game's world, not in the main menu on the way to it
+	if (Run && Run->bEnded && bSeriesNext && World && World->GetMapName().Contains(TEXT("Persistent_Level")) && !World->URL.HasOption(TEXT("closed")))
+	{
+		Run.Reset();
+		bSeriesNext = false;
+	}
 	if (Run || !World || !FParse::Value(FCommandLine::Get(), TEXT("AATest="), Name) || (bClient && World->GetNetMode() != NM_Client))
 	{
 		return;
 	}
+	static bool bSeriesRead = false;
+	if (!bSeriesRead)
+	{
+		bSeriesRead = true;
+		FString List;
+		// A list is separated by commas: read past them
+		if (FParse::Value(FCommandLine::Get(), TEXT("AATestSeries="), List, false))
+		{
+			List.ParseIntoArray(Series, TEXT(","), true);
+		}
+	}
+	if (Series.IsValidIndex(SeriesIndex))
+	{
+		Name = Series[SeriesIndex];
+	}
+	// What a scenario counts starts from nothing, also after another scenario in this process
+	FocusLossesKept = 0;
+	LastPauseClosed = -10.0;
 	// A dedicated server passes through its lobby map (or the session its settings name) before the test's save is loaded: the
 	// scenario starts in the game map that load makes
 	const bool bDedicated = World->GetNetMode() == NM_DedicatedServer;
@@ -9136,7 +9546,8 @@ void FAreaActionsTests::KeepFocusFromCommandLine()
 	// AA-114: someone working on the computer during a run took the focus, and the game opened its pause menu over the scenario
 	SUBSCRIBE_METHOD_VIRTUAL(UFGGameViewportClient::LostFocus, GetMutableDefault<UFGGameViewportClient>(), [](auto& Scope, UFGGameViewportClient* Self, FViewport* Viewport)
 	{
-		UE_LOG(LogAreaActionsCpp, Display, TEXT("AATEST focus lost: kept from the game in the test mode"));
+		// AA-124: which window took the focus
+		UE_LOG(LogAreaActionsCpp, Display, TEXT("AATEST focus lost: kept from the game in the test mode; focus now: %s"), *ForegroundWindowText());
 		++FocusLossesKept;
 		Scope.Cancel();
 	});

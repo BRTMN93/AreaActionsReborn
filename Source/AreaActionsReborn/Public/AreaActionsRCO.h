@@ -48,12 +48,14 @@ public:
 	void ServerDismantle(int32 RequestId, const FAreaActionsArea& Area, EAreaActionsDismantleRefund Refund);
 
 	// Flying on or off for the player's character; on only with the tool in hand. The client switches its own character at once,
-	// the server's copy here, so the server takes the moves the client sends
+	// the server's copy here, so the server takes the moves the client sends. RequestFlying numbers the request.
+	void RequestFlying(bool bFly);
 	UFUNCTION(Server, Reliable)
-	void ServerSetFlying(bool bFly);
-	// A refused ServerSetFlying sends the server's state back, so a client that switched itself already walks again
+	void ServerSetFlying(int32 RequestId, bool bFly);
+	// The server's state after a ServerSetFlying, with its number: a client that switched itself walks again when the server refused,
+	// and an answer to an older request than the newest is ignored
 	UFUNCTION(Client, Reliable)
-	void ClientSetFlying(bool bFly);
+	void ClientSetFlying(int32 RequestId, bool bFly);
 
 	UFUNCTION(Client, Reliable)
 	void ClientResult(int32 RequestId, const FAreaActionsResult& Result);
@@ -61,12 +63,24 @@ public:
 
 	// Requests refused in this process (the test mode checks them)
 	static int32 RejectCount;
+	// Fly answers ignored as out of date, and held back by the test mode, in this process
+	static int32 StaleFlyAnswers;
+	static int32 HeldFlyAnswers;
+#if AA_WITH_TESTS
+	// Server, test mode: the next this many fly answers leave TestHoldFlyAnswerSec late
+	static int32 TestHoldFlyAnswers;
+	static float TestHoldFlyAnswerSec;
+#endif
 
 private:
 	// The checks every request passes (player, tool, area, one job at a time); on failure the client gets Rejected or Busy
 	bool ValidateRequest(int32 RequestId, FAreaActionsArea& Area, const TCHAR* Action);
 	void Reject(int32 RequestId, const TCHAR* Action, EAreaActionsResultCode Code, const FString& Why);
 	void Start(int32 RequestId, const FAreaActionsArea& Area, TUniquePtr<FAreaActionsJob> Job);
+	void AnswerFlying(int32 RequestId, bool bFly);
+
+	// Client: the number of the newest fly request sent
+	int32 FlyRequest = 0;
 
 	// An RCO needs one replicated property to replicate at all
 	UPROPERTY(Replicated)

@@ -12,6 +12,7 @@
 #include "GameFramework/PlayerState.h"
 #include "HAL/IConsoleManager.h"
 #include "Net/UnrealNetwork.h"
+#include "TimerManager.h"
 
 static TAutoConsoleVariable<int32> CVarMaxCorners(TEXT("AreaActions.MaxCorners"), 256, TEXT("Most corners an area may have"));
 static TAutoConsoleVariable<float> CVarMaxDistance(TEXT("AreaActions.MaxDistance"), 0.0f,
@@ -42,6 +43,12 @@ namespace
 }
 
 int32 UAreaActionsRCO::RejectCount = 0;
+int32 UAreaActionsRCO::StaleFlyAnswers = 0;
+int32 UAreaActionsRCO::HeldFlyAnswers = 0;
+#if AA_WITH_TESTS
+int32 UAreaActionsRCO::TestHoldFlyAnswers = 0;
+float UAreaActionsRCO::TestHoldFlyAnswerSec = 1.0f;
+#endif
 TMulticastDelegate<void(UAreaActionsRCO*, int32)> UAreaActionsRCO::OnPing;
 
 void UAreaActionsRCO::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
@@ -164,6 +171,7 @@ void UAreaActionsRCO::Start(int32 RequestId, const FAreaActionsArea& Area, TUniq
 
 void UAreaActionsRCO::ServerSetRecipe_Implementation(int32 RequestId, const FAreaActionsArea& InArea, UClass* Recipe)
 {
+	FAreaActionsModTime ModTime;
 	FAreaActionsArea Area = InArea;
 	if (!ValidateRequest(RequestId, Area, TEXT("SetRecipe")))
 	{
@@ -181,6 +189,7 @@ void UAreaActionsRCO::ServerSetRecipe_Implementation(int32 RequestId, const FAre
 
 void UAreaActionsRCO::ServerClearInventories_Implementation(int32 RequestId, const FAreaActionsArea& InArea, bool bToCrate)
 {
+	FAreaActionsModTime ModTime;
 	FAreaActionsArea Area = InArea;
 	if (ValidateRequest(RequestId, Area, TEXT("ClearInventories")))
 	{
@@ -190,6 +199,7 @@ void UAreaActionsRCO::ServerClearInventories_Implementation(int32 RequestId, con
 
 void UAreaActionsRCO::ServerSetStationMode_Implementation(int32 RequestId, const FAreaActionsArea& InArea, bool bLoad)
 {
+	FAreaActionsModTime ModTime;
 	FAreaActionsArea Area = InArea;
 	if (ValidateRequest(RequestId, Area, TEXT("SetStationMode")))
 	{
@@ -200,6 +210,7 @@ void UAreaActionsRCO::ServerSetStationMode_Implementation(int32 RequestId, const
 void UAreaActionsRCO::ServerPlaceCopies_Implementation(int32 RequestId, const FAreaActionsArea& InArea, const FAreaActionsPlacement& InPlacement, bool bUseBuildCost,
 	float ContainerDistance)
 {
+	FAreaActionsModTime ModTime;
 	FAreaActionsPlacement Placement = InPlacement;
 	const TCHAR* Action = Placement.bFill ? TEXT("Fill") : TEXT("Copy");
 	FAreaActionsArea Area = InArea;
@@ -225,6 +236,7 @@ void UAreaActionsRCO::ServerPlaceCopies_Implementation(int32 RequestId, const FA
 
 void UAreaActionsRCO::ServerDismantle_Implementation(int32 RequestId, const FAreaActionsArea& InArea, EAreaActionsDismantleRefund Refund)
 {
+	FAreaActionsModTime ModTime;
 	FAreaActionsArea Area = InArea;
 	if (!ValidateRequest(RequestId, Area, TEXT("MassDismantle")))
 	{
@@ -248,8 +260,14 @@ void UAreaActionsRCO::ServerDismantle_Implementation(int32 RequestId, const FAre
 	Start(RequestId, Area, AreaActionsJobs::MakeDismantle(Refund));
 }
 
-void UAreaActionsRCO::ServerSetFlying_Implementation(bool bFly)
+void UAreaActionsRCO::RequestFlying(bool bFly)
 {
+	ServerSetFlying(++FlyRequest, bFly);
+}
+
+void UAreaActionsRCO::ServerSetFlying_Implementation(int32 RequestId, bool bFly)
+{
+	FAreaActionsModTime ModTime;
 	AFGPlayerController* Player = GetOwnerPlayerController();
 	AFGCharacterPlayer* Character = Player ? Cast<AFGCharacterPlayer>(Player->GetPawn()) : nullptr;
 	const APlayerState* State = Player ? Player->PlayerState : nullptr;
@@ -259,7 +277,7 @@ void UAreaActionsRCO::ServerSetFlying_Implementation(bool bFly)
 	{
 		UE_LOG(LogAreaActionsCpp, Warning, TEXT("reject %s SetFlying: no living character"), Name);
 		++RejectCount;
-		ClientSetFlying(false);
+		AnswerFlying(RequestId, false);
 		return;
 	}
 	// Landing needs no tool, taking off does
@@ -267,15 +285,44 @@ void UAreaActionsRCO::ServerSetFlying_Implementation(bool bFly)
 	{
 		UE_LOG(LogAreaActionsCpp, Warning, TEXT("reject %s SetFlying: the tool is not in hand"), Name);
 		++RejectCount;
-		ClientSetFlying(AAreaActionsEquipment::IsFlying(Character));
+		AnswerFlying(RequestId, AAreaActionsEquipment::IsFlying(Character));
 		return;
 	}
 	AAreaActionsEquipment::ApplyFlying(Character, bFly);
-	UE_LOG(LogAreaActionsCpp, Display, TEXT("SetFlying %s: %s"), Name, bFly ? TEXT("on") : TEXT("off"));
+	UE_LOG(LogAreaActionsCpp, Display, TEXT("SetFlying %s: %s, request %d"), Name, bFly ? TEXT("on") : TEXT("off"), RequestId);
+	// Every request is answered with the server's state, so a client that has switched itself sees where the server stands
+	AnswerFlying(RequestId, bFly);
 }
 
-void UAreaActionsRCO::ClientSetFlying_Implementation(bool bFly)
+void UAreaActionsRCO::AnswerFlying(int32 RequestId, bool bFly)
 {
+#if AA_WITH_TESTS
+	// The test mode holds an answer back, so it reaches the client after the answer to a later request
+	if (TestHoldFlyAnswers > 0 && GetWorld())
+	{
+		--TestHoldFlyAnswers;
+		++HeldFlyAnswers;
+		UE_LOG(LogAreaActionsCpp, Display, TEXT("SetFlying: the answer to request %d held back for %.1f s (test mode)"), RequestId, TestHoldFlyAnswerSec);
+		FTimerHandle Handle;
+		GetWorld()->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(this, [this, RequestId, bFly]() { ClientSetFlying(RequestId, bFly); }),
+			TestHoldFlyAnswerSec, false);
+		return;
+	}
+#endif
+	ClientSetFlying(RequestId, bFly);
+}
+
+void UAreaActionsRCO::ClientSetFlying_Implementation(int32 RequestId, bool bFly)
+{
+	FAreaActionsModTime ModTime;
+	// An answer to an older request is out of date: the request sent after it has its own answer coming (the host's own requests have no
+	// number to compare, its character is the server's anyway)
+	if (RequestId != FlyRequest)
+	{
+		++StaleFlyAnswers;
+		UE_LOG(LogAreaActionsCpp, Display, TEXT("Tool: answer to fly request %d ignored, the newest is %d"), RequestId, FlyRequest);
+		return;
+	}
 	ACharacter* Character = GetOwnerPlayerController() ? Cast<ACharacter>(GetOwnerPlayerController()->GetPawn()) : nullptr;
 	const UCharacterMovementComponent* Movement = Character ? Character->GetCharacterMovement() : nullptr;
 	// The host's own character is the server's: nothing to bring back. A client's is switched only when it differs
@@ -288,6 +335,7 @@ void UAreaActionsRCO::ClientSetFlying_Implementation(bool bFly)
 
 void UAreaActionsRCO::ClientResult_Implementation(int32 RequestId, const FAreaActionsResult& Result)
 {
+	FAreaActionsModTime ModTime;
 	UE_LOG(LogAreaActionsCpp, Display, TEXT("ClientResult %d: code %d, buildings %d, items %d"), RequestId, static_cast<int32>(Result.Code), Result.Buildings, Result.Items);
 	OnResult.Broadcast(RequestId, Result);
 }

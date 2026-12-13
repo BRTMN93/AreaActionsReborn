@@ -55,6 +55,8 @@ namespace AreaActionsUpdateCheck
 	// The mods to list: their newest release is newer than their own version and than the version whose notice was closed
 	TArray<FUpdate> ToShow(const TArray<FMod>& Mods, const TMap<FString, FString>& Latest, const TMap<FString, FString>& Dismissed);
 
+	// The window's title and text, the same in every mod of the protocol, character for character
+	FString NoticeTitle(const TArray<FUpdate>& Updates);
 	FString NoticeText(const TArray<FUpdate>& Updates);
 
 	// The file shared by the author's mods: [Dismissed] <reference>=<x.y.z> (the closed versions), [Off] <reference>=True|False (a mod's
@@ -62,15 +64,30 @@ namespace AreaActionsUpdateCheck
 	FString DismissedPath();
 	TMap<FString, FString> ReadDismissed();
 	void WriteDismissed(const TArray<FUpdate>& Updates);
-	void WriteSwitchedOff(const TCHAR* Reference, bool bOff);
+	// False when the shared file was left as it was because it cannot be read
+	bool WriteSwitchedOff(const TCHAR* Reference, bool bOff);
+	// An existing shared file that cannot be read is never written: the other mods' keys would be lost
+	bool Readable();
+	// A mod's setting, written to the shared file at the mod's start, at each change and at the check; switched off, the mod gives back
+	// the marker it owns, so another mod of the list can take it
+	void SwitchedOff(const TCHAR* Reference, bool bOff, const TCHAR* Why);
 	// The mods whose own setting is not switched off in the shared file
 	TArray<FMod> WithoutSwitchedOff(const TArray<FMod>& Mods);
 
-	// True when Reference owns the check in this process: the marker was free and is now Reference's, or was Reference's already
+	// A reference of the protocol's list
+	bool IsListed(const FString& Reference);
+
+	// True when Reference owns the check in this process: the marker was free (empty, or a value that is no reference of the list) and
+	// is now Reference's, or was Reference's already
 	bool ClaimMarker(const TCHAR* Reference);
 
 	// After a load: the setting, the marker, one question per process, the window when the game's UI is up
 	EStart Start(UAreaActionsWorldModule* Module);
+	// The same for the mod Self of the list with its setting bOn: the test mode plays a second mod of the protocol with it
+	EStart StartAs(UAreaActionsWorldModule* Module, const TCHAR* Self, bool bOn);
+
+	// A run of the test mode (-AATest=): it uses its own shared file
+	bool IsTestRun();
 
 	// The notice's OK: its versions are remembered
 	void Closed();
@@ -84,6 +101,13 @@ namespace AreaActionsUpdateCheck
 	inline int32 Questions = 0;
 	inline int32 Notices = 0;
 	inline FString LastFailure;
+	// This mod's setting written to the shared file (SwitchedOff), and why the last time
+	inline int32 SettingWrites = 0;
+	inline FString LastSettingWhy;
+	// The title of the last notice shown
+	inline FString LastTitle;
+	// The last question sent (or pretended)
+	inline FString LastQuery;
 
 	// Test runs only: a pretended answer's body (through ReadLatest, no request), another address, pretended loaded mods, its own file
 	inline FString TestAnswer;
