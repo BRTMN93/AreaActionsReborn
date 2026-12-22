@@ -64,6 +64,12 @@ namespace AreaActionsUndo
 			return Names.Contains(Name);
 		}
 
+		// The game takes a switch down with the tracks it turns and a node with its last path, without asking and without a refund
+		bool IsTakenByGame(const UClass* Class)
+		{
+			return Class->IsChildOf<AFGBuildableRailroadSwitchControl>() || Class->IsChildOf<AFGVehiclePathNode>();
+		}
+
 		FReference MakeReference(UObject* Object)
 		{
 			FReference Out;
@@ -145,11 +151,11 @@ namespace AreaActionsUndo
 				{
 					continue;
 				}
-				// Its own parts are made with it
+				// Its own parts are made with it, and so is a building the game does not save (the HUB's locker): it makes a new one each time
 				if (const FObjectPropertyBase* Single = CastField<FObjectPropertyBase>(*It))
 				{
-					const UObject* Value = Single->GetObjectPropertyValue_InContainer(Object);
-					if (Value && (Value == Self || Value->IsIn(Self)))
+					UObject* Value = Single->GetObjectPropertyValue_InContainer(Object);
+					if (Value && (Value == Self || Value->IsIn(Self) || (Value->IsA<AFGBuildable>() && !IFGSaveInterface::Execute_ShouldSave(Value))))
 					{
 						continue;
 					}
@@ -327,7 +333,8 @@ namespace AreaActionsUndo
 			Read.Add(Building, MoveTemp(Snapshot));
 			TPair<TArray<FSetting>, TArray<FReference>> Named;
 			SaveSettings(Building, Building, Named.Key, Named.Value);
-			Named.Key.RemoveAll([](const FSetting& Setting) { return !Setting.bWorld; });
+			// One the game takes down itself never comes to Add: all its settings are read here
+			Named.Key.RemoveAll([bAll = IsTakenByGame(Building->GetClass())](const FSetting& Setting) { return !bAll && !Setting.bWorld; });
 			if (!Named.Key.IsEmpty())
 			{
 				for (const FReference& Reference : Named.Value)
@@ -491,16 +498,20 @@ namespace AreaActionsUndo
 
 	void FRecord::Finish()
 	{
-		// The game takes a switch down with the tracks it turns and a node with its last path, without asking and without a refund
 		for (TPair<FObjectKey, FSnapshot>& Entry : Read)
 		{
 			const AFGBuildable* Actor = Entry.Value.Actor.Get();
-			if ((Entry.Value.Class->IsChildOf<AFGBuildableRailroadSwitchControl>() || Entry.Value.Class->IsChildOf<AFGVehiclePathNode>()) && !Index.Contains(Entry.Key) && (!Actor || Actor->GetIsDismantled()))
+			if (IsTakenByGame(Entry.Value.Class) && !Index.Contains(Entry.Key) && (!Actor || Actor->GetIsDismantled()))
 			{
 				Keep.Append({ Entry.Value.Class.Get(), Entry.Value.BuiltWith.Get() });
 				KeepAll(FFactoryCustomizationData::StaticStruct(), &Entry.Value.Customization);
 				Index.Add(Entry.Key, Buildings.Add(MoveTemp(Entry.Value)));
-				States.AddDefaulted();
+				FState& State = States.AddDefaulted_GetRef();
+				if (TPair<TArray<FSetting>, TArray<FReference>>* Named = Early.Find(Entry.Key))
+				{
+					State.Settings = MoveTemp(Named->Key);
+					State.References = MoveTemp(Named->Value);
+				}
 			}
 		}
 		Read.Empty();

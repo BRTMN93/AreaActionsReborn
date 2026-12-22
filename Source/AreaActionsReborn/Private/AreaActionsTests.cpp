@@ -2844,6 +2844,8 @@ namespace
 	struct FCopyState
 	{
 		TArray<FPiece> Pattern;
+		// Buildings of the area the test counts apart (path nodes): the mod counts them into the middle
+		TArray<FVector> OtherPlaces;
 		int32 ActorsBefore = 0;
 		int32 LightweightsBefore = 0;
 		// Copy: the expected move and turn
@@ -3046,6 +3048,10 @@ namespace
 		for (const FPiece& Piece : C.Pattern)
 		{
 			Box += FVector2D(Piece.Transform.GetLocation());
+		}
+		for (const FVector& Place : C.OtherPlaces)
+		{
+			Box += FVector2D(Place);
 		}
 		return FVector(Box.GetCenter(), 0.0);
 	}
@@ -6840,6 +6846,7 @@ namespace
 				return;
 			}
 			const FVector From = Node->GetActorLocation();
+			C.OtherPlaces.Append({ From, To });
 			const AFGVehiclePathSegment* Path = Cast<AFGVehiclePathSegment>(AddActor(R, S, C, TEXT("Build_VehiclePath_Truck"), TEXT("Recipe_VehiclePath_Truck"), FTransform(From), [&](AFGBuildable* Actor)
 			{
 				AFGVehiclePathSegment* Made = Cast<AFGVehiclePathSegment>(Actor);
