@@ -8,6 +8,11 @@
 class AFGCharacterPlayer;
 class UAreaActionsRCO;
 
+namespace AreaActionsUndo
+{
+	class FRecord;
+}
+
 // One action request on the server, run in slices: first it collects the buildings in the area, then it changes them one by one.
 // A job keeps weak pointers only and checks every building right before it uses it.
 class AREAACTIONSREBORN_API FAreaActionsJob
@@ -85,6 +90,11 @@ public:
 	// Jobs waiting or running (the test mode waits for none)
 	int32 NumJobs() const { return Jobs.Num(); }
 
+	// What the player's last MassDismantle took down: one per player, not saved, gone with the world
+	void KeepUndo(const UAreaActionsRCO* Rco, const TSharedRef<AreaActionsUndo::FRecord>& Record);
+	TSharedPtr<AreaActionsUndo::FRecord> FindUndo(const UAreaActionsRCO* Rco) const;
+	void DropUndo(const TSharedRef<AreaActionsUndo::FRecord>& Record);
+
 	virtual void Tick(float DeltaSeconds) override;
 
 	// Jobs finished in this process, one per AAJOB result line (the test mode counts them)
@@ -100,4 +110,5 @@ protected:
 
 private:
 	TArray<TUniquePtr<FAreaActionsJob>> Jobs;
+	TMap<TWeakObjectPtr<const UAreaActionsRCO>, TSharedPtr<AreaActionsUndo::FRecord>> Undos;
 };

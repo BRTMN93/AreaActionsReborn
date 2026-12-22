@@ -73,6 +73,24 @@ private:
 	bool bToCrate = false;
 };
 
+// "Undo" or "Cancel", then the request; the result names the buildings back or the items that lack
+UCLASS()
+class AREAACTIONSREBORN_API UAreaActionUndoDismantle : public UAreaAction
+{
+	GENERATED_BODY()
+
+public:
+	// The server knows what to undo
+	virtual bool NeedsArea() const override { return false; }
+	virtual void Start() override;
+	virtual void OnResult(const FAreaActionsResult& Result) override;
+
+	UFUNCTION()
+	void Undo();
+	UFUNCTION()
+	void Cancel();
+};
+
 // "Load" or "Unload", then the request; closing the window cancels
 UCLASS()
 class AREAACTIONSREBORN_API UAreaActionSetStationMode : public UAreaAction

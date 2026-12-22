@@ -39,6 +39,8 @@ enum class EAreaActionsResultCode : uint8
 	MissingItems,
 	// Copy and Fill: more buildings than AreaActions.MaxSpawnPerRequest; Buildings is the count asked, Items the limit
 	TooMany,
+	// Undo dismantle: the player has dismantled nothing since the world was loaded, or has undone it
+	NothingToUndo,
 };
 
 // What MassDismantle gives back
@@ -100,7 +102,8 @@ struct AREAACTIONSREBORN_API FAreaActionsResult
 	UPROPERTY(BlueprintReadOnly, Category = "Area Actions")
 	int32 Lost = 0;
 
-	// MassDismantle: buildings the game does not let anyone dismantle (CanDismantle), left standing
+	// MassDismantle: buildings the game does not let anyone dismantle (CanDismantle), left standing. Its undo: buildings that did not come
+	// back (their place is taken)
 	UPROPERTY(BlueprintReadOnly, Category = "Area Actions")
 	int32 Skipped = 0;
 
@@ -116,7 +119,7 @@ struct AREAACTIONSREBORN_API FAreaActionsResult
 	UPROPERTY(BlueprintReadOnly, Category = "Area Actions")
 	TArray<FAreaActionsClassCount> Counts;
 
-	// Items missing for the build cost (Copy, Fill), at most MaxCounts kinds
+	// Items missing for the build cost (Copy, Fill) or for an undo, at most MaxCounts kinds
 	UPROPERTY(BlueprintReadOnly, Category = "Area Actions")
 	TArray<FAreaActionsClassCount> Missing;
 

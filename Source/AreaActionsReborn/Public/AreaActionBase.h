@@ -21,6 +21,8 @@ public:
 	// The shell while it runs; null once it ended. The window's handlers run also when the tool is put away (the windows close after the
 	// action is gone); they do nothing then
 	AAreaActionBase* GetActiveShell() const;
+	// Without it the action also starts when the tool has no area
+	virtual bool NeedsArea() const { return true; }
 	// The area is read; open the first window or send the request
 	virtual void Start() {}
 	// The server's answer to the request sent through the shell

@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "Components/SplineComponent.h"
+#include "UObject/ObjectKey.h"
 
 class AActor;
 class AFGBuildable;
@@ -42,6 +43,8 @@ namespace AreaActionsBuildings
 		ELink Kind = ELink::Belt;
 		FName Own;
 		TWeakObjectPtr<AActor> Other;
+		// Undo: Other, also after it is gone
+		FObjectKey OtherKey;
 		FName OtherName;
 		// Other's index in the buildings collected, or none when it is not one of them (FLinker)
 		int32 OtherIndex = INDEX_NONE;
@@ -105,6 +108,10 @@ namespace AreaActionsBuildings
 		TMap<uint64, TWeakObjectPtr<AFGBuildable>> Actors;
 		// Copies planned onto another copy of the same plan (overlapping cells of a Fill), and that other one
 		TMap<uint64, uint64> Twins;
+		// Links that lead out of the buildings built are joined to what stands there (Undo); a copy leaves them alone
+		bool bJoinStanding = false;
+		// Undo: a new actor's own settings, before its shape and its construction
+		TFunction<void(AFGBuildable* Actor, int32 Source)> Configure;
 
 		static uint64 Key(int32 Cell, int32 Source) { return static_cast<uint64>(static_cast<uint32>(Cell)) << 32 | static_cast<uint32>(Source); }
 		AFGBuildable* Find(int32 Cell, int32 Source) const

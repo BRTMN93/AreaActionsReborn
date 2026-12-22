@@ -2,25 +2,31 @@
 #include "AreaActionsBuildings.h"
 #include "AreaActionsLog.h"
 #include "AreaActionsRCO.h"
+#include "AreaActionsUndo.h"
 #include "GameFramework/PlayerState.h"
 #include "Buildables/FGBuildableStorage.h"
 #include "FGBuildableSubsystem.h"
 #include "FGCentralStorageSubsystem.h"
 #include "HAL/IConsoleManager.h"
 #include "Buildables/FGBuildableDockingStation.h"
+#include "Buildables/FGBuildableHubTerminal.h"
 #include "Buildables/FGBuildableManufacturer.h"
 #include "Buildables/FGBuildableTrainPlatformCargo.h"
 #include "FGCharacterPlayer.h"
 #include "FGCrate.h"
+#include "FGDroneVehicle.h"
 #include "FGInventoryComponent.h"
 #include "EngineUtils.h"
 #include "Algo/Count.h"
 #include "Algo/StableSort.h"
+#include "Buildables/FGBuildableSpaceElevator.h"
+#include "Buildables/FGBuildableTradingPost.h"
 #include "Buildables/FGBuildableWire.h"
 #include "FGCircuitConnectionComponent.h"
 #include "FGLightweightBuildableSubsystem.h"
 #include "FGItemPickup_Spawnable.h"
 #include "FGRecipe.h"
+#include "Resources/FGExtractableResourceInterface.h"
 #include "Resources/FGItemDescriptor.h"
 
 static TAutoConsoleVariable<int32> CVarMaxSpawnPerRequest(TEXT("AreaActions.MaxSpawnPerRequest"), 10000,
@@ -121,6 +127,8 @@ namespace
 				UE_LOG(LogAreaActionsCpp, Display, TEXT("%s crates %d (%d away from the player) with %d items"), Job, All.Num(), Away, Items);
 			}
 		}
+
+		const TArray<TWeakObjectPtr<AFGCrate>>& GetCrates() const { return All; }
 
 		// The test mode's failures (for the messages): 1 = no room next to the player, 2 = no crate anywhere
 		static int32 FailForTest;
@@ -539,6 +547,22 @@ namespace
 			Depot = AFGCentralStorageSubsystem::Get(World);
 		}
 
+		// Undo: the crates the refund went into, then the player's inventory
+		FCostSources(const TArray<TWeakObjectPtr<AFGCrate>>& Crates, AFGCharacterPlayer* Player)
+		{
+			for (const TWeakObjectPtr<AFGCrate>& Crate : Crates)
+			{
+				if (Crate.IsValid() && Crate->GetInventory())
+				{
+					Inventories.Add(Crate->GetInventory());
+				}
+			}
+			if (Player && Player->GetInventory())
+			{
+				Inventories.Add(Player->GetInventory());
+			}
+		}
+
 		// Stops counting at Enough: a copy's cost is asked for every copy, and the player's own inventory usually covers it
 		int32 Count(TSubclassOf<UFGItemDescriptor> Item, int64 Enough = MAX_int64) const
 		{
@@ -593,7 +617,7 @@ namespace
 			}
 			if (Amount > 0)
 			{
-				UE_LOG(LogAreaActionsCpp, Error, TEXT("PlaceCopies: %d %s counted but not found when taken"), Amount, *GetNameSafe(Item));
+				UE_LOG(LogAreaActionsCpp, Error, TEXT("The cost: %d %s counted but not found when taken"), Amount, *GetNameSafe(Item));
 			}
 			return Want - Amount;
 		}
@@ -863,6 +887,19 @@ namespace
 					return false;
 				}
 				bCollected = true;
+				Record->ReadTimetables(World);
+			}
+			// How everything is joined, before the first of it goes
+			while (ReadNext < Buildings.Num())
+			{
+				if (AFGBuildable* Actor = Buildings[ReadNext++].Actor.Get())
+				{
+					Record->ReadLinks(Actor);
+				}
+				if (FPlatformTime::Seconds() > EndTime)
+				{
+					return false;
+				}
 			}
 			SliceActors = 0;
 			const int32 Total = FoundCrates.Num() + Buildings.Num();
@@ -903,6 +940,12 @@ namespace
 				}
 			}
 			Crates.Finish(Result);
+			if (AAreaActionsServerSubsystem* Server = AAreaActionsServerSubsystem::Get(World); Server && Result.Buildings > 0)
+			{
+				Record->Finish();
+				Record->Crates = Crates.GetCrates();
+				Server->KeepUndo(Rco.Get(), Record);
+			}
 			// For a check by hand: what was dismantled per class and the refund split into build cost and contents
 			const auto Text = [](const auto& Counts)
 			{
@@ -1000,8 +1043,10 @@ namespace
 			}
 		}
 
-		void Refund(UWorld* World, const TArray<FInventoryStack>& Stacks, const FVector& From)
+		// Returns what reached the crates
+		AreaActionsBuildings::FItemCounts Refund(UWorld* World, const TArray<FInventoryStack>& Stacks, const FVector& From)
 		{
+			AreaActionsBuildings::FItemCounts Placed;
 			for (const FInventoryStack& Stack : Stacks)
 			{
 				if (!Stack.HasItems())
@@ -1014,8 +1059,11 @@ namespace
 					continue;
 				}
 				// Only what reached a crate was refunded; the rest is in the result's Lost
-				Result.Items += Crates.Add(World, Stack, GetPresentCharacter(), From);
+				const int32 Added = Crates.Add(World, Stack, GetPresentCharacter(), From);
+				Result.Items += Added;
+				Placed.FindOrAdd(Stack.Item.GetItemClass()) += Added;
 			}
+			return Placed;
 		}
 
 		void TakeCrate(UWorld* World, AFGCrate* Crate)
@@ -1024,12 +1072,13 @@ namespace
 			{
 				return;
 			}
+			Record->AddLooseCrate(Crate);
 			if (bToCrate && !bCostOnly && Crate->GetInventory())
 			{
 				TArray<FInventoryStack> Stacks;
 				Crate->GetInventory()->GetInventoryStacks(Stacks);
 				Tally(RefundContents, Stacks);
-				Refund(World, Stacks, Crate->GetActorLocation());
+				Record->LooseCrates.Last().Contents = Refund(World, Stacks, Crate->GetActorLocation());
 			}
 			Classes.FindOrAdd(Crate->GetClass())++;
 			Result.AddCount(Crate->GetClass());
@@ -1053,20 +1102,22 @@ namespace
 			}
 			TArray<AActor*> Children;
 			IFGDismantleInterface::Execute_GetChildDismantleActors(Actor, Children);
+			TArray<AFGBuildableWire*> First;
 			TInlineComponentArray<UFGCircuitConnectionComponent*> Connections(Actor);
 			for (const UFGCircuitConnectionComponent* Connection : Connections)
 			{
 				TArray<AFGBuildableWire*> Wires;
 				Connection->GetWires(Wires);
-				for (AFGBuildableWire* Wire : Wires)
+				First.Append(Wires);
+			}
+			for (AFGBuildableWire* Each : First)
+			{
+				if (IsValid(Each) && !Each->GetIsDismantled() && !Done.Contains(Each) && IFGDismantleInterface::Execute_CanDismantle(Each))
 				{
-					if (IsValid(Wire) && !Wire->GetIsDismantled() && !Done.Contains(Wire) && IFGDismantleInterface::Execute_CanDismantle(Wire))
-					{
-						DismantleOne(World, Wire);
-					}
+					DismantleOne(World, Each);
 				}
 			}
-			DismantleOne(World, Actor);
+			const int32 Recorded = DismantleOne(World, Actor);
 			for (AActor* Child : Children)
 			{
 				const AFGBuildable* Buildable = Cast<AFGBuildable>(Child);
@@ -1074,7 +1125,7 @@ namespace
 				{
 					if (IFGDismantleInterface::Execute_CanDismantle(Child))
 					{
-						DismantleOne(World, Child);
+						DismantleOne(World, Child, Recorded);
 					}
 					else if (AFGBuildable* Refuses = Cast<AFGBuildable>(Child))
 					{
@@ -1095,10 +1146,17 @@ namespace
 			return FPlatformTime::Seconds() > EndTime || (Most > 0 && SliceActors >= Most);
 		}
 
-		void DismantleOne(UWorld* World, AActor* Actor)
+		// Returns the building's index in the record. Parent is that of the building it goes with: a drone is kept as a part of its port
+		int32 DismantleOne(UWorld* World, AActor* Actor, int32 Parent = INDEX_NONE)
 		{
 			++SliceActors;
 			Done.Add(Actor);
+			AFGBuildable* Building = Cast<AFGBuildable>(Actor);
+			const int32 Recorded = Building ? Record->Add(Building) : Actor->IsA<AFGDroneVehicle>() ? Parent : INDEX_NONE;
+			if (Recorded != INDEX_NONE && !Building)
+			{
+				Record->States[Recorded].bDroneGone = true;
+			}
 			if (bToCrate)
 			{
 				TArray<FInventoryStack> Stacks, Contents;
@@ -1106,6 +1164,7 @@ namespace
 				IFGDismantleInterface::Execute_GetDismantleRefund(Actor, Contents, true);
 				Tally(RefundCost, Stacks);
 				Tally(RefundCost, Contents, -1);
+				AreaActionsBuildings::FItemCounts Held;
 				if (bCostOnly)
 				{
 					// The refund less the contents, and the upgrades back, as stacks of their own (they carry no state)
@@ -1118,6 +1177,7 @@ namespace
 						Factory->GetPotentialInventory()->GetInventoryStacks(Upgrades);
 					}
 					Tally(RefundContents, Upgrades);
+					Tally(Held, Upgrades);
 					Stacks.Reset();
 					for (const TPair<TSubclassOf<UFGItemDescriptor>, int32>& Item : Cost)
 					{
@@ -1131,13 +1191,23 @@ namespace
 				else
 				{
 					Tally(RefundContents, Contents);
+					Tally(Held, Contents);
 				}
-				Refund(World, Stacks, Actor->GetActorLocation());
+				for (const TPair<TSubclassOf<UFGItemDescriptor>, int32>& Placed : Refund(World, Stacks, Actor->GetActorLocation()))
+				{
+					if (Recorded != INDEX_NONE)
+					{
+						const int32 Contained = FMath::Min(Placed.Value, Held.FindRef(Placed.Key));
+						Record->States[Recorded].Contents.FindOrAdd(Placed.Key) += Contained;
+						Record->States[Recorded].Cost.FindOrAdd(Placed.Key) += Placed.Value - Contained;
+					}
+				}
 			}
 			Classes.FindOrAdd(Actor->GetClass())++;
 			Result.AddCount(Actor->GetClass());
 			++Result.Buildings;
 			IFGDismantleInterface::Execute_Dismantle(Actor);
+			return Recorded;
 		}
 
 		void DismantleLightweight(UWorld* World, const AreaActionsBuildings::FSnapshot& Building)
@@ -1149,12 +1219,13 @@ namespace
 			{
 				return;
 			}
+			const int32 Recorded = Record->AddLightweight(Building);
 			if (bToCrate && !bNoCost)
 			{
 				TArray<FInventoryStack> Stacks;
 				Building.Class->GetDefaultObject<AFGBuildable>()->GetLightweightBuildableDismantleRefundReturns(World, AreaActionsBuildings::GetRecipe(World, Building), Data->TypeSpecificData, Stacks);
 				Tally(RefundCost, Stacks);
-				Refund(World, Stacks, Building.Transform.GetLocation());
+				Record->States[Recorded].Cost = Refund(World, Stacks, Building.Transform.GetLocation());
 			}
 			Classes.FindOrAdd(Building.Class)++;
 			Result.AddCount(Building.Class);
@@ -1188,7 +1259,273 @@ namespace
 		AreaActionsBuildings::FItemCounts RefundCost;
 		AreaActionsBuildings::FItemCounts RefundContents;
 		FReturnCrates Crates{ TEXT("MassDismantle") };
+		// For Undo
+		TSharedRef<AreaActionsUndo::FRecord> Record = MakeShared<AreaActionsUndo::FRecord>();
+		int32 ReadNext = 0;
 	};
+
+	// Puts back what the player's last MassDismantle took down: each building at its place with its settings, contents and links. A
+	// building costs what its refund put into the crates (its contents as far as they go back into it), taken from those crates, then from
+	// the player's inventory, in the frame it is built. All of it must be there at the start, else nothing is built and the record stays
+	class FUndoDismantleJob final : public FAreaActionsJob
+	{
+	public:
+		explicit FUndoDismantleJob(const TSharedRef<AreaActionsUndo::FRecord>& InRecord) : Record(InRecord) {}
+
+		virtual const TCHAR* GetName() const override { return TEXT("UndoDismantle"); }
+		virtual int32 GetItems() const override { return Order.Num(); }
+
+		virtual bool Step(UWorld* World, double EndTime) override
+		{
+			if (!bPrepared)
+			{
+				bPrepared = true;
+				if (!Prepare(World))
+				{
+					return true;
+				}
+			}
+			while (Next < Order.Num())
+			{
+				Build(World, Order[Next++]);
+				if (FPlatformTime::Seconds() > EndTime)
+				{
+					return false;
+				}
+			}
+			for (; NextCrate < Record->LooseCrates.Num(); ++NextCrate)
+			{
+				PutCrate(World, Record->LooseCrates[NextCrate]);
+			}
+			while (NextConnect < Order.Num())
+			{
+				const int32 Which = Order[NextConnect++].Source;
+				if (AFGBuildable* Actor = Built.Find(0, Which))
+				{
+					Record->Connect(Actor, Which, Built);
+				}
+				if (FPlatformTime::Seconds() > EndTime)
+				{
+					return false;
+				}
+			}
+			// The game makes the pipes' networks in its own tick
+			static constexpr double NetworkWait = 0.5;
+			if (ReadyAt == 0.0)
+			{
+				ReadyAt = World->GetTimeSeconds() + NetworkWait;
+			}
+			if (World->GetTimeSeconds() < ReadyAt)
+			{
+				return false;
+			}
+			Record->FillPipes(World, Built);
+			Record->RestoreTimetables(Built);
+			return true;
+		}
+
+		virtual void Finish(UWorld* World) override
+		{
+			if (Result.Code != EAreaActionsResultCode::Ok)
+			{
+				return;
+			}
+			Result.Skipped = Record->Buildings.Num() - Restored;
+			if (Result.Skipped > 0)
+			{
+				UE_LOG(LogAreaActionsCpp, Warning, TEXT("Undo: %d buildings not back: %d stand already or have no room, %d refused by the game, %d without their items"), Result.Skipped,
+					Record->Buildings.Num() - Order.Num(), Failed, Unpaid);
+			}
+			for (const TWeakObjectPtr<AFGCrate>& Crate : Record->Crates)
+			{
+				if (Crate.IsValid() && Crate->GetInventory() && Crate->GetInventory()->IsEmpty())
+				{
+					Crate->Destroy();
+				}
+			}
+			if (AAreaActionsServerSubsystem* Server = AAreaActionsServerSubsystem::Get(World))
+			{
+				Server->DropUndo(Record);
+			}
+		}
+
+	private:
+		// The places still free, in building order, and the cost; false when nothing is to be built
+		bool Prepare(UWorld* World)
+		{
+			const TArray<AreaActionsBuildings::FSnapshot>& Buildings = Record->Buildings;
+			TBitArray<> Left(false, Buildings.Num());
+			TArray<AreaActionsBuildings::FPlanned> Planned;
+			for (int32 Which = 0; Which < Buildings.Num(); ++Which)
+			{
+				// One HUB and one Space Elevator: the player may have built a new one since. Its parts stay away with it
+				const UClass* Class = Buildings[Which].Class;
+				if (AreaActionsBuildings::IsSingleInstance(Class) && StandsAlready(World, Class))
+				{
+					Left[Which] = true;
+					Record->ForEachNamed(Which, [&Left](int32 Part) { Left[Part] = true; });
+				}
+				else if (const IFGExtractableResourceInterface* Node = Cast<IFGExtractableResourceInterface>(Record->FindResource(Which)); Node && Node->IsOccupied())
+				{
+					Left[Which] = true;
+				}
+			}
+			for (int32 Which = 0; Which < Buildings.Num(); ++Which)
+			{
+				if (!Left[Which])
+				{
+					Planned.Add({ Which, Buildings[Which].Transform });
+				}
+			}
+			Built.bJoinStanding = true;
+			Built.Configure = [this](AFGBuildable* Actor, int32 Which) { Record->ConfigureBefore(Actor, Which, Built); };
+			AreaActionsBuildings::DropDuplicates(World, Buildings, Planned, Order, &Built);
+			Algo::StableSortBy(Order, [this](const AreaActionsBuildings::FPlanned& Each)
+			{
+				return AreaActionsBuildings::GetPhase(Record->Buildings[Each.Source]) * 2 + (Record->NeedsOthers(Each.Source) ? 1 : 0);
+			});
+			AFGCharacterPlayer* Player = GetPresentCharacter();
+			bNoCost = Player && Player->GetInventory() && Player->GetInventory()->GetNoBuildCost();
+			Sources = MakeUnique<FCostSources>(Record->Crates, Player);
+			AreaActionsBuildings::FItemCounts Cost;
+			auto Add = [&Cost](const AreaActionsBuildings::FItemCounts& More)
+			{
+				for (const TPair<TSubclassOf<UFGItemDescriptor>, int32>& Entry : More)
+				{
+					Cost.FindOrAdd(Entry.Key) += Entry.Value;
+				}
+			};
+			for (const AreaActionsBuildings::FPlanned& Each : Order)
+			{
+				Add(PriceOf(Each.Source));
+			}
+			for (const AreaActionsUndo::FLooseCrate& Crate : Record->LooseCrates)
+			{
+				Add(Crate.Contents);
+			}
+			for (const TPair<TSubclassOf<UFGItemDescriptor>, int32>& Entry : Cost)
+			{
+				if (const int32 Have = Sources->Count(Entry.Key); Have < Entry.Value && Result.Missing.Num() < FAreaActionsResult::MaxCounts)
+				{
+					Result.Missing.Add({ Entry.Key.Get(), Entry.Value - Have });
+				}
+			}
+			if (!Result.Missing.IsEmpty())
+			{
+				Result.Code = EAreaActionsResultCode::MissingItems;
+				Order.Reset();
+				return false;
+			}
+			return true;
+		}
+
+		static bool StandsAlready(UWorld* World, const UClass* Class)
+		{
+			for (const UClass* Kind : { static_cast<const UClass*>(AFGBuildableTradingPost::StaticClass()), static_cast<const UClass*>(AFGBuildableHubTerminal::StaticClass()),
+				static_cast<const UClass*>(AFGBuildableSpaceElevator::StaticClass()) })
+			{
+				for (TActorIterator<AFGBuildable> It(World, const_cast<UClass*>(Kind)); Class->IsChildOf(Kind) && It; ++It)
+				{
+					if (IsValid(*It) && !It->GetIsDismantled())
+					{
+						return true;
+					}
+				}
+			}
+			return false;
+		}
+
+		// The build cost and the contents
+		AreaActionsBuildings::FItemCounts PriceOf(int32 Which) const
+		{
+			const AreaActionsUndo::FState& State = Record->States[Which];
+			AreaActionsBuildings::FItemCounts Price = State.Contents;
+			for (const TPair<TSubclassOf<UFGItemDescriptor>, int32>& Entry : State.Cost)
+			{
+				Price.FindOrAdd(Entry.Key) += bNoCost ? 0 : Entry.Value;
+			}
+			return Price;
+		}
+
+		// Of the contents given back only what is in the building again
+		void Pay(const AreaActionsBuildings::FItemCounts& Cost, const AreaActionsBuildings::FItemCounts& Contents, const AreaActionsBuildings::FItemCounts& Put)
+		{
+			for (const TPair<TSubclassOf<UFGItemDescriptor>, int32>& Entry : Cost)
+			{
+				Result.Items += bNoCost || Entry.Value <= 0 ? 0 : Sources->Take(Entry.Key, Entry.Value);
+			}
+			for (const TPair<TSubclassOf<UFGItemDescriptor>, int32>& Entry : Contents)
+			{
+				const int32 Amount = FMath::Min(Entry.Value, Put.FindRef(Entry.Key));
+				Result.Items += Amount > 0 ? Sources->Take(Entry.Key, Amount) : 0;
+			}
+		}
+
+		void Build(UWorld* World, const AreaActionsBuildings::FPlanned& Each)
+		{
+			const AreaActionsUndo::FState& State = Record->States[Each.Source];
+			if (!Sources->Has(PriceOf(Each.Source)))
+			{
+				++Unpaid;
+				return;
+			}
+			if (!AreaActionsBuildings::Spawn(World, Record->Buildings[Each.Source], Each.Transform, &Each, &Built))
+			{
+				++Failed;
+				return;
+			}
+			++Restored;
+			++Result.Buildings;
+			Result.AddCount(Record->Buildings[Each.Source].Class);
+			AFGBuildable* Actor = Built.Find(0, Each.Source);
+			Pay(State.Cost, State.Contents, Actor ? Record->ConfigureAfter(Actor, Each.Source, Built) : AreaActionsBuildings::FItemCounts());
+		}
+
+		void PutCrate(UWorld* World, const AreaActionsUndo::FLooseCrate& Loose)
+		{
+			if (Loose.Stacks.IsEmpty() || !Sources->Has(Loose.Contents))
+			{
+				return;
+			}
+			FSpawnInventoryCrateParameters Parameters;
+			Parameters.bAllowCrateMerging = false;
+			Parameters.CrateType = Loose.bDeath ? EFGCrateType::CT_DeathCrate : EFGCrateType::CT_DismantleCrate;
+			AFGCrate* Crate = AFGItemPickup_Spawnable::SpawnInventoryCrate(World, Loose.Stacks, Loose.Location, Parameters);
+			AreaActionsBuildings::FItemCounts Put;
+			for (const FInventoryStack& Stack : Loose.Stacks)
+			{
+				if (Crate && Crate->GetInventory() && !Put.Contains(Stack.Item.GetItemClass()))
+				{
+					Put.Add(Stack.Item.GetItemClass(), Crate->GetInventory()->GetNumItems(Stack.Item.GetItemClass()));
+				}
+			}
+			if (Crate)
+			{
+				++Result.Buildings;
+				Result.AddCount(Crate->GetClass());
+			}
+			Pay({}, Loose.Contents, Put);
+		}
+
+		TSharedRef<AreaActionsUndo::FRecord> Record;
+		bool bPrepared = false;
+		bool bNoCost = false;
+		AreaActionsBuildings::FBuilt Built;
+		TArray<AreaActionsBuildings::FPlanned> Order;
+		TUniquePtr<FCostSources> Sources;
+		int32 Next = 0;
+		int32 NextCrate = 0;
+		int32 NextConnect = 0;
+		double ReadyAt = 0.0;
+		int32 Restored = 0;
+		int32 Failed = 0;
+		int32 Unpaid = 0;
+	};
+}
+
+TUniquePtr<FAreaActionsJob> AreaActionsJobs::MakeUndoDismantle(const TSharedRef<AreaActionsUndo::FRecord>& Record)
+{
+	return MakeUnique<FUndoDismantleJob>(Record);
 }
 
 TUniquePtr<FAreaActionsJob> AreaActionsJobs::MakeDismantle(EAreaActionsDismantleRefund Refund)

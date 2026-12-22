@@ -87,9 +87,9 @@ void UAreaActionsRCO::Reject(int32 RequestId, const TCHAR* Action, EAreaActionsR
 	ClientResult(RequestId, Result);
 }
 
-bool UAreaActionsRCO::ValidateRequest(int32 RequestId, FAreaActionsArea& Area, const TCHAR* Action)
+bool UAreaActionsRCO::ValidatePlayer(int32 RequestId, const TCHAR* Action)
 {
-	// 1. The player: alive, with the tool in hand (the tool is unlocked and theirs)
+	// Alive, with the tool in hand (the tool is unlocked and theirs)
 	AFGPlayerController* Player = GetOwnerPlayerController();
 	AFGCharacterPlayer* Character = Player ? Cast<AFGCharacterPlayer>(Player->GetPawn()) : nullptr;
 	if (!Character || !Character->IsAliveAndWell())
@@ -100,6 +100,16 @@ bool UAreaActionsRCO::ValidateRequest(int32 RequestId, FAreaActionsArea& Area, c
 	if (!Character->GetActiveEquipments().ContainsByPredicate([](const AFGEquipment* Equipment) { return Cast<AAreaActionsEquipment>(Equipment) != nullptr; }))
 	{
 		Reject(RequestId, Action, EAreaActionsResultCode::Rejected, TEXT("the tool is not in hand"));
+		return false;
+	}
+	return true;
+}
+
+bool UAreaActionsRCO::ValidateRequest(int32 RequestId, FAreaActionsArea& Area, const TCHAR* Action)
+{
+	// 1. The player
+	if (!ValidatePlayer(RequestId, Action))
+	{
 		return false;
 	}
 	// 2. The area
@@ -131,7 +141,7 @@ bool UAreaActionsRCO::ValidateRequest(int32 RequestId, FAreaActionsArea& Area, c
 	// 3. Reach, when the server's admin sets one
 	if (const double MaxDistance = CVarMaxDistance.GetValueOnGameThread(); MaxDistance > 0.0)
 	{
-		const FVector2D At(Character->GetActorLocation());
+		const FVector2D At(GetOwnerPlayerController()->GetPawn()->GetActorLocation());
 		double Nearest = TNumericLimits<double>::Max();
 		for (const FVector2D& Corner : Area.Polygon)
 		{
@@ -144,6 +154,11 @@ bool UAreaActionsRCO::ValidateRequest(int32 RequestId, FAreaActionsArea& Area, c
 		}
 	}
 	// 4. One job per player
+	return ValidateFree(RequestId, Action);
+}
+
+bool UAreaActionsRCO::ValidateFree(int32 RequestId, const TCHAR* Action)
+{
 	AAreaActionsServerSubsystem* Server = AAreaActionsServerSubsystem::Get(GetWorld());
 	if (!Server)
 	{
@@ -258,6 +273,23 @@ void UAreaActionsRCO::ServerDismantle_Implementation(int32 RequestId, const FAre
 		return;
 	}
 	Start(RequestId, Area, AreaActionsJobs::MakeDismantle(Refund));
+}
+
+void UAreaActionsRCO::ServerUndoDismantle_Implementation(int32 RequestId)
+{
+	FAreaActionsModTime ModTime;
+	if (!ValidatePlayer(RequestId, TEXT("UndoDismantle")) || !ValidateFree(RequestId, TEXT("UndoDismantle")))
+	{
+		return;
+	}
+	if (const TSharedPtr<AreaActionsUndo::FRecord> Record = AAreaActionsServerSubsystem::Get(GetWorld())->FindUndo(this))
+	{
+		Start(RequestId, FAreaActionsArea(), AreaActionsJobs::MakeUndoDismantle(Record.ToSharedRef()));
+		return;
+	}
+	FAreaActionsResult Result;
+	Result.Code = EAreaActionsResultCode::NothingToUndo;
+	ClientResult(RequestId, Result);
 }
 
 void UAreaActionsRCO::RequestFlying(bool bFly)

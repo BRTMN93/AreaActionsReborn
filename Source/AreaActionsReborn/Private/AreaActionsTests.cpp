@@ -8,6 +8,18 @@
 #include "AreaActionsBuildings.h"
 #include "AreaActionsCopy.h"
 #include "Hologram/FGHologram.h"
+#include "Buildables/FGBuildableDroneStation.h"
+#include "Buildables/FGBuildablePipeReservoir.h"
+#include "Buildables/FGBuildablePortalBase.h"
+#include "Buildables/FGBuildableResourceExtractorBase.h"
+#include "FGDroneStationInfo.h"
+#include "FGDroneVehicle.h"
+#include "FGRailroadTimeTable.h"
+#include "FGRailroadVehicle.h"
+#include "FGTrain.h"
+#include "Internationalization/Regex.h"
+#include "Resources/FGResourceNode.h"
+#include "WheeledVehicles/FGDockingStationIdentifier.h"
 #include "Buildables/FGBuildablePole.h"
 #include "Buildables/FGBuildableRailroadSignal.h"
 #include "Buildables/FGBuildableRailroadStation.h"
@@ -4650,17 +4662,20 @@ namespace
 		return Built;
 	}
 
-	AFGBuildableRailroadTrack* AddTrack(FRun& R, FScene& S, FCopyState& C, UFGRailroadTrackConnectionComponent* From, const FVector& End, const FVector& Arrive)
+	// StartAt: where From is, when its own place is not set yet (a platform's track has both its ends in its middle at first)
+	AFGBuildableRailroadTrack* AddTrack(FRun& R, FScene& S, FCopyState& C, UFGRailroadTrackConnectionComponent* From, const FVector& End, const FVector& Arrive,
+		const FVector* StartAt = nullptr)
 	{
 		if (!From)
 		{
 			R.Check(false, TEXT("a free track end"));
 			return nullptr;
 		}
-		const FVector Start = From->GetConnectorLocation();
+		const FVector Start = StartAt ? *StartAt : From->GetConnectorLocation();
+		const FVector Normal = StartAt ? Arrive : From->GetConnectorNormal();
 		return Cast<AFGBuildableRailroadTrack>(AddActor(R, S, C, TEXT("Build_RailroadTrack"), TEXT("Recipe_RailroadTrack"), FTransform(Start), [&](AFGBuildable* Actor)
 		{
-			SetCourse(Actor, Start, From->GetConnectorNormal(), End, Arrive);
+			SetCourse(Actor, Start, Normal, End, Arrive);
 			Cast<AFGBuildableRailroadTrack>(Actor)->GetConnection(0)->AddConnection(From);
 		}));
 	}
@@ -4720,17 +4735,22 @@ namespace
 				}
 			}
 		}
-		// The end of the station's track away from the platform
-		const int32 Away = FVector::DistSquared(StationTrack->GetConnection(0)->GetConnectorLocation(), Ends[Out]->GetComponentLocation())
-			< FVector::DistSquared(StationTrack->GetConnection(1)->GetConnectorLocation(), Ends[Out]->GetComponentLocation()) ? 0 : 1;
-		UFGRailroadTrackConnectionComponent* Leave = StationTrack->GetConnection(Away);
-		R.Check(!Leave->IsConnected() && StationTrack->GetConnection(1 - Away)->IsConnected() && Ends[1 - Out]->GetConnectedTo(),
-			FString::Printf(TEXT("the station's track: free end %d, joined to the platform's %d, platforms joined %d"), !Leave->IsConnected(), StationTrack->GetConnection(1 - Away)->IsConnected(),
+		// The end of the station's track away from the platform; its place is the platform connection's
+		UFGRailroadTrackConnectionComponent* Leave = Ends[Out]->GetRailroadConnectionReference();
+		const UFGRailroadTrackConnectionComponent* Inner = Ends[1 - Out]->GetRailroadConnectionReference();
+		if (!Leave || !Inner)
+		{
+			R.Check(false, TEXT("the station's platform connections have their rails"));
+			return;
+		}
+		R.Check(!Leave->IsConnected() && Inner->IsConnected() && Ends[1 - Out]->GetConnectedTo(),
+			FString::Printf(TEXT("the station's track: free end %d, joined to the platform's %d, platforms joined %d"), !Leave->IsConnected(), Inner->IsConnected(),
 				Ends[1 - Out]->GetConnectedTo() != nullptr));
-		const FVector Way = Leave->GetConnectorNormal();
+		const FVector LeaveAt = Ends[Out]->GetComponentLocation();
+		const FVector Way = (LeaveAt - Ends[1 - Out]->GetComponentLocation()).GetSafeNormal();
 		const FVector Side = FVector::CrossProduct(FVector::UpVector, Way);
-		const FVector Switch = Leave->GetConnectorLocation() + Way * 1300.0;
-		AFGBuildableRailroadTrack* Trunk = AddTrack(R, S, C, Leave, Switch, Way);
+		const FVector Switch = LeaveAt + Way * 1300.0;
+		AFGBuildableRailroadTrack* Trunk = AddTrack(R, S, C, Leave, Switch, Way, &LeaveAt);
 		AFGBuildableRailroadTrack* Straight = Trunk ? AddTrack(R, S, C, Trunk->GetConnection(1), Switch + Way * 2400.0, Way) : nullptr;
 		AFGBuildableRailroadTrack* Branch = Trunk ? AddTrack(R, S, C, Trunk->GetConnection(1), Switch + Way * 2400.0 + Side * 800.0, Way) : nullptr;
 		if (!Straight || !Branch)
@@ -4744,7 +4764,7 @@ namespace
 		{
 			Control->SetSwitchPosition(1);
 		}
-		AddActor(R, S, C, TEXT("Build_RailroadBlockSignal"), TEXT("Recipe_RailroadBlockSignal"), FTransform(Way.Rotation(), Leave->GetConnectorLocation() + Side * 300.0), [Leave, Trunk](AFGBuildable* Actor)
+		AddActor(R, S, C, TEXT("Build_RailroadBlockSignal"), TEXT("Recipe_RailroadBlockSignal"), FTransform(Way.Rotation(), LeaveAt + Side * 300.0), [Leave, Trunk](AFGBuildable* Actor)
 		{
 			const auto Set = [Actor](const TCHAR* Name, UObject* Value)
 			{
@@ -6094,7 +6114,7 @@ namespace
 	}
 
 	// W5 on 4938 foundations and 103 containers with items, at one height above the ground
-	void AddDismantleLarge(FRun& R)
+	void AddDismantleLarge(FRun& R, TFunction<void(FRun&, const FSceneRef&, const TSharedRef<TArray<FVector>>&)> Then = nullptr)
 	{
 		// 71 x 71 = 5041 places
 		static constexpr int32 Side = 71;
@@ -6183,6 +6203,645 @@ namespace
 			}
 			return EStep::Next;
 		});
+		if (Then)
+		{
+			Then(R, S, Foundations);
+		}
+	}
+
+	// AA-086: the undo of a MassDismantle. What stands around the scene is written down as text before the dismantling and after the undo:
+	// both must read the same
+	struct FUndoState
+	{
+		FDismantleRef D = MakeShared<FDismantleState>();
+		TArray<FString> Before, Gone;
+	};
+	using FUndoRef = TSharedRef<FUndoState>;
+
+	FString PlaceText(const FVector& At)
+	{
+		return FString::Printf(TEXT("%lld,%lld,%lld"), FMath::RoundToInt64(At.X / 10.0), FMath::RoundToInt64(At.Y / 10.0), FMath::RoundToInt64(At.Z / 10.0));
+	}
+
+	FString IdOf(const AActor* Actor)
+	{
+		return Actor ? Actor->GetClass()->GetName() + TEXT("@") + PlaceText(Actor->GetActorLocation()) : FString(TEXT("none"));
+	}
+
+	// Without the numbers the game gives its actors
+	FString WithoutNumbers(const FString& Text)
+	{
+		static const FRegexPattern Pattern(TEXT("_2147\\d+|_UAID_\\w+"));
+		FString Out;
+		FRegexMatcher Matcher(Pattern, Text);
+		int32 From = 0;
+		while (Matcher.FindNext())
+		{
+			Out += Text.Mid(From, Matcher.GetMatchBeginning() - From);
+			From = Matcher.GetMatchEnding();
+		}
+		return Out + Text.Mid(From);
+	}
+
+	void AddInventoryText(const AActor* Actor, const FString& Id, TArray<FString>& Out)
+	{
+		TInlineComponentArray<UFGInventoryComponent*> Inventories(Actor);
+		for (int32 Number = 0; Number < Inventories.Num(); ++Number)
+		{
+			for (int32 Slot = 0; Slot < Inventories[Number]->GetSizeLinear(); ++Slot)
+			{
+				FInventoryStack Stack;
+				if (Inventories[Number]->GetStackFromIndex(Slot, Stack) && Stack.HasItems())
+				{
+					Out.Add(FString::Printf(TEXT("%s | inventory %d slot %d: %d %s"), *Id, Number, Slot, Stack.NumItems, *GetNameSafe(Stack.Item.GetItemClass())));
+				}
+			}
+		}
+	}
+
+	// Every building, crate and item in the box, one fact per line. What the game works out by itself over time is left out
+	TArray<FString> WorldText(FRun& R, const FScene& S)
+	{
+		static const TSet<FString> Changing = { TEXT("mTimeSinceStartStopProducing"), TEXT("mIsProducing"), TEXT("mTrackGraphID"), TEXT("mConveyorChainActor"), TEXT("mBlueprintProxy"),
+			TEXT("mTimelapseBucketId"), TEXT("mTimelapseDelay"), TEXT("mPowerInfo"), TEXT("mFlowIndicator"), TEXT("mWireInstances"), TEXT("mFluidBox"), TEXT("mPowerStore"),
+			TEXT("mLastProductivityMeasurementProduceDuration"), TEXT("mLastProductivityMeasurementDuration"), TEXT("mCurrentProductivityMeasurementProduceDuration"),
+			TEXT("mCurrentProductivityMeasurementDuration"), TEXT("mProductivityMonitorEnabled"), TEXT("mExtractStartupTimer"), TEXT("mCurrentExtractProgress"), TEXT("mCachedFactoryTickData"),
+			TEXT("mCurrentManufacturingProgress"), TEXT("mSpaceElevatorTimerHandle"), TEXT("mVehicleTracking"), TEXT("mDockingPathNode"), TEXT("mInfo"), TEXT("mStationIdentifier"),
+			TEXT("mStationDrone"), TEXT("mDockedDrone"), TEXT("mRecentlyDockedDrone"), TEXT("mElevatorCabin"), TEXT("mProducingTimer"), TEXT("mPopulatedInitialInventory") };
+		TArray<FString> Out;
+		const FBox Box = FBox::BuildAABB(S.Center, FVector(S.HalfSize + 5000.0, S.HalfSize + 5000.0, 8000.0));
+		const AFGBuildableSubsystem* Buildables = AFGBuildableSubsystem::Get(R.GetWorld());
+		for (AFGBuildable* Actor : Buildables ? Buildables->GetAllBuildablesRef() : TArray<AFGBuildable*>())
+		{
+			if (!IsValid(Actor) || Actor->GetIsDismantled() || Actor->GetIsLightweightTemporary() || !Box.IsInsideOrOn(Actor->GetActorLocation()))
+			{
+				continue;
+			}
+			const FString Id = IdOf(Actor);
+			FString Color;
+			FFactoryCustomizationData Data = Actor->GetCustomizationData_Native();
+			FFactoryCustomizationData::StaticStruct()->ExportText(Color, &Data, nullptr, nullptr, PPF_None, nullptr);
+			Out.Add(FString::Printf(TEXT("%s | turned %s, built with %s"), *Id, *Actor->GetActorRotation().ToCompactString(), *GetNameSafe(Actor->GetBuiltWithRecipe())));
+			Out.Add(FString::Printf(TEXT("%s | colour %s"), *Id, *Color));
+			AddInventoryText(Actor, Id, Out);
+			TInlineComponentArray<UFGConnectionComponent*> Connections(Actor);
+			for (const UFGConnectionComponent* Each : Connections)
+			{
+				for (const UFGConnectionComponent* Other : LeadsTo(Each))
+				{
+					Out.Add(FString::Printf(TEXT("%s | %s joined to %s of %s"), *Id, *Each->GetName(), *Other->GetName(), *IdOf(Other->GetOwner())));
+				}
+				if (const UFGPipeConnectionComponent* Pipe = Cast<UFGPipeConnectionComponent>(Each))
+				{
+					Out.Add(FString::Printf(TEXT("%s | %s holds %s"), *Id, *Each->GetName(), *GetNameSafe(Pipe->GetFluidDescriptor())));
+				}
+			}
+			if (const FStructProperty* Fluid = FindFProperty<FStructProperty>(Actor->GetClass(), TEXT("mFluidBox")))
+			{
+				Out.Add(FString::Printf(TEXT("%s | fluid %.0f m3"), *Id, Fluid->ContainerPtrToValuePtr<FFluidBox>(Actor)->Content));
+			}
+			if (const AFGBuildableFactory* Factory = Cast<AFGBuildableFactory>(Actor))
+			{
+				Out.Add(FString::Printf(TEXT("%s | speed %.2f, boost %.2f"), *Id, Factory->GetPendingPotential(), Factory->GetPendingProductionBoost()));
+			}
+			if (const AFGBuildableRailroadStation* Station = Cast<AFGBuildableRailroadStation>(Actor); Station && Station->GetStationIdentifier())
+			{
+				Out.Add(FString::Printf(TEXT("%s | train station '%s'"), *Id, *Station->GetStationIdentifier()->GetStationName().ToString()));
+			}
+			if (const AFGBuildableDockingStation* Station = Cast<AFGBuildableDockingStation>(Actor); Station && Station->GetStationIdentifier())
+			{
+				Out.Add(FString::Printf(TEXT("%s | truck station '%s'"), *Id, *Station->GetStationIdentifier()->GetStationName().ToString()));
+			}
+			if (const AFGBuildableDroneStation* Port = Cast<AFGBuildableDroneStation>(Actor); Port && Port->GetInfo())
+			{
+				Out.Add(FString::Printf(TEXT("%s | drone port '%s', flies to %s, drone %s"), *Id, *IFGBuildingTagInterface::Execute_GetBuildingTag(Port->GetInfo()),
+					*IdOf(Port->GetInfo()->GetPairedStation() ? Port->GetInfo()->GetPairedStation()->GetStation() : nullptr), *GetNameSafe(Port->GetStationDrone() ? Port->GetStationDrone()->GetClass() : nullptr)));
+			}
+			for (TFieldIterator<FProperty> It(Actor->GetClass()); It; ++It)
+			{
+				if (!It->HasAnyPropertyFlags(CPF_SaveGame) || Changing.Contains(It->GetName()))
+				{
+					continue;
+				}
+				FString Value;
+				if (const FObjectPropertyBase* Single = CastField<FObjectPropertyBase>(*It))
+				{
+					const UObject* Object = Single->GetObjectPropertyValue_InContainer(Actor);
+					const AActor* Owner = !Object ? nullptr : Object->IsA<AActor>() ? Cast<AActor>(Object) : Object->GetTypedOuter<AActor>();
+					Value = Owner ? IdOf(Owner) + TEXT(".") + (Owner == Object ? FString() : Object->GetName()) : GetNameSafe(Object);
+				}
+				else
+				{
+					It->ExportText_InContainer(0, Value, Actor, Actor, nullptr, PPF_None);
+				}
+				Out.Add(FString::Printf(TEXT("%s | %s = %s"), *Id, *It->GetName(), *WithoutNumbers(Value)));
+			}
+		}
+		if (AFGLightweightBuildableSubsystem* Lightweights = AFGLightweightBuildableSubsystem::Get(R.GetWorld()))
+		{
+			for (const TPair<TSubclassOf<AFGBuildable>, TArray<FRuntimeBuildableInstanceData>>& Entry : Lightweights->GetAllLightweightBuildableInstances())
+			{
+				for (const FRuntimeBuildableInstanceData& Each : Entry.Value)
+				{
+					if (Each.IsValid() && Box.IsInsideOrOn(Each.Transform.GetLocation()))
+					{
+						FString Color;
+						FFactoryCustomizationData::StaticStruct()->ExportText(Color, &Each.CustomizationData, nullptr, nullptr, PPF_None, nullptr);
+						Out.Add(FString::Printf(TEXT("%s@%s turned %s, built with %s, length %.0f, colour %s"), *GetNameSafe(Entry.Key), *PlaceText(Each.Transform.GetLocation()),
+							*Each.Transform.Rotator().ToCompactString(), *GetNameSafe(Each.BuiltWithRecipe), BeamLength(Each.TypeSpecificData), *Color));
+					}
+				}
+			}
+		}
+		for (TActorIterator<AFGCrate> It(R.GetWorld()); It; ++It)
+		{
+			if (IsValid(*It))
+			{
+				// It settles on the ground: its place only to 5 m
+				AddInventoryText(*It, TEXT("crate@") + PlaceText(It->GetActorLocation().GridSnap(500.0) * FVector(1, 1, 0)), Out);
+			}
+		}
+		FCounts Own;
+		if (const AFGCharacterPlayer* Character = R.GetPlayer() ? Cast<AFGCharacterPlayer>(R.GetPlayer()->GetPawn()) : nullptr)
+		{
+			TArray<FInventoryStack> Stacks;
+			Character->GetInventory()->GetInventoryStacks(Stacks);
+			AddSolids(Own, Stacks);
+		}
+		Out.Add(TEXT("player: ") + ItemsText(Own));
+		Out.Sort();
+		return Out;
+	}
+
+	void CheckSameWorld(FRun& R, const TArray<FString>& Want, const TArray<FString>& Have, const TCHAR* When)
+	{
+		int32 Lost = 0, New = 0, A = 0, B = 0;
+		auto Say = [When](const TCHAR* Kind, const FString& Line, int32 Count)
+		{
+			if (Count <= 60)
+			{
+				UE_LOG(LogAreaActionsCpp, Display, TEXT("AATEST %s %s: %s"), When, Kind, *Line.Left(600));
+			}
+		};
+		while (A < Want.Num() || B < Have.Num())
+		{
+			const int32 Order = A >= Want.Num() ? 1 : B >= Have.Num() ? -1 : Want[A].Compare(Have[B], ESearchCase::IgnoreCase);
+			if (Order < 0)
+			{
+				Say(TEXT("lost"), Want[A++], ++Lost);
+			}
+			else if (Order > 0)
+			{
+				Say(TEXT("new"), Have[B++], ++New);
+			}
+			else
+			{
+				++A;
+				++B;
+			}
+		}
+		R.Check(Lost == 0 && New == 0 && Want.Num() > 5, FString::Printf(TEXT("%s: the world reads as before, %d lines, %d lost, %d new"), When, Want.Num(), Lost, New));
+	}
+
+	void AddReadWorld(FRun& R, const FSceneRef& S, TFunction<TArray<FString>&()> Into)
+	{
+		R.Steps.Add([S, Into](FRun& Self)
+		{
+			Into() = WorldText(Self, *S);
+			Self.Step(FString::Printf(TEXT("the world written down: %d lines"), Into().Num()));
+			return EStep::Next;
+		});
+	}
+
+	void AddUndo(FRun& R, const FSceneRef& S)
+	{
+		AddOpenAction(R, TEXT("UndoDismantle"));
+		AddOnWindow(R, TEXT("Widget_MessageYesNo"), [](FRun& Self, UUserWidget* Window)
+		{
+			const UWidget* Button = Window->GetWidgetFromName(TEXT("YesButton"));
+			const FTextProperty* Text = Button ? FindFProperty<FTextProperty>(Button->GetClass(), TEXT("mText")) : nullptr;
+			const FString Label = Text ? Text->GetPropertyValue_InContainer(Button).ToString() : FString();
+			Self.Check(Label == TEXT("Undo") && PressButton(Window, TEXT("YesButton")), FString::Printf(TEXT("button '%s' pressed (want 'Undo')"), *Label));
+		});
+		AddResultWindow(R, S);
+	}
+
+	// The first number of "Dismantled 5,041 buildings." or "5,041 buildings are back."
+	int32 FirstNumber(const FString& Text)
+	{
+		int32 Out = -1;
+		for (const TCHAR Each : Text)
+		{
+			if (FChar::IsDigit(Each))
+			{
+				Out = FMath::Max(Out, 0) * 10 + (Each - TEXT('0'));
+			}
+			else if (Out >= 0 && FChar::IsWhitespace(Each))
+			{
+				break;
+			}
+		}
+		return Out;
+	}
+
+	// Build, write down, dismantle, wait until all is gone, undo, compare
+	void AddUndoScene(FRun& R, TFunction<void(FRun&, FScene&, FCopyState&)> Build, const TCHAR* Button = TEXT("YesButton"), const TCHAR* Label = TEXT("Refund to crate"),
+		TFunction<void(FRun&, const FSceneRef&, const FUndoRef&)> Between = nullptr)
+	{
+		FSceneRef S = MakeShared<FScene>();
+		FUndoRef U = MakeShared<FUndoState>();
+		TSharedRef<int32> Taken = MakeShared<int32>(0);
+		R.StepTimeoutSec = 60.0;
+		AddScene(R, S, 4000.0, [U, Build](FRun& Self, FScene& Scene) { Build(Self, Scene, U->D->Pieces); });
+		// The game joins pipe networks, circuits and tracks in the frames after
+		R.Steps.Add(WaitSeconds(4.0));
+		AddReadWorld(R, S, [U]() -> TArray<FString>& { return U->Before; });
+		AddDismantle(R, S, Button, Label);
+		R.Steps.Add([S, U, Taken](FRun& Self)
+		{
+			*Taken = FirstNumber(S->Message);
+			return EStep::Next;
+		});
+		// The dismantle effect of the last building
+		R.Steps.Add(WaitSeconds(4.0));
+		AddReadWorld(R, S, [U]() -> TArray<FString>& { return U->Gone; });
+		if (Between)
+		{
+			Between(R, S, U);
+		}
+		AddUndo(R, S);
+		R.Steps.Add(WaitSeconds(4.0));
+		R.Steps.Add([S, U, Taken](FRun& Self)
+		{
+			Self.Check(*Taken > 0 && S->Message.Contains(TEXT(" back. ")) && FirstNumber(S->Message) == *Taken && !S->Message.Contains(TEXT("could not")),
+				FString::Printf(TEXT("all %d are back: '%s'"), *Taken, *S->Message));
+			CheckSameWorld(Self, U->Before, WorldText(Self, *S), TEXT("undone"));
+			return EStep::Next;
+		});
+		// Once only
+		AddUndo(R, S);
+		R.Steps.Add([S](FRun& Self)
+		{
+			Self.Check(S->Message.Contains(TEXT("Nothing to undo")), FString::Printf(TEXT("a second undo: '%s'"), *S->Message));
+			return EStep::Next;
+		});
+	}
+
+	// A property from text, before the actor's BeginPlay
+	void SetFromText(FRun& R, AFGBuildable* Actor, const TCHAR* Name, const TCHAR* Value)
+	{
+		const FProperty* Property = Actor->GetClass()->FindPropertyByName(Name);
+		R.Check(Property && Property->ImportText_InContainer(Value, Actor, Actor, PPF_None), FString::Printf(TEXT("%s of %s = %s"), Name, *Actor->GetClass()->GetName(), Value));
+	}
+
+	// DismantleBasic's scene with settings: a faster and paused machine, colours, a crate that lay there
+	void BuildUndoBasic(FRun& R, FScene& S, FCopyState& C)
+	{
+		FDismantleState D;
+		BuildDismantleBasic(R, S, D);
+		C = D.Pieces;
+		for (const TWeakObjectPtr<AFGBuildable>& Each : S.Inside)
+		{
+			if (AFGBuildableManufacturer* Machine = Cast<AFGBuildableManufacturer>(Each.Get()))
+			{
+				Machine->GetPotentialInventory()->AddStackToIndex(0, FInventoryStack(1, Item(Asset::PowerShard)), true);
+				Machine->SetPendingPotential(1.4f);
+				Machine->SetIsProductionPaused(true);
+			}
+			if (AFGBuildable* Box = Cast<AFGBuildableStorage>(Each.Get()))
+			{
+				Box->SetCustomizationData_Native(TestColor());
+			}
+		}
+		for (const FVector& Place : { FVector(1000, 2500, 50), FVector(1000, 2900, 50) })
+		{
+			AFGBuildable* Splitter = AddActor(R, S, C, TEXT("Build_ConveyorAttachmentSplitterSmart"), TEXT("Recipe_ConveyorAttachmentSplitterSmart"), FTransform(C.Base + Place));
+			if (AFGBuildableSplitterSmart* Smart = Cast<AFGBuildableSplitterSmart>(Splitter))
+			{
+				Smart->SetSortRules({ FSplitterSortRule(Item(Asset::IronPlateItem), 0), FSplitterSortRule(Item(Asset::IronRodItem), 2) });
+			}
+		}
+	}
+
+	// Buildings whose settings only the game's save knows: signs, switches, stations, portals, drone ports, a Blueprint Designer
+	void BuildUndoSettings(FRun& R, FScene& S, FCopyState& C)
+	{
+		C.Base = Ground(R, S.Center);
+		const auto At = [&C](double X, double Y) { return FTransform(FRotator(0, 90, 0), C.Base + FVector(X, Y, 50)); };
+		AddActor(R, S, C, TEXT("Build_StandaloneWidgetSign_Medium"), TEXT("Recipe_StandaloneWidgetSign_Medium"), At(-3500, -3500), [&R](AFGBuildable* Actor)
+		{
+			SetFromText(R, Actor, TEXT("mForegroundColor"), TEXT("(R=0.9,G=0.1,B=0.2,A=1)"));
+			SetFromText(R, Actor, TEXT("mEmissive"), TEXT("2"));
+			SetFromText(R, Actor, TEXT("mPrefabTextElementSaveData"), TEXT("((ElementName=\"Name\",Text=\"Iron here\"))"));
+		});
+		AddActor(R, S, C, TEXT("Build_PriorityPowerSwitch"), TEXT("Recipe_PriorityPowerSwitch"), At(-3500, -2500), [&R](AFGBuildable* Actor)
+		{
+			SetFromText(R, Actor, TEXT("mHasBuildingTag"), TEXT("True"));
+			SetFromText(R, Actor, TEXT("mBuildingTag"), TEXT("Smelters"));
+			SetFromText(R, Actor, TEXT("mPriority"), TEXT("3"));
+			SetFromText(R, Actor, TEXT("mIsSwitchOn"), TEXT("True"));
+		});
+		AddActor(R, S, C, TEXT("Build_ConveyorAttachmentMergerPriority"), TEXT("Recipe_ConveyorAttachmentMergerPriority"), At(-3500, -1500));
+		AddActor(R, S, C, TEXT("Build_JumpPadAdjustable"), TEXT("Recipe_JumpPadAdjustable"), At(-3000, 0), [&R](AFGBuildable* Actor) { SetFromText(R, Actor, TEXT("mLaunchAngle"), TEXT("35")); });
+		AddActor(R, S, C, TEXT("Build_FloodlightPole"), TEXT("Recipe_FloodlightPole"), At(-3500, 1500), [&R](AFGBuildable* Actor)
+		{
+			SetFromText(R, Actor, TEXT("mFixtureAngle"), TEXT("60"));
+			SetFromText(R, Actor, TEXT("mIsEnabled"), TEXT("False"));
+		});
+		if (AFGBuildableFactory* Battery = Cast<AFGBuildableFactory>(AddActor(R, S, C, TEXT("Build_PowerStorageMk1"), TEXT("Recipe_PowerStorageMk1"), At(-3000, 3000))))
+		{
+			Battery->SetIsProductionPaused(true);
+		}
+		if (AFGBuildableDockingStation* Truck = Cast<AFGBuildableDockingStation>(AddActor(R, S, C, TEXT("Build_TruckStation"), TEXT("Recipe_TruckStation"), At(0, -2500))))
+		{
+			Truck->SetIsInLoadMode(false);
+			Truck->GetStationIdentifier()->SetStationName(FText::FromString(TEXT("Truck stop 7")));
+			Truck->GetInventory()->AddStack(FInventoryStack(77, Item(Asset::IronPlateItem)), true);
+		}
+		AFGBuildableDroneStation* Ports[2] = { nullptr, nullptr };
+		for (int32 Each = 0; Each < 2; ++Each)
+		{
+			Ports[Each] = Cast<AFGBuildableDroneStation>(AddActor(R, S, C, TEXT("Build_DroneStation"), TEXT("Recipe_DroneStation"), At(2300, Each == 0 ? -2300 : 1000)));
+		}
+		if (Ports[0] && Ports[1] && Ports[0]->GetInfo() && Ports[1]->GetInfo())
+		{
+			IFGBuildingTagInterface::Execute_SetBuildingTag(Ports[0]->GetInfo(), TEXT("Drone home"));
+			Ports[0]->GetInfo()->PairStation(Ports[1]->GetInfo());
+			AFGDroneVehicle* Drone = R.GetWorld()->SpawnActor<AFGDroneVehicle>(GameClass(TEXT("BP_DroneTransport")), FTransform(Ports[0]->GetDroneDockingLocation()));
+			R.Check(Drone != nullptr, TEXT("a drone"));
+			if (Drone)
+			{
+				Ports[0]->SetStationDrone(Drone);
+			}
+		}
+		AddControlStorages(R, S);
+	}
+
+	// A portal and its satellite, an elevator, a door, a Blueprint Designer
+	void BuildUndoLinked(FRun& R, FScene& S, FCopyState& C)
+	{
+		C.Base = Ground(R, S.Center);
+		AFGBuildablePortalBase* Portal = Cast<AFGBuildablePortalBase>(AddActor(R, S, C, TEXT("Build_Portal"), TEXT("Recipe_Portal"), FTransform(C.Base + FVector(-2500, -2500, 50))));
+		AFGBuildablePortalBase* Satellite = Cast<AFGBuildablePortalBase>(AddActor(R, S, C, TEXT("Build_PortalSatellite"), TEXT("Recipe_PortalSatellite"), FTransform(C.Base + FVector(-2500, 2500, 50)), [&R](AFGBuildable* Actor)
+		{
+			SetFromText(R, Actor, TEXT("mPortalName"), TEXT("\"Far away\""));
+		}));
+		if (Portal && Satellite)
+		{
+			Portal->MakeLinkToPortal(Satellite);
+		}
+		AddActor(R, S, C, TEXT("Build_Wall_Door_8x4_01"), TEXT("Recipe_Wall_Door_8x4_01"), FTransform(C.Base + FVector(2500, -2500, 50)), [&R](AFGBuildable* Actor)
+		{
+			SetFromText(R, Actor, TEXT("mDoorConfiguration"), TEXT("DC_Open"));
+		});
+		ConstructAsGame(R, S, C, TEXT("Build_BlueprintDesigner"), TEXT("Recipe_BlueprintDesigner"), FTransform(C.Base + FVector(1200, 1200, 50)));
+		AddControlStorages(R, S);
+	}
+
+	// Machines and stores with items and fluids in them
+	void BuildUndoContents(FRun& R, FScene& S, FCopyState& C)
+	{
+		BuildPipes(R, S, C);
+		const auto Fill = [&R](AFGBuildable* Actor, UFGInventoryComponent* Inventory, const TCHAR* Of, int32 Count)
+		{
+			const int32 Added = Inventory ? Inventory->AddStackToIndex(0, FInventoryStack(Count, Item(Of)), true) : 0;
+			R.Check(Added == Count, FString::Printf(TEXT("%d of %d into %s"), Added, Count, *GetNameSafe(Actor)));
+		};
+		if (AFGBuildableManufacturer* Machine = Cast<AFGBuildableManufacturer>(AddActor(R, S, C, TEXT("Build_AssemblerMk1"), TEXT("Recipe_AssemblerMk1"), FTransform(C.Base + FVector(-2500, 2500, 50)))))
+		{
+			Machine->SetRecipe(Recipe(Asset::ReinforcedPlate));
+			Fill(Machine, Machine->GetInputInventory(), Asset::IronPlateItem, 12);
+			Fill(Machine, Machine->GetOutputInventory(), TEXT("/Game/FactoryGame/Resource/Parts/IronPlateReinforced/Desc_IronPlateReinforced.Desc_IronPlateReinforced_C"), 4);
+		}
+		if (AFGBuildableStorage* Box = Cast<AFGBuildableStorage>(AddActor(R, S, C, TEXT("Build_StorageContainerMk1"), TEXT("Recipe_StorageContainerMk1"), FTransform(C.Base + FVector(-2500, -2800, 50)))))
+		{
+			Fill(Box, Box->GetStorageInventory(), Asset::IronRodItem, 150);
+			Box->GetStorageInventory()->AddStackToIndex(7, FInventoryStack(33, Item(Asset::IronPlateItem)), true);
+		}
+		for (const FPiece& Piece : C.Pattern)
+		{
+			AFGBuildablePipeReservoir* Tank = Cast<AFGBuildablePipeReservoir>(FindActor(R.GetWorld(), Piece.Class, Piece.Transform.GetLocation()));
+			UFGPipeConnectionComponent* Port = Tank ? Tank->FindComponentByClass<UFGPipeConnectionComponent>() : nullptr;
+			if (Port && Port->IsConnected())
+			{
+				Port->SetFluidDescriptor(Item(Asset::WaterItem));
+				Tank->GetFluidBox()->Content = 123.0f;
+			}
+		}
+	}
+
+	// The HUB and the Space Elevator, and a Miner on its node with a belt to a container
+	void BuildUndoSpecial(FRun& R, FScene& S, FCopyState& C)
+	{
+		AFGResourceNode* Node = nullptr;
+		for (TActorIterator<AFGResourceNode> It(R.GetWorld()); It; ++It)
+		{
+			if (!It->IsOccupied() && It->CanPlaceResourceExtractor() && It->GetResourceForm() == EResourceForm::RF_SOLID && It->GetResourceNodeType() == EResourceNodeType::Node
+				&& (!Node || FVector::Dist(It->GetActorLocation(), S.Center) < FVector::Dist(Node->GetActorLocation(), S.Center)))
+			{
+				Node = *It;
+			}
+		}
+		R.Check(Node != nullptr, FString::Printf(TEXT("a free node: %s at %s"), *GetNameSafe(Node), Node ? *Node->GetActorLocation().ToCompactString() : TEXT("-")));
+		if (!Node)
+		{
+			return;
+		}
+		// The area goes to the node, with room for the HUB and the elevator beside it
+		const FVector Move = Node->GetActorLocation() - S.Center;
+		S.HalfSize = 9000.0;
+		S.Center = Node->GetActorLocation();
+		S.Area.MinZ = S.Center.Z - 4000.0;
+		S.Area.MaxZ = S.Center.Z + 6000.0;
+		S.Area.Polygon.Reset();
+		S.Corners.Reset();
+		for (const FVector2D Sign : { FVector2D(-1, -1), FVector2D(1, -1), FVector2D(1, 1), FVector2D(-1, 1) })
+		{
+			S.Corners.Add(S.Center + FVector(Sign * S.HalfSize, 0));
+			S.Area.Polygon.Add(FVector2D(S.Corners.Last()));
+		}
+		C.Base = Node->GetActorLocation();
+		AFGBuildable* Miner = AddActor(R, S, C, TEXT("Build_MinerMk1"), TEXT("Recipe_MinerMk1"), FTransform(C.Base), [Node](AFGBuildable* Actor)
+		{
+			Cast<AFGBuildableResourceExtractorBase>(Actor)->SetExtractableResource(Node);
+		});
+		R.Check(Node->IsOccupied(), TEXT("the Miner has its node"));
+		AFGBuildable* Box = AddActor(R, S, C, TEXT("Build_StorageContainerMk1"), TEXT("Recipe_StorageContainerMk1"), FTransform(C.Base + FVector(0, 3000, 50)));
+		AddJoinedBelt(R, S, C, BeltPort(Miner, EFactoryConnectionDirection::FCD_OUTPUT), BeltPort(Box, EFactoryConnectionDirection::FCD_INPUT));
+		ConstructAsGame(R, S, C, TEXT("Build_TradingPost"), TEXT("Recipe_TradingPost"), FTransform(C.Base + FVector(-5500, 0, 0)));
+		ConstructAsGame(R, S, C, TEXT("Build_SpaceElevator"), TEXT("Recipe_SpaceElevator"), FTransform(C.Base + FVector(5000, 0, 0)));
+		AddControlStorages(R, S);
+	}
+
+	// A train with a timetable: a station that stays, the scene's station, another that stays, the scene's again
+	void BuildUndoTimetable(FRun& R, FScene& S, FCopyState& C, TArray<TWeakObjectPtr<AFGBuildableRailroadStation>>& Stations, TWeakObjectPtr<AFGTrain>& Train)
+	{
+		C.Base = Ground(R, S.Center);
+		FScene Aside;
+		FCopyState AsideState;
+		for (const double Y : { -6500.0, 0.0, 6500.0 })
+		{
+			Stations.Add(Cast<AFGBuildableRailroadStation>(ConstructAsGame(R, Y == 0.0 ? S : Aside, Y == 0.0 ? C : AsideState, TEXT("Build_TrainStation"), TEXT("Recipe_TrainStation"),
+				FTransform(C.Base + FVector(0, Y, 50)))));
+			if (Stations.Last().IsValid() && Stations.Last()->GetStationIdentifier())
+			{
+				Stations.Last()->GetStationIdentifier()->SetStationName(FText::FromString(FString::Printf(TEXT("Stop %d"), Stations.Num())));
+			}
+		}
+		UClass* Class = GameClass(TEXT("BP_Locomotive"));
+		if (Class && Stations[0].IsValid())
+		{
+			const FTransform Place(Stations[0]->GetActorQuat(), Stations[0]->GetActorLocation() + FVector(0, 0, 100));
+			if (AFGRailroadVehicle* Loco = R.GetWorld()->SpawnActorDeferred<AFGRailroadVehicle>(Class, Place, nullptr, nullptr, ESpawnActorCollisionHandlingMethod::AlwaysSpawn))
+			{
+				Loco->SetTrackPosition(Stations[0]->GetTrackPosition());
+				Loco->FinishSpawning(Place);
+				Train = Loco->GetTrain();
+			}
+		}
+		AddControlStorages(R, S);
+	}
+
+	FString TimetableText(const AFGTrain* Train)
+	{
+		FString Out;
+		TArray<FTimeTableStop> Stops;
+		if (Train && Train->GetTimeTable())
+		{
+			Train->GetTimeTable()->GetStops(Stops);
+		}
+		for (const FTimeTableStop& Stop : Stops)
+		{
+			Out += FString::Printf(TEXT("[%s %.0f s, %d]"), Stop.Station ? *Stop.Station->GetStationName().ToString() : TEXT("none"), Stop.DockingRuleSet.DockForDuration, Stop.DockingRuleSet.LoadFilterDescriptors.Num());
+		}
+		return Out;
+	}
+
+	void AddUndoTimetable(FRun& R)
+	{
+		TSharedRef<TArray<TWeakObjectPtr<AFGBuildableRailroadStation>>> Stations = MakeShared<TArray<TWeakObjectPtr<AFGBuildableRailroadStation>>>();
+		TSharedRef<TWeakObjectPtr<AFGTrain>> Train = MakeShared<TWeakObjectPtr<AFGTrain>>();
+		TSharedRef<FString> Before = MakeShared<FString>();
+		AddUndoScene(R, [Stations, Train, Before](FRun& Self, FScene& Scene, FCopyState& State)
+		{
+			BuildUndoTimetable(Self, Scene, State, *Stations, *Train);
+			AFGRailroadTimeTable* Table = Train->IsValid() ? (*Train)->NewTimeTable() : nullptr;
+			TArray<FTimeTableStop> Stops;
+			for (const int32 Which : { 0, 1, 2, 1 })
+			{
+				FTimeTableStop& Stop = Stops.AddDefaulted_GetRef();
+				Stop.Station = (*Stations)[Which].IsValid() ? (*Stations)[Which]->GetStationIdentifier() : nullptr;
+				Stop.DockingRuleSet.DockForDuration = 20.0f + Stops.Num();
+				Stop.DockingRuleSet.LoadFilterDescriptors.Add(Item(Asset::IronPlateItem));
+			}
+			Self.Check(Table && Table->SetStops(Stops), FString::Printf(TEXT("a train with a timetable: train %d"), Train->IsValid()));
+			*Before = TimetableText(Train->Get());
+			Self.Step(TEXT("timetable: ") + *Before);
+		}, TEXT("YesButton"), TEXT("Refund to crate"), [Train, Before](FRun& Then, const FSceneRef& S, const FUndoRef& U)
+		{
+			Then.Steps.Add([Train, Before](FRun& Self)
+			{
+				const FString Now = TimetableText(Train->Get());
+				Self.Check(Train->IsValid() && Now != *Before && !Now.Contains(TEXT("Stop 2")), TEXT("without the station: ") + Now);
+				return EStep::Next;
+			});
+		});
+		R.Steps.Add([Train, Before](FRun& Self)
+		{
+			const FString Now = TimetableText(Train->Get());
+			Self.Check(Now == *Before, FString::Printf(TEXT("the timetable is back: %s, want %s"), *Now, **Before));
+			return EStep::Next;
+		});
+	}
+
+	// Items missing: nothing changes and the list says what; with the items in the inventory the same undo works
+	void AddUndoMissing(FRun& R)
+	{
+		AddUndoScene(R, BuildUndoBasic, TEXT("YesButton"), TEXT("Refund to crate"), [](FRun& Then, const FSceneRef& S, const FUndoRef& U)
+		{
+			TSharedRef<FInventoryStack> Aside = MakeShared<FInventoryStack>();
+			Then.Steps.Add([S, U, Aside](FRun& Self)
+			{
+				const TArray<AFGCrate*> Crates = NewCrates(Self, *S);
+				if (Self.Check(!Crates.IsEmpty() && Crates[0]->GetInventory()->GetStackFromIndex(0, *Aside) && Aside->HasItems(), TEXT("a stack taken out of the refund's crate")))
+				{
+					Crates[0]->GetInventory()->RemoveAllFromIndex(0);
+				}
+				U->Gone = WorldText(Self, *S);
+				return EStep::Next;
+			});
+			AddUndo(Then, S);
+			Then.Steps.Add([S, U, Aside](FRun& Self)
+			{
+				const FString Want = FString::Printf(TEXT(": %d %s"), Aside->NumItems, *UFGItemDescriptor::GetItemName(Aside->Item.GetItemClass()).ToString());
+				Self.Check(S->Message.Contains(TEXT("Items are missing")) && S->Message.Contains(Want), FString::Printf(TEXT("'%s' has '%s'"), *S->Message, *Want));
+				CheckSameWorld(Self, U->Gone, WorldText(Self, *S), TEXT("refused"));
+				AFGCharacterPlayer* Character = Cast<AFGCharacterPlayer>(Self.GetPlayer()->GetPawn());
+				Self.Check(Character->GetInventory()->AddStack(*Aside, true) == Aside->NumItems, TEXT("the stack in the player's inventory"));
+				return EStep::Next;
+			});
+		});
+	}
+
+	// W5 on the undo of DismantleLarge
+	void AddUndoLarge(FRun& R)
+	{
+		AddDismantleLarge(R, [](FRun& Then, const FSceneRef& S, const TSharedRef<TArray<FVector>>& Foundations)
+		{
+			Then.Steps.Add(WaitCalm(60));
+			Then.Steps.Add([](FRun& Self)
+			{
+				Self.MaxFrameMs = 0.0;
+				Self.MaxModMs = 0.0;
+				Self.bMeasureFrames = true;
+				Self.StepTimeoutSec = 180.0;
+				return EStep::Next;
+			});
+			AddUndo(Then, S);
+			Then.Steps.Add(StopMeasuring());
+			Then.Steps.Add([S, Foundations](FRun& Self)
+			{
+				Self.StepTimeoutSec = 60.0;
+				Self.Check(Self.MaxModMs <= 200.0, FString::Printf(TEXT("longest frame of the mod's part during the undo: %.1f ms (W5: 200); whole game frame %.1f ms (information)"), Self.MaxModMs, Self.MaxFrameMs));
+				Self.Check(FirstNumber(S->Message) == S->Inside.Num() + Foundations->Num(), FString::Printf(TEXT("result '%s'"), *S->Message));
+				int32 Back = 0, Boxes = 0;
+				UClass* FoundationClass = GameClass(TEXT("Build_Foundation_8x1_01"));
+				for (const FVector& At : *Foundations)
+				{
+					Back += FindLightweight(Self.GetWorld(), FoundationClass, At) ? 1 : 0;
+				}
+				for (TActorIterator<AFGBuildableStorage> It(Self.GetWorld()); It; ++It)
+				{
+					Boxes += !It->GetIsDismantled() && S->Area.Contains(It->GetActorLocation()) && StorageItems(*It) == 10 ? 1 : 0;
+				}
+				Self.Check(Back == Foundations->Num() && Boxes == S->Inside.Num(), FString::Printf(TEXT("back: %d of %d foundations, %d of %d containers with their items"), Back, Foundations->Num(), Boxes, S->Inside.Num()));
+				Self.Check(NewCrates(Self, *S).IsEmpty(), TEXT("the refund's crates are gone"));
+				return EStep::Next;
+			});
+		});
+	}
+
+	void AddUndoAfterLoad(FRun& R)
+	{
+		FSceneRef S = MakeShared<FScene>();
+		FDismantleRef D = MakeShared<FDismantleState>();
+		const FString SaveName = TEXT("AATest_UndoAfterLoad");
+		AddDismantleScene(R, S, D);
+		AddDismantle(R, S, TEXT("YesButton"), TEXT("Refund to crate"));
+		AddCheckGone(R, S, D);
+		AddSaveAndLoad(R, SaveName);
+		AddEquipTool(R);
+		R.Steps.Add([S](FRun& Self) { ListenResults(Self, S); return EStep::Next; });
+		TSharedRef<int32> Count = MakeShared<int32>(0);
+		R.Steps.Add([Count](FRun& Self) { *Count = ActorCount(Self.GetWorld()) + LightweightCount(Self.GetWorld()); return EStep::Next; });
+		AddUndo(R, S);
+		R.Steps.Add([S, Count](FRun& Self)
+		{
+			const int32 Now = ActorCount(Self.GetWorld()) + LightweightCount(Self.GetWorld());
+			Self.Check(S->Message.Contains(TEXT("Nothing to undo")) && Now == *Count, FString::Printf(TEXT("after a load: '%s', buildings %d, before %d"), *S->Message, Now, *Count));
+			return EStep::Next;
+		});
+		AddDeleteSave(R, SaveName);
 	}
 
 	// AA-078 (1): one building per frame, a save while the job is half done, the save loaded: every item is in a building or a crate
@@ -9723,6 +10382,45 @@ namespace
 			R.StepTimeoutSec = 60.0;
 			AddDismantleProbe(R);
 			return true;
+		}
+		if (R.Scenario.StartsWith(TEXT("Undo")))
+		{
+			static const TMap<FString, TFunction<void(FRun&, FScene&, FCopyState&)>> Scenes = {
+				{ TEXT("UndoDismantle"), BuildUndoBasic }, { TEXT("UndoDismantleConnections"), BuildBelts }, { TEXT("UndoDismantlePipes"), BuildPipes }, { TEXT("UndoDismantlePower"), BuildPower },
+				{ TEXT("UndoDismantleContents"), BuildUndoContents }, { TEXT("UndoDismantleRail"), BuildRail }, { TEXT("UndoDismantleSupports"), BuildSupports },
+				{ TEXT("UndoDismantleHypertubes"), BuildHypertubes }, { TEXT("UndoDismantleSpecial"), BuildUndoSpecial }, { TEXT("UndoDismantleSettings"), BuildUndoSettings },
+				{ TEXT("UndoDismantleLinked"), BuildUndoLinked } };
+			if (const TFunction<void(FRun&, FScene&, FCopyState&)>* Build = Scenes.Find(R.Scenario))
+			{
+				AddUndoScene(R, *Build);
+				return true;
+			}
+			if (R.Scenario == TEXT("UndoDismantleNoRefund") || R.Scenario == TEXT("UndoDismantleCostOnly"))
+			{
+				const bool bNone = R.Scenario == TEXT("UndoDismantleNoRefund");
+				AddUndoScene(R, BuildUndoBasic, bNone ? TEXT("NoButton") : TEXT("ChoiceButton2"), bNone ? TEXT("No refund") : TEXT("Cost only"));
+				return true;
+			}
+			if (R.Scenario == TEXT("UndoDismantleMissing"))
+			{
+				AddUndoMissing(R);
+				return true;
+			}
+			if (R.Scenario == TEXT("UndoAfterLoad"))
+			{
+				AddUndoAfterLoad(R);
+				return true;
+			}
+			if (R.Scenario == TEXT("UndoLarge"))
+			{
+				AddUndoLarge(R);
+				return true;
+			}
+			if (R.Scenario == TEXT("UndoDismantleTimetable"))
+			{
+				AddUndoTimetable(R);
+				return true;
+			}
 		}
 		if (R.Scenario == TEXT("CopyBelts") || R.Scenario == TEXT("CopyBeltsRotate"))
 		{

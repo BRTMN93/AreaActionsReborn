@@ -47,6 +47,10 @@ public:
 	UFUNCTION(Server, Reliable)
 	void ServerDismantle(int32 RequestId, const FAreaActionsArea& Area, EAreaActionsDismantleRefund Refund);
 
+	// Undoes the player's own last MassDismantle; the server knows what it was
+	UFUNCTION(Server, Reliable)
+	void ServerUndoDismantle(int32 RequestId);
+
 	// Flying on or off for the player's character; on only with the tool in hand. The client switches its own character at once,
 	// the server's copy here, so the server takes the moves the client sends. RequestFlying numbers the request.
 	void RequestFlying(bool bFly);
@@ -74,7 +78,10 @@ public:
 #endif
 
 private:
-	// The checks every request passes (player, tool, area, one job at a time); on failure the client gets Rejected or Busy
+	// The checks every request passes: a living player with the tool in hand, one job at a time; on failure the client gets Rejected or Busy
+	bool ValidatePlayer(int32 RequestId, const TCHAR* Action);
+	bool ValidateFree(int32 RequestId, const TCHAR* Action);
+	// Both, and the area
 	bool ValidateRequest(int32 RequestId, FAreaActionsArea& Area, const TCHAR* Action);
 	void Reject(int32 RequestId, const TCHAR* Action, EAreaActionsResultCode Code, const FString& Why);
 	void Start(int32 RequestId, const FAreaActionsArea& Area, TUniquePtr<FAreaActionsJob> Job);

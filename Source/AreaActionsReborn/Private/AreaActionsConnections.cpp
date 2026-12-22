@@ -573,7 +573,7 @@ namespace AreaActionsBuildings
 		TArray<FEnd> Before, After;
 		for (const FLink& Link : Source.Wiring->Links)
 		{
-			if (AActor* Other = Link.OtherIndex == INDEX_NONE ? nullptr : Built.Find(Copy.Cell, Link.OtherIndex))
+			if (AActor* Other = Link.OtherIndex != INDEX_NONE ? Built.Find(Copy.Cell, Link.OtherIndex) : Built.bJoinStanding ? Link.Other.Get() : nullptr)
 			{
 				(Link.Kind == ELink::Power ? After : Before).Add({ &Link, Other });
 			}

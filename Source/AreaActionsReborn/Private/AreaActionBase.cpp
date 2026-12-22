@@ -74,7 +74,7 @@ void AAreaActionBase::StartNative()
 		return;
 	}
 	const AAreaActionsEquipment* Equipment = GetEquipment();
-	if (!Equipment || !Equipment->GetArea(Area))
+	if (!Equipment || (!Equipment->GetArea(Area) && NativeAction->GetDefaultObject<UAreaAction>()->NeedsArea()))
 	{
 		UE_LOG(LogAreaActionsCpp, Error, TEXT("%s: no tool or no area"), *GetClass()->GetName());
 		ShowMessage(LOCTEXT("ErrorTitle", "Error"), LOCTEXT("NoArea", "The tool has no area."));

@@ -65,7 +65,40 @@ void AAreaActionsServerSubsystem::EndPlay(const EEndPlayReason::Type Reason)
 	// Nothing carries over into the next load. A job cut off here loses nothing: every job keeps the world whole after each building
 	// (items go into crates as they leave; a copy is paid in the frame it is built), so any save holds a consistent world
 	Jobs.Reset();
+	Undos.Reset();
 	Super::EndPlay(Reason);
+}
+
+void AAreaActionsServerSubsystem::KeepUndo(const UAreaActionsRCO* Rco, const TSharedRef<AreaActionsUndo::FRecord>& Record)
+{
+	for (auto It = Undos.CreateIterator(); It; ++It)
+	{
+		// A player who left does not come back with the same RCO
+		if (!It.Key().IsValid())
+		{
+			It.RemoveCurrent();
+		}
+	}
+	if (Rco)
+	{
+		Undos.Add(Rco, Record);
+	}
+}
+
+TSharedPtr<AreaActionsUndo::FRecord> AAreaActionsServerSubsystem::FindUndo(const UAreaActionsRCO* Rco) const
+{
+	return Undos.FindRef(Rco);
+}
+
+void AAreaActionsServerSubsystem::DropUndo(const TSharedRef<AreaActionsUndo::FRecord>& Record)
+{
+	for (auto It = Undos.CreateIterator(); It; ++It)
+	{
+		if (It.Value() == Record)
+		{
+			It.RemoveCurrent();
+		}
+	}
 }
 
 bool AAreaActionsServerSubsystem::HasJobFor(const UAreaActionsRCO* Rco) const

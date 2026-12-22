@@ -133,7 +133,7 @@ namespace AreaActionsBuildings
 	// kept in Built
 	bool Spawn(UWorld* World, const FSnapshot& Building, const FTransform& Transform, const FPlanned* Copy = nullptr, FBuilt* Built = nullptr);
 	// The storage a Blueprint Designer's hologram builds with it, for a designer spawned without one: at the place of Model's storage
-	// (or the designer's own storage place), linked as the designer's own. None when the designer has one already
+	// (or the designer's own storage place), linked as the designer's own. A designer that has one keeps it
 	AFGBuildable* MakeDesignerStorage(AFGBuildableBlueprintDesigner* Designer, const AFGBuildableBlueprintDesigner* Model);
 	// The meshes the building shows, relative to its transform, for the preview; a belt's or pipe's along its spline
 	void GetMeshes(UWorld* World, const FSnapshot& Building, TArray<TPair<UStaticMesh*, FTransform>>& Out);

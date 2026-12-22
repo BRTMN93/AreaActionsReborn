@@ -723,6 +723,10 @@ namespace AreaActionsBuildings
 		}
 		Actor->SetBuiltWithRecipe(Recipe);
 		Actor->SetCustomizationData_Native(Building.Customization);
+		if (Copy && Built && Built->Configure)
+		{
+			Built->Configure(Actor, Copy->Source);
+		}
 		if (Building.Wiring && Copy && Built)
 		{
 			ApplyShape(Actor, *Building.Wiring, Copy->Turn);
@@ -763,9 +767,13 @@ namespace AreaActionsBuildings
 		static const FObjectPropertyBase* StorageProperty = FindFProperty<FObjectPropertyBase>(AFGBuildableBlueprintDesigner::StaticClass(), TEXT("mStorage"));
 		static const FObjectPropertyBase* PlaceProperty = FindFProperty<FObjectPropertyBase>(AFGBuildableBlueprintDesigner::StaticClass(), TEXT("mStorageLocation"));
 		AFGBuildableSubsystem* Buildables = Designer ? AFGBuildableSubsystem::Get(Designer->GetWorld()) : nullptr;
-		if (!Buildables || !StorageProperty || StorageProperty->GetObjectPropertyValue_InContainer(Designer))
+		if (!Buildables || !StorageProperty)
 		{
 			return nullptr;
+		}
+		if (AFGBuildable* Standing = Cast<AFGBuildable>(StorageProperty->GetObjectPropertyValue_InContainer(Designer)))
+		{
+			return Standing;
 		}
 		TSubclassOf<UFGRecipe> Recipe = Designer->mDefaultStorageRecipe;
 		UClass* Class = nullptr;

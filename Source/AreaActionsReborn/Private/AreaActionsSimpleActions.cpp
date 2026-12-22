@@ -6,6 +6,7 @@
 #include "FGInventoryComponent.h"
 #include "Buildables/FGBuildable.h"
 #include "FGRecipe.h"
+#include "Resources/FGItemDescriptor.h"
 
 #define LOCTEXT_NAMESPACE "AreaActions"
 
@@ -46,6 +47,17 @@ namespace
 			Parts.Add(FText::Format(LOCTEXT("CratesLost", "{Lost} items were lost: no crate could be placed."), Arguments));
 		}
 		return FText::Join(FText::FromString(TEXT(" ")), Parts);
+	}
+
+	// "3 Iron Plate, 1 Concrete"
+	FText MissingText(const FAreaActionsResult& Result)
+	{
+		TArray<FString> Parts;
+		for (const FAreaActionsClassCount& Entry : Result.Missing)
+		{
+			Parts.Add(FString::Printf(TEXT("%d %s"), Entry.Count, *UFGItemDescriptor::GetItemName(TSubclassOf<UFGItemDescriptor>(Entry.Class)).ToString()));
+		}
+		return FText::FromString(FString::Join(Parts, TEXT(", ")));
 	}
 
 	// "{Message} {Crates}", without a trailing space when there is nothing about crates
@@ -282,6 +294,63 @@ void UAreaActionMassDismantle::OnResult(const FAreaActionsResult& Result)
 		Parts.Add(Skipped);
 	}
 	Shell->ShowMessage(LOCTEXT("DismantleTitle", "Dismantle complete"), FText::Join(FText::FromString(TEXT(" ")), Parts));
+}
+
+void UAreaActionUndoDismantle::Start()
+{
+	AAreaActionBase* Shell = GetShell();
+	if (!Shell->OpenChoice(LOCTEXT("UndoTitle", "Undo Mass Dismantle"),
+		LOCTEXT("UndoAsk", "Put everything your last Mass Dismantle took down back in place, with its settings, connections and contents? What the refund gave you is taken from its crates and your inventory."),
+		{ { LOCTEXT("UndoOk", "Undo"), GET_FUNCTION_NAME_CHECKED(UAreaActionUndoDismantle, Undo) },
+			{ LOCTEXT("DismantleCancel", "Cancel"), GET_FUNCTION_NAME_CHECKED(UAreaActionUndoDismantle, Cancel) } }, this))
+	{
+		Shell->Finish();
+	}
+}
+
+void UAreaActionUndoDismantle::Undo()
+{
+	AAreaActionBase* Shell = GetActiveShell();
+	if (UAreaActionsRCO* Rco = Shell ? Shell->GetRco() : nullptr)
+	{
+		if (const int32 Id = Shell->BeginRequest(); Id != INDEX_NONE)
+		{
+			Rco->ServerUndoDismantle(Id);
+		}
+	}
+}
+
+void UAreaActionUndoDismantle::Cancel()
+{
+	// Nothing to send: the question's Cancel answer ends the action (AAreaActionBase::OpenChoice)
+}
+
+void UAreaActionUndoDismantle::OnResult(const FAreaActionsResult& Result)
+{
+	AAreaActionBase* Shell = GetShell();
+	if (Shell->ShowFailure(Result.Code))
+	{
+		return;
+	}
+	const FText FailTitle = LOCTEXT("UndoFailTitle", "Couldn't undo!");
+	if (Result.Code == EAreaActionsResultCode::NothingToUndo)
+	{
+		Shell->ShowMessage(FailTitle, LOCTEXT("UndoNothing", "Nothing to undo. Only your last Mass Dismantle since the game was loaded can be undone."));
+		return;
+	}
+	if (Result.Code == EAreaActionsResultCode::MissingItems)
+	{
+		Shell->ShowMessage(FailTitle, FText::Format(LOCTEXT("UndoMissing", "Items are missing from the refund crates and your inventory: {0}. Nothing was changed."), MissingText(Result)));
+		return;
+	}
+	const FFormatNamedArguments Arguments{ { TEXT("Count"), Result.Buildings }, { TEXT("Items"), Result.Items }, { TEXT("Skipped"), Result.Skipped } };
+	FText Message = FText::Format(LOCTEXT("Undone", "{Count} {Count}|plural(one=building is,other=buildings are) back. {Items} items were taken."), Arguments);
+	if (Result.Skipped > 0)
+	{
+		Message = FText::Format(LOCTEXT("WithSkipped", "{0} {1}"), Message,
+			FText::Format(LOCTEXT("UndoSkipped", "{Skipped} {Skipped}|plural(one=building,other=buildings) could not be put back: the place is taken."), Arguments));
+	}
+	Shell->ShowMessage(LOCTEXT("UndoneTitle", "Dismantle undone"), Message);
 }
 
 void UAreaActionSetStationMode::Start()
