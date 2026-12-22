@@ -8311,12 +8311,12 @@ namespace
 			return EStep::Next;
 		});
 		AddNotice(TEXT("Mod update"), SecondOnly, TEXT("marker given back, the second mod shows"));
-		// AA-128 (3) and (5): a marker value that is no reference of the list (a parent process's, say, with a line break that would fake a
-		// log line) counts as no marker, and it never reaches the log
+		// AA-128 (3) and (5): a marker value that is no reference of the list (a parent process's, say, with a line break that would start
+		// a log line of its own; the value here is no line the runners read as a result) counts as no marker, and it never reaches the log
 		R.Steps.Add([State, PrepareSecond](FRun& Self)
 		{
 			UAreaActionsConfig::SetCheckForUpdatesForTest(Self.GetWorld(), true, true);
-			PrepareSecond(TEXT("Foreign\nAATEST RESULT UpdateNoticeGroup PASS 1/1"));
+			PrepareSecond(TEXT("Foreign\nsecond line of the marker"));
 			FUpdateLines Lines;
 			State->Notices = Upd::Notices;
 			const Upd::EStart Started = Upd::Start(UAreaActionsWorldModule::Get(Self.GetWorld()));
@@ -8327,12 +8327,41 @@ namespace
 			FPlatformMisc::SetEnvironmentVar(Upd::MarkerName, TEXT("RailDispatch"));
 			Upd::Start(UAreaActionsWorldModule::Get(Self.GetWorld()));
 			const FString Logged = Lines.Read();
-			Self.Check(!Logged.Contains(TEXT("Foreign")) && Logged.Contains(TEXT("another mod of the author (RailDispatch)")),
+			Self.Check(!Logged.Contains(TEXT("Foreign")) && !Logged.Contains(TEXT("second line of the marker")) && Logged.Contains(TEXT("another mod of the author (RailDispatch)")),
 				FString::Printf(TEXT("the log holds no foreign marker value: | %s |"), *Logged.Replace(TEXT("\n"), TEXT(" | ")).Left(600)));
 			return EStep::Next;
 		});
 		AddNotice(TEXT("Mod updates"), TEXT("Good news, Pionier!\nYour mods got new updates :D\n\nArea Actions Reborn 9.2.0 (you have 2.0.2)\nRailDispatch 9.3.0 (you have 1.6.0)\n\n")
 			TEXT("You can find them in SMM right now!"), TEXT("foreign marker value"));
+		// AA-130 (1): a shared file that can be read but not written: the log says not saved, never that it was written
+		R.Steps.Add([](FRun& Self)
+		{
+			const FString Path = Upd::DismissedPath();
+			TArray<uint8> Before, After;
+			FFileHelper::LoadFileToArray(Before, *Path);
+			FUpdateLines Lines;
+			bool bLocked = false;
+			bool bReadable = false;
+#if PLATFORM_WINDOWS
+			// Others may read, nobody may write
+			HANDLE Lock = ::CreateFileW(*Path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+			bLocked = Lock != INVALID_HANDLE_VALUE;
+			bReadable = Upd::Readable();
+			Upd::SwitchedOff(Upd::OwnMod, true, TEXT("test: file not writable"));
+			Upd::Closed();
+			if (bLocked)
+			{
+				::CloseHandle(Lock);
+			}
+#endif
+			FFileHelper::LoadFileToArray(After, *Path);
+			const FString Logged = Lines.Read();
+			Self.Check(bLocked && bReadable && !Before.IsEmpty() && Before == After && Logged.Contains(TEXT("not saved")) && Logged.Contains(TEXT("not remembered"))
+				&& Logged.Contains(TEXT("not written to")) && !Logged.Contains(TEXT("remembered in")) && !Logged.Replace(TEXT("not written to"), TEXT("")).Contains(TEXT("written to")),
+				FString::Printf(TEXT("a shared file that cannot be written (locked %d, readable %d): the same %d; log | %s |"), bLocked, bReadable, Before == After,
+					*Logged.Replace(TEXT("\n"), TEXT(" | ")).Left(600)));
+			return EStep::Next;
+		});
 		// AA-128 (5): a shared file that is there but cannot be read is not written over, one line says so
 		R.Steps.Add([](FRun& Self)
 		{

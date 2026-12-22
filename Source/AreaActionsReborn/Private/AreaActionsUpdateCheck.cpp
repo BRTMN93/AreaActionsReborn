@@ -205,7 +205,7 @@ namespace AreaActionsUpdateCheck
 		return Dismissed;
 	}
 
-	static void Save(FConfigFile& File, const FString& Path)
+	static bool Save(FConfigFile& File, const FString& Path)
 	{
 		// FConfigFile::Write skips the disk under -Multiprocess (two games on one computer), so the text is saved here
 		FString Text;
@@ -214,7 +214,9 @@ namespace AreaActionsUpdateCheck
 		if (!FFileHelper::SaveStringToFile(Text, *Path))
 		{
 			UE_LOG(LogAreaActionsCpp, Warning, TEXT("Update check: %s not saved"), *Path);
+			return false;
 		}
+		return true;
 	}
 
 	// One read of the shared file for a write: false when it is there but cannot be read (then it is never written over)
@@ -246,8 +248,7 @@ namespace AreaActionsUpdateCheck
 		{
 			File.SetString(DismissedSection, *Update.Reference, *Update.Latest);
 		}
-		Save(File, Path);
-		return true;
+		return Save(File, Path);
 	}
 
 	bool WriteSwitchedOff(const TCHAR* Reference, bool bOff)
@@ -264,8 +265,7 @@ namespace AreaActionsUpdateCheck
 			return true;
 		}
 		File.SetString(OffSection, Reference, bOff ? TEXT("True") : TEXT("False"));
-		Save(File, Path);
-		return true;
+		return Save(File, Path);
 	}
 
 	TArray<FMod> WithoutSwitchedOff(const TArray<FMod>& Mods)
