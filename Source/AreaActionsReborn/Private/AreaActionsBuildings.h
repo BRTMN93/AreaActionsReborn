@@ -124,6 +124,29 @@ namespace AreaActionsBuildings
 	// The planned copies without those onto an equal building, standing or planned before them (the original's AreActorsSame). Standing
 	// (optional) gets the actors that stand in for the copies dropped, so that others are joined to them
 	void DropDuplicates(UWorld* World, const TArray<FSnapshot>& Buildings, const TArray<FPlanned>& Planned, TArray<FPlanned>& Out, FBuilt* Standing = nullptr);
+	// The same, a part per call; true when done
+	class FDuplicates
+	{
+	public:
+		// The buildings planned stood together before (Undo): only what stands now counts
+		bool bStandingOnly = false;
+
+		bool Step(UWorld* World, const TArray<FSnapshot>& Buildings, const TArray<FPlanned>& Planned, TArray<FPlanned>& Out, FBuilt* Standing, double EndTime);
+
+	private:
+		// Belts, tracks and wires can start at one place: equal ones have both ends in common. The others have no ends
+		struct FPlace
+		{
+			FTransform Transform;
+			FVector Ends[2] = { FVector::ZeroVector, FVector::ZeroVector };
+			TWeakObjectPtr<AFGBuildable> Actor;
+			// Or the planned copy, by its key in FBuilt
+			uint64 Twin = 0;
+		};
+		TMap<const UClass*, TMultiMap<FIntVector, FPlace>> Places;
+		int32 Cursor = 0;
+		bool bRead = false;
+	};
 
 	// The recipe the building was built with (for a lightweight the class's own when the instance has none)
 	TSubclassOf<UFGRecipe> GetRecipe(UWorld* World, const FSnapshot& Building);

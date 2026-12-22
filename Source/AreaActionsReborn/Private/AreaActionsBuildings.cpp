@@ -103,6 +103,11 @@ namespace AreaActionsBuildings
 		Out.BuiltWith = Actor->GetBuiltWithRecipe();
 		Out.Customization = Actor->GetCustomizationData_Native();
 		Out.Actor = Actor;
+		if (IsLightweightClass(Out.Class))
+		{
+			// One in a Blueprint Designer is an actor, its copy outside is not
+			Out.TypeData = Actor->GetLightweightTypeSpecificData();
+		}
 		// A part of an ignored building is ignored with it (the HUB's bench, storage and burners are buildings of their own), and so is a
 		// part its building makes itself (a copied Blueprint Designer makes its own storage)
 		const AActor* Parent = Actor->GetParentBuildableActor();
@@ -517,20 +522,19 @@ namespace AreaActionsBuildings
 
 	void DropDuplicates(UWorld* World, const TArray<FSnapshot>& Buildings, const TArray<FPlanned>& Planned, TArray<FPlanned>& Out, FBuilt* Standing)
 	{
-		Out.Reset();
+		FDuplicates().Step(World, Buildings, Planned, Out, Standing, MAX_dbl);
+	}
+
+	bool FDuplicates::Step(UWorld* World, const TArray<FSnapshot>& Buildings, const TArray<FPlanned>& Planned, TArray<FPlanned>& Out, FBuilt* Standing, double EndTime)
+	{
+		if (!bRead)
+		{
+			Out.Reset();
+		}
 		if (Planned.IsEmpty())
 		{
-			return;
+			return true;
 		}
-		// Belts, tracks and wires can start at one place: equal ones have both ends in common. The others have no ends
-		struct FPlace
-		{
-			FTransform Transform;
-			FVector Ends[2] = { FVector::ZeroVector, FVector::ZeroVector };
-			AFGBuildable* Actor = nullptr;
-			// Or the planned copy, by its key in FBuilt
-			uint64 Twin = 0;
-		};
 		auto PlaceOf = [&Buildings](const FPlanned& Copy)
 		{
 			FPlace Place{ Copy.Transform };
@@ -545,16 +549,15 @@ namespace AreaActionsBuildings
 		// Only the standing buildings of the copied classes near the copies count: a whole save of foundations is not read into the map
 		TSet<UClass*> Classes;
 		FBox Near(ForceInit);
-		for (const FPlanned& Copy : Planned)
+		for (int32 Each = 0; !bRead && Each < Planned.Num(); ++Each)
 		{
-			Classes.Add(Buildings[Copy.Source].Class);
-			Near += Copy.Transform.GetLocation();
+			Classes.Add(Buildings[Planned[Each].Source].Class);
+			Near += Planned[Each].Transform.GetLocation();
 		}
 		Near = Near.ExpandBy(2.0 * CellSize);
-		TMap<const UClass*, TMultiMap<FIntVector, FPlace>> Places;
 		// A connector is looked up by the middle of its ends: a wire's two plugs may come in either order
 		auto At = [](const UClass* Class, const FPlace& Place) { return IsConnector(Class) ? (Place.Ends[0] + Place.Ends[1]) / 2.0 : Place.Transform.GetLocation(); };
-		auto Add = [&Places, &At](const UClass* Class, const FPlace& Place)
+		auto Add = [this, &At](const UClass* Class, const FPlace& Place)
 		{
 			Places.FindOrAdd(Class).Add(Cell(At(Class, Place)), Place);
 		};
@@ -568,7 +571,7 @@ namespace AreaActionsBuildings
 			return FVector::Dist(A.Transform.GetLocation(), B.Transform.GetLocation()) <= SameDistance
 				&& FMath::RadiansToDegrees(A.Transform.GetRotation().AngularDistance(B.Transform.GetRotation())) <= SameDegrees;
 		};
-		auto FindSame = [&Places, &At, &IsSame](const UClass* Class, const FPlace& Place) -> const FPlace*
+		auto FindSame = [this, &At, &IsSame](const UClass* Class, const FPlace& Place) -> const FPlace*
 		{
 			const TMultiMap<FIntVector, FPlace>* OfClass = Places.Find(Class);
 			if (!OfClass)
@@ -597,11 +600,12 @@ namespace AreaActionsBuildings
 			}
 			return nullptr;
 		};
-		if (AFGBuildableSubsystem* Buildables = AFGBuildableSubsystem::Get(World))
+		if (AFGBuildableSubsystem* Buildables = bRead ? nullptr : AFGBuildableSubsystem::Get(World))
 		{
 			for (AFGBuildable* Actor : Buildables->GetAllBuildablesRef())
 			{
-				if (IsValid(Actor) && Classes.Contains(Actor->GetClass()) && Near.IsInsideOrOn(Actor->GetActorLocation()))
+				// One taken down stays for its effect, the Space Elevator for seconds
+				if (IsValid(Actor) && !Actor->GetIsDismantled() && Classes.Contains(Actor->GetClass()) && Near.IsInsideOrOn(Actor->GetActorLocation()))
 				{
 					FPlace Place{ Actor->GetActorTransform() };
 					Place.Actor = Actor;
@@ -610,7 +614,7 @@ namespace AreaActionsBuildings
 				}
 			}
 		}
-		if (AFGLightweightBuildableSubsystem* Lightweights = AFGLightweightBuildableSubsystem::Get(World))
+		if (AFGLightweightBuildableSubsystem* Lightweights = bRead ? nullptr : AFGLightweightBuildableSubsystem::Get(World))
 		{
 			for (const TPair<TSubclassOf<AFGBuildable>, TArray<FRuntimeBuildableInstanceData>>& Entry : Lightweights->GetAllLightweightBuildableInstances())
 			{
@@ -627,25 +631,35 @@ namespace AreaActionsBuildings
 				}
 			}
 		}
-		for (const FPlanned& Copy : Planned)
+		bRead = true;
+		while (Cursor < Planned.Num())
 		{
+			const FPlanned& Copy = Planned[Cursor++];
 			UClass* Class = Buildings[Copy.Source].Class;
 			const FPlace Place = PlaceOf(Copy);
 			const FPlace* Same = FindSame(Class, Place);
 			if (!Same)
 			{
-				Add(Class, Place);
+				if (!bStandingOnly)
+				{
+					Add(Class, Place);
+				}
 				Out.Add(Copy);
 			}
-			else if (Standing && Same->Actor)
+			else if (Standing && Same->Actor.IsValid())
 			{
 				Standing->Actors.Add(Place.Twin, Same->Actor);
 			}
-			else if (Standing && Buildings[Copy.Source].Wiring)
+			else if (Standing && !bStandingOnly && Buildings[Copy.Source].Wiring)
 			{
 				Standing->Twins.Add(Place.Twin, Same->Twin);
 			}
+			if ((Cursor & 63) == 0 && Cursor < Planned.Num() && FPlatformTime::Seconds() > EndTime)
+			{
+				return false;
+			}
 		}
+		return true;
 	}
 
 	TSubclassOf<UFGRecipe> GetRecipe(UWorld* World, const FSnapshot& Building)
@@ -665,14 +679,12 @@ namespace AreaActionsBuildings
 		{
 			return;
 		}
-		// A belt, pipe, track or wire costs by its length, as it was charged and is refunded
-		if (const AFGBuildable* Actor = Building.Actor.Get(); Actor && IsConnector(Building.Class))
+		// A belt, pipe, track, wire, ladder or floor hole costs by its size, as it was charged and is refunded
+		if (Building.Wiring && (Building.Wiring->bConnector || !Building.Wiring->Cost.IsEmpty()))
 		{
-			TArray<FInventoryStack> Cost;
-			Actor->GetDismantleRefundReturns(Cost);
-			for (const FInventoryStack& Stack : Cost)
+			for (const TPair<TSubclassOf<UFGItemDescriptor>, int32>& Entry : Building.Wiring->Cost)
 			{
-				InOut.FindOrAdd(Stack.Item.GetItemClass()) += Stack.NumItems;
+				InOut.FindOrAdd(Entry.Key) += Entry.Value;
 			}
 			return;
 		}
@@ -701,7 +713,8 @@ namespace AreaActionsBuildings
 	bool Spawn(UWorld* World, const FSnapshot& Building, const FTransform& Transform, const FPlanned* Copy, FBuilt* Built)
 	{
 		const TSubclassOf<UFGRecipe> Recipe = GetRecipe(World, Building);
-		if (IsLightweightClass(Building.Class))
+		AFGBuildableBlueprintDesigner* Inside = Copy && Built && Built->Designer ? Built->Designer(Copy->Source) : nullptr;
+		if (!Inside && IsLightweightClass(Building.Class))
 		{
 			AFGLightweightBuildableSubsystem* Lightweights = AFGLightweightBuildableSubsystem::Get(World);
 			if (!Lightweights || !Recipe)
@@ -723,6 +736,12 @@ namespace AreaActionsBuildings
 		}
 		Actor->SetBuiltWithRecipe(Recipe);
 		Actor->SetCustomizationData_Native(Building.Customization);
+		if (Inside)
+		{
+			// As the game does it, before the BeginPlay: there the building learns that it stays an actor
+			Actor->SetInsideBlueprintDesigner(Inside);
+			Inside->OnBuildableConstructedInsideDesigner(Actor);
+		}
 		if (Copy && Built && Built->Configure)
 		{
 			Built->Configure(Actor, Copy->Source);

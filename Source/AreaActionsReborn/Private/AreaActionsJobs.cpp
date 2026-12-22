@@ -689,8 +689,7 @@ namespace
 				}
 				else if (!bRefused && AreaActionsBuildings::Spawn(World, Source, Copy.Transform, &Copy, &Built))
 				{
-					// A platform's track is a part of the platform
-					if (!AreaActionsBuildings::IsPlatformTrack(Source.Actor.Get()))
+					if (!AreaActionsBuildings::IsPart(Source.Actor.Get()))
 					{
 						++Result.Buildings;
 						Result.AddCount(Source.Class);
@@ -947,8 +946,11 @@ namespace
 				// The switches the game took down with their tracks
 				for (int32 Each = Before; Each < Record->Buildings.Num(); ++Each)
 				{
-					Result.AddCount(Record->Buildings[Each].Class);
-					++Result.Buildings;
+					if (Record->Buildings[Each].Class->IsChildOf<AFGBuildableRailroadSwitchControl>())
+					{
+						Result.AddCount(Record->Buildings[Each].Class);
+						++Result.Buildings;
+					}
 				}
 				Record->Crates = Crates.GetCrates();
 				Server->KeepUndo(Rco.Get(), Record);
@@ -1211,8 +1213,8 @@ namespace
 				}
 			}
 			Classes.FindOrAdd(Actor->GetClass())++;
-			// A part of another building (a pipe's flow indicator, a platform's track, a port's drone) is not counted, here and in Undo
-			if (Building && Recorded != INDEX_NONE && !AreaActionsBuildings::IsPlatformTrack(Building))
+			// A part of another building (a pipe's flow indicator, a platform's track, a path's node, a port's drone) is not counted, here and in Undo
+			if (Building && Recorded != INDEX_NONE && !AreaActionsBuildings::IsPart(Building))
 			{
 				Result.AddCount(Actor->GetClass());
 				++Result.Buildings;
@@ -1288,8 +1290,17 @@ namespace
 
 		virtual bool Step(UWorld* World, double EndTime) override
 		{
+			if (!bPlanned)
+			{
+				bPlanned = true;
+				Plan(World);
+			}
 			if (!bPrepared)
 			{
+				if (!Duplicates.Step(World, Record->Buildings, Planned, Order, &Built, EndTime))
+				{
+					return false;
+				}
 				bPrepared = true;
 				if (!Prepare(World))
 				{
@@ -1341,11 +1352,16 @@ namespace
 			{
 				return;
 			}
-			Result.Skipped = Record->Buildings.Num() - Restored;
+			Result.Skipped = Record->Buildings.Num() - Restored + CratesLeft;
 			if (Result.Skipped > 0)
 			{
-				UE_LOG(LogAreaActionsCpp, Warning, TEXT("Undo: %d buildings not back: %d stand already or have no room, %d refused by the game, %d without their items"), Result.Skipped,
-					Record->Buildings.Num() - Order.Num(), Failed, Unpaid);
+				UE_LOG(LogAreaActionsCpp, Warning, TEXT("Undo: %d buildings not back: %d stand already or have no room, %d refused by the game, %d without their items, %d crates"), Result.Skipped,
+					Record->Buildings.Num() - Order.Num(), Failed, Unpaid, CratesLeft);
+			}
+			if (Result.Buildings == 0)
+			{
+				// Nothing came back: the player may make room and ask again
+				return;
 			}
 			for (const TWeakObjectPtr<AFGCrate>& Crate : Record->Crates)
 			{
@@ -1361,12 +1377,11 @@ namespace
 		}
 
 	private:
-		// The places still free, in building order, and the cost; false when nothing is to be built
-		bool Prepare(UWorld* World)
+		// What is to come back
+		void Plan(UWorld* World)
 		{
 			const TArray<AreaActionsBuildings::FSnapshot>& Buildings = Record->Buildings;
 			TBitArray<> Left(false, Buildings.Num());
-			TArray<AreaActionsBuildings::FPlanned> Planned;
 			for (int32 Which = 0; Which < Buildings.Num(); ++Which)
 			{
 				// One HUB and one Space Elevator: the player may have built a new one since. Its parts stay away with it
@@ -1390,11 +1405,20 @@ namespace
 			}
 			Built.bJoinStanding = true;
 			Built.Configure = [this](AFGBuildable* Actor, int32 Which) { Record->ConfigureBefore(Actor, Which, Built); };
-			AreaActionsBuildings::DropDuplicates(World, Buildings, Planned, Order, &Built);
-			Algo::StableSortBy(Order, [this](const AreaActionsBuildings::FPlanned& Each)
+			Built.Designer = [this](int32 Which) { return Record->FindDesigner(Which, Built); };
+			Duplicates.bStandingOnly = true;
+		}
+
+		// The places still free, in building order, and the cost; false when nothing is to be built
+		bool Prepare(UWorld* World)
+		{
+			TArray<int32> Phases;
+			Phases.SetNumZeroed(Record->Buildings.Num());
+			for (const AreaActionsBuildings::FPlanned& Each : Order)
 			{
-				return AreaActionsBuildings::GetPhase(Record->Buildings[Each.Source]) * 2 + (Record->NeedsOthers(Each.Source) ? 1 : 0);
-			});
+				Phases[Each.Source] = AreaActionsBuildings::GetPhase(Record->Buildings[Each.Source]) * 3 + (Record->IsInDesigner(Each.Source) ? 2 : Record->NeedsOthers(Each.Source) ? 1 : 0);
+			}
+			Algo::StableSortBy(Order, [&Phases](const AreaActionsBuildings::FPlanned& Each) { return Phases[Each.Source]; });
 			AFGCharacterPlayer* Player = GetPresentCharacter();
 			bNoCost = Player && Player->GetInventory() && Player->GetInventory()->GetNoBuildCost();
 			Sources = MakeUnique<FCostSources>(Record->Crates, Player);
@@ -1487,7 +1511,7 @@ namespace
 			}
 			++Restored;
 			AFGBuildable* Actor = Built.Find(0, Each.Source);
-			if (!AreaActionsBuildings::IsPlatformTrack(Actor))
+			if (!AreaActionsBuildings::IsPart(Actor))
 			{
 				++Result.Buildings;
 				Result.AddCount(Record->Buildings[Each.Source].Class);
@@ -1497,8 +1521,13 @@ namespace
 
 		void PutCrate(UWorld* World, const AreaActionsUndo::FLooseCrate& Loose)
 		{
-			if (Loose.Stacks.IsEmpty() || !Sources->Has(Loose.Contents))
+			if (Loose.Stacks.IsEmpty())
 			{
+				return;
+			}
+			if (!Sources->Has(Loose.Contents))
+			{
+				++CratesLeft;
 				return;
 			}
 			FSpawnInventoryCrateParameters Parameters;
@@ -1513,6 +1542,7 @@ namespace
 					Put.Add(Stack.Item.GetItemClass(), Crate->GetInventory()->GetNumItems(Stack.Item.GetItemClass()));
 				}
 			}
+			CratesLeft += Crate ? 0 : 1;
 			if (Crate)
 			{
 				++Result.Buildings;
@@ -1522,7 +1552,11 @@ namespace
 		}
 
 		TSharedRef<AreaActionsUndo::FRecord> Record;
+		bool bPlanned = false;
 		bool bPrepared = false;
+		TArray<AreaActionsBuildings::FPlanned> Planned;
+		AreaActionsBuildings::FDuplicates Duplicates;
+		int32 CratesLeft = 0;
 		bool bNoCost = false;
 		AreaActionsBuildings::FBuilt Built;
 		TArray<AreaActionsBuildings::FPlanned> Order;

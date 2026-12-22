@@ -71,14 +71,6 @@ void AAreaActionsServerSubsystem::EndPlay(const EEndPlayReason::Type Reason)
 
 void AAreaActionsServerSubsystem::KeepUndo(const UAreaActionsRCO* Rco, const TSharedRef<AreaActionsUndo::FRecord>& Record)
 {
-	for (auto It = Undos.CreateIterator(); It; ++It)
-	{
-		// A player who left does not come back with the same RCO
-		if (!It.Key().IsValid())
-		{
-			It.RemoveCurrent();
-		}
-	}
 	if (Rco)
 	{
 		Undos.Add(Rco, Record);
@@ -108,6 +100,14 @@ bool AAreaActionsServerSubsystem::HasJobFor(const UAreaActionsRCO* Rco) const
 
 void AAreaActionsServerSubsystem::Enqueue(TUniquePtr<FAreaActionsJob> Job)
 {
+	for (auto It = Undos.CreateIterator(); It; ++It)
+	{
+		// A player who left does not come back with the same RCO
+		if (!It.Key().IsValid())
+		{
+			It.RemoveCurrent();
+		}
+	}
 	Jobs.Add(MoveTemp(Job));
 }
 

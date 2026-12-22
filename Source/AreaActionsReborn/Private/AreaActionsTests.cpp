@@ -15,6 +15,9 @@
 #include "FGDroneStationInfo.h"
 #include "FGDroneVehicle.h"
 #include "FGWaterVolume.h"
+#include "Buildables/FGBuildableLadder.h"
+#include "WheeledVehicles/FGVehiclePathNode.h"
+#include "WheeledVehicles/FGVehiclePathSegment.h"
 #include "FGRailroadTimeTable.h"
 #include "FGRailroadVehicle.h"
 #include "FGTrain.h"
@@ -1007,7 +1010,7 @@ namespace
 			const FString Title = Popup->GetTitle().ToString();
 			Self.Check(!Version.IsEmpty() && Title.Contains(Version), FString::Printf(TEXT("title '%s' has the version '%s'"), *Title, *Version));
 			const int32 Actions = NamedButtons(Popup, TEXT("Action_")).Num();
-			Self.Check(Actions == 6, FString::Printf(TEXT("action list items: %d"), Actions));
+			Self.Check(Actions == 7, FString::Printf(TEXT("action list items: %d"), Actions));
 			return EStep::Next;
 		});
 	}
@@ -1338,7 +1341,7 @@ namespace
 		}
 	}
 
-	AFGBuildable* FindActor(UWorld* World, UClass* Class, const FVector& At, double Within = 1.0);
+	AFGBuildable* FindActor(UWorld* World, UClass* Class, const FVector& At, double Within = 1.0, const TSet<const AActor*>* Except = nullptr);
 	int32 LightweightCount(UWorld* World);
 	int32 ActorCount(UWorld* World);
 
@@ -2660,7 +2663,7 @@ namespace
 		return nullptr;
 	}
 
-	AFGBuildable* FindActor(UWorld* World, UClass* Class, const FVector& At, double Within)
+	AFGBuildable* FindActor(UWorld* World, UClass* Class, const FVector& At, double Within, const TSet<const AActor*>* Except)
 	{
 		AFGBuildableSubsystem* Buildables = AFGBuildableSubsystem::Get(World);
 		if (!Buildables)
@@ -2669,7 +2672,7 @@ namespace
 		}
 		for (AFGBuildable* Actor : Buildables->GetAllBuildablesRef())
 		{
-			if (IsValid(Actor) && Actor->GetClass() == Class && FVector::Dist(Actor->GetActorLocation(), At) <= Within)
+			if (IsValid(Actor) && Actor->GetClass() == Class && FVector::Dist(Actor->GetActorLocation(), At) <= Within && !(Except && Except->Contains(Actor)))
 			{
 				return Actor;
 			}
@@ -3053,7 +3056,7 @@ namespace
 		FTransform Out = Piece.Transform;
 		Out.SetLocation(C.Pivot + C.Delta + Turn.RotateVector(Piece.Transform.GetLocation() - C.Pivot));
 		// A belt's or a pipe's actor is never turned, its course is
-		if (Piece.bLightweight || !Piece.Class->ImplementsInterface(UFGSplineBuildableInterface::StaticClass()))
+		if (Piece.bLightweight || !(Piece.Class->ImplementsInterface(UFGSplineBuildableInterface::StaticClass()) || Piece.Class->IsChildOf<AFGVehiclePathSegment>()))
 		{
 			Out.SetRotation(Turn * Piece.Transform.GetRotation());
 		}
@@ -4129,10 +4132,14 @@ namespace
 	// The copy of each building of the pattern that has connections, found by its class and place
 	void PairCopies(const FRun& R, const FCopyState& C, TMap<const AActor*, AFGBuildable*>& Pairs, TArray<AFGBuildable*>& Pattern)
 	{
+		// Two tracks behind a switch start at one place: each is taken once
+		TSet<const AActor*> Taken;
 		for (const FPiece& Piece : C.Pattern)
 		{
-			AFGBuildable* Source = Piece.bLightweight || Piece.Class->IsChildOf<AFGBuildableWire>() ? nullptr : FindActor(R.GetWorld(), Piece.Class, Piece.Transform.GetLocation(), 1.0);
-			AFGBuildable* Copy = Source ? FindActor(R.GetWorld(), Piece.Class, Expected(C, Piece).GetLocation(), 1.0) : nullptr;
+			AFGBuildable* Source = Piece.bLightweight || Piece.Class->IsChildOf<AFGBuildableWire>() ? nullptr : FindActor(R.GetWorld(), Piece.Class, Piece.Transform.GetLocation(), 1.0, &Taken);
+			AFGBuildable* Copy = Source ? FindActor(R.GetWorld(), Piece.Class, Expected(C, Piece).GetLocation(), 1.0, &Taken) : nullptr;
+			Taken.Add(Source);
+			Taken.Add(Copy);
 			const TArray<AFGBuildable*> Sources = Source ? WithTrack(Source) : TArray<AFGBuildable*>();
 			const TArray<AFGBuildable*> Copies = Copy ? WithTrack(Copy) : TArray<AFGBuildable*>();
 			for (int32 Index = 0; Index < Sources.Num(); ++Index)
@@ -4211,10 +4218,13 @@ namespace
 	{
 		int32 Same = 0;
 		double Worst = 0.0;
+		TSet<const AActor*> Taken;
 		for (const FPiece& Piece : C.Pattern)
 		{
-			const AFGBuildable* Source = Piece.bLightweight ? nullptr : FindActor(R.GetWorld(), Piece.Class, Piece.Transform.GetLocation(), 1.0);
-			const AFGBuildable* Copy = Source ? FindActor(R.GetWorld(), Piece.Class, Expected(C, Piece).GetLocation(), 1.0) : nullptr;
+			const AFGBuildable* Source = Piece.bLightweight ? nullptr : FindActor(R.GetWorld(), Piece.Class, Piece.Transform.GetLocation(), 1.0, &Taken);
+			const AFGBuildable* Copy = Source ? FindActor(R.GetWorld(), Piece.Class, Expected(C, Piece).GetLocation(), 1.0, &Taken) : nullptr;
+			Taken.Add(Source);
+			Taken.Add(Copy);
 			const IFGSplineBuildableInterface* From = Cast<IFGSplineBuildableInterface>(Source);
 			const IFGSplineBuildableInterface* To = Cast<IFGSplineBuildableInterface>(Copy);
 			if (!From || !To || From->GetSplinePointData().Num() != To->GetSplinePointData().Num())
@@ -6247,7 +6257,7 @@ namespace
 		return Actor ? Actor->GetClass()->GetName() + TEXT("@") + PlaceText(Actor->GetActorLocation()) : FString(TEXT("none"));
 	}
 
-	// Without the numbers the game gives its actors and the sign of a zero
+	// Without the numbers the game gives its actors, the sign of a zero and the zeros at the end of a list
 	FString WithoutNumbers(const FString& Text)
 	{
 		static const FRegexPattern Pattern(TEXT("_2147\\d+|_UAID_\\w+"));
@@ -6259,7 +6269,13 @@ namespace
 			Out += Text.Mid(From, Matcher.GetMatchBeginning() - From);
 			From = Matcher.GetMatchEnding();
 		}
-		return (Out + Text.Mid(From)).Replace(TEXT("=-0.000000"), TEXT("=0.000000"));
+		Out = (Out + Text.Mid(From)).Replace(TEXT("=-0.000000"), TEXT("=0.000000"));
+		// The numbers a building gives its material end in as many zeros as the class has room for once they are set
+		while (Out.Contains(TEXT(",0.000000)")))
+		{
+			Out.ReplaceInline(TEXT(",0.000000)"), TEXT(")"));
+		}
+		return Out;
 	}
 
 	void AddInventoryText(const AActor* Actor, const FString& Id, TArray<FString>& Out)
@@ -6287,6 +6303,7 @@ namespace
 			TEXT("mCurrentProductivityMeasurementDuration"), TEXT("mProductivityMonitorEnabled"), TEXT("mExtractStartupTimer"), TEXT("mCurrentExtractProgress"), TEXT("mCachedFactoryTickData"),
 			TEXT("mCurrentManufacturingProgress"), TEXT("mSpaceElevatorTimerHandle"), TEXT("mVehicleTracking"), TEXT("mDockingPathNode"), TEXT("mInfo"), TEXT("mStationIdentifier"),
 			TEXT("mStationDrone"), TEXT("mDockedDrone"), TEXT("mRecentlyDockedDrone"), TEXT("mElevatorCabin"), TEXT("mProducingTimer"), TEXT("mPopulatedInitialInventory"),
+			TEXT("mPathNetworkID"), TEXT("mPathBlocks"), TEXT("mPathValidationDataDirty"), TEXT("mOverlappingPathSegmentsDirty"),
 			TEXT("mTimeSinceLastLoadTransferUpdate"), TEXT("mTimeSinceLastUnloadTransferUpdate"),
 			// Follows the swatch in the customization data, compared above, and only once that data is set
 			TEXT("mColorSlot") };
@@ -6304,7 +6321,7 @@ namespace
 			FFactoryCustomizationData Data = Actor->GetCustomizationData_Native();
 			FFactoryCustomizationData::StaticStruct()->ExportText(Color, &Data, nullptr, nullptr, PPF_None, nullptr);
 			Out.Add(FString::Printf(TEXT("%s | turned %s, built with %s"), *Id, *Actor->GetActorRotation().ToCompactString(), *GetNameSafe(Actor->GetBuiltWithRecipe())));
-			Out.Add(FString::Printf(TEXT("%s | colour %s"), *Id, *Color));
+			Out.Add(FString::Printf(TEXT("%s | colour %s"), *Id, *WithoutNumbers(Color)));
 			AddInventoryText(Actor, Id, Out);
 			TInlineComponentArray<UFGConnectionComponent*> Connections(Actor);
 			for (const UFGConnectionComponent* Each : Connections)
@@ -6318,7 +6335,8 @@ namespace
 					Out.Add(FString::Printf(TEXT("%s | %s holds %s"), *Id, *Each->GetName(), *GetNameSafe(Pipe->GetFluidDescriptor())));
 				}
 			}
-			if (const FStructProperty* Fluid = FindFProperty<FStructProperty>(Actor->GetClass(), TEXT("mFluidBox")))
+			// Between a refinery and its tanks the fluids still level out
+			if (const FStructProperty* Fluid = R.Scenario == TEXT("UndoDismantleFluids") ? nullptr : FindFProperty<FStructProperty>(Actor->GetClass(), TEXT("mFluidBox")))
 			{
 				Out.Add(FString::Printf(TEXT("%s | fluid %.0f m3"), *Id, Fluid->ContainerPtrToValuePtr<FFluidBox>(Actor)->Content));
 			}
@@ -6731,7 +6749,11 @@ namespace
 		{
 			IFGBuildingTagInterface::Execute_SetBuildingTag(Ports[0]->GetInfo(), TEXT("Drone home"));
 			Ports[0]->GetInfo()->PairStation(Ports[1]->GetInfo());
-			AFGDroneVehicle* Drone = R.GetWorld()->SpawnActor<AFGDroneVehicle>(GameClass(TEXT("BP_DroneTransport")), FTransform(Ports[0]->GetDroneDockingLocation()));
+			FActorSpawnParameters Always;
+			Always.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+			UClass* DroneClass = GameClass(TEXT("BP_DroneTransport"));
+			R.Step(FString::Printf(TEXT("drone class %s"), *GetNameSafe(DroneClass)));
+			AFGDroneVehicle* Drone = DroneClass ? R.GetWorld()->SpawnActor<AFGDroneVehicle>(DroneClass, FTransform(Ports[0]->GetDroneDockingLocation()), Always) : nullptr;
 			R.Check(Drone != nullptr, TEXT("a drone"));
 			if (Drone)
 			{
@@ -6758,8 +6780,133 @@ namespace
 		{
 			SetFromText(R, Actor, TEXT("mDoorConfiguration"), TEXT("DC_Open"));
 		});
-		ConstructAsGame(R, S, C, TEXT("Build_BlueprintDesigner"), TEXT("Recipe_BlueprintDesigner"), FTransform(C.Base + FVector(1200, 1200, 50)));
+		AFGBuildableBlueprintDesigner* Designer = Cast<AFGBuildableBlueprintDesigner>(ConstructAsGame(R, S, C, TEXT("Build_BlueprintDesigner"), TEXT("Recipe_BlueprintDesigner"),
+			FTransform(C.Base + FVector(1200, 1200, 50))));
+		const auto Inside = [Designer](AFGBuildable* Actor)
+		{
+			if (Designer)
+			{
+				Actor->SetInsideBlueprintDesigner(Designer);
+				Designer->OnBuildableConstructedInsideDesigner(Actor);
+			}
+		};
+		// In a designer a foundation stays an actor
+		AFGBuildable* Floor = AddActor(R, S, C, TEXT("Build_Foundation_8x1_01"), TEXT("Recipe_Foundation_8x1_01"), FTransform(C.Base + FVector(1200, 1200, 150)), Inside);
+		AddActor(R, S, C, TEXT("Build_StorageContainerMk1"), TEXT("Recipe_StorageContainerMk1"), FTransform(C.Base + FVector(1200, 1200, 200)), Inside);
+		R.Check(Designer && IsValid(Floor) && Floor->GetBlueprintDesigner() == Designer && Designer->GetBuildablesInBlueprintDesigner().Num() == 2, TEXT("two buildings in the designer"));
+		AddActor(R, S, C, TEXT("Build_Ladder"), TEXT("Recipe_Ladder"), FTransform(C.Base + FVector(-500, -3000, 50)), [&R](AFGBuildable* Actor) { SetFromText(R, Actor, TEXT("mNumSegments"), TEXT("7")); });
 		AddControlStorages(R, S);
+	}
+
+	// A refinery between a tank of oil and a tank of residue
+	void BuildUndoFluids(FRun& R, FScene& S, FCopyState& C)
+	{
+		C.Base = Ground(R, S.Center);
+		AFGBuildable* Refinery = AddActor(R, S, C, TEXT("Build_OilRefinery"), TEXT("Recipe_OilRefinery"), FTransform(C.Base + FVector(0, 0, 50)));
+		TInlineComponentArray<UFGPipeConnectionComponent*> Ports(Refinery);
+		R.Check(Ports.Num() == 2, FString::Printf(TEXT("the refinery's pipe ports: %d"), Ports.Num()));
+		static const TCHAR* const Fluids[] = { TEXT("/Game/FactoryGame/Resource/RawResources/CrudeOil/Desc_LiquidOil.Desc_LiquidOil_C"),
+			TEXT("/Game/FactoryGame/Resource/Parts/HeavyOilResidue/Desc_HeavyOilResidue.Desc_HeavyOilResidue_C") };
+		for (int32 Each = 0; Each < FMath::Min(Ports.Num(), 2); ++Each)
+		{
+			const FVector Way = Ports[Each]->GetConnectorNormal().GetSafeNormal2D();
+			AFGBuildable* Tank = AddActor(R, S, C, TEXT("Build_PipeStorageTank"), TEXT("Recipe_PipeStorageTank"), FTransform(C.Base + Way * 3200.0 + FVector(Each * 600.0, 0, 50)));
+			AddJoinedPipe(R, S, C, TEXT("Build_Pipeline"), TEXT("Recipe_Pipeline"), PipePort(Tank), Ports[Each]);
+			if (UFGPipeConnectionComponent* Port = Cast<UFGPipeConnectionComponent>(PipePort(Tank)))
+			{
+				Port->SetFluidDescriptor(Item(Fluids[Each]));
+			}
+			if (AFGBuildablePipeReservoir* Reservoir = Cast<AFGBuildablePipeReservoir>(Tank))
+			{
+				Reservoir->GetFluidBox()->Content = 200.0f;
+			}
+		}
+		AddControlStorages(R, S);
+	}
+
+	// A truck station, a path from its node to a second node and on to a third, a long ladder
+	void BuildPaths(FRun& R, FScene& S, FCopyState& C)
+	{
+		C.Base = Ground(R, S.Center);
+		AddControlStorages(R, S);
+		const AFGBuildableDockingStation* Station = Cast<AFGBuildableDockingStation>(AddActor(R, S, C, TEXT("Build_TruckStation"), TEXT("Recipe_TruckStation"), FTransform(C.Base + FVector(-1500, -1500, 50))));
+		AFGVehiclePathNode* Node = Station ? Station->GetDockingPathNode() : nullptr;
+		R.Check(Node != nullptr, TEXT("the truck station's node"));
+		AddActor(R, S, C, TEXT("Build_Ladder"), TEXT("Recipe_Ladder"), FTransform(C.Base + FVector(2500, -2500, 50)), [&R](AFGBuildable* Actor) { SetFromText(R, Actor, TEXT("mNumSegments"), TEXT("7")); });
+		for (const FVector& To : { C.Base + FVector(1500, 500, 20), C.Base + FVector(2500, 3000, 20) })
+		{
+			if (!Node)
+			{
+				return;
+			}
+			const FVector From = Node->GetActorLocation();
+			const AFGVehiclePathSegment* Path = Cast<AFGVehiclePathSegment>(AddActor(R, S, C, TEXT("Build_VehiclePath_Truck"), TEXT("Recipe_VehiclePath_Truck"), FTransform(From), [&](AFGBuildable* Actor)
+			{
+				AFGVehiclePathSegment* Made = Cast<AFGVehiclePathSegment>(Actor);
+				Made->SetSplinePointsAndValidatePath({ FSplinePointData(FVector::ZeroVector, To - From), FSplinePointData(To - From, To - From) });
+				Made->SetNodeConnections(Node, nullptr);
+			}));
+			Node = Path ? Path->GetEndNode() : nullptr;
+			R.Check(Node && Path->GetStartNode() && FVector::Dist(Node->GetActorLocation(), To) < 50.0, FString::Printf(TEXT("a path to %s, its node %s"), *To.ToCompactString(),
+				Node ? *Node->GetActorLocation().ToCompactString() : TEXT("-")));
+		}
+	}
+
+	int32 CountNodes(UWorld* World, const FVector& Around, double Within)
+	{
+		int32 Count = 0;
+		for (TActorIterator<AFGVehiclePathNode> It(World); It; ++It)
+		{
+			Count += IsValid(*It) && !It->GetIsDismantled() && FVector::Dist2D(It->GetActorLocation(), Around) < Within ? 1 : 0;
+		}
+		return Count;
+	}
+
+	void AddCopyPaths(FRun& R)
+	{
+		FSceneRef S = MakeShared<FScene>();
+		FCopyRef C = MakeShared<FCopyState>();
+		AddCopyScene(R, S, C, BuildPaths);
+		AddCopy(R, S, C, FVector(90, 0, 0), 90.0, false);
+		// Station, ladder, two paths; the nodes are parts of them
+		AddCheckMessage(R, S, TEXT("Copied 4 buildings."));
+		R.Steps.Add(WaitSeconds(2.0));
+		AddChecks(R, [S, C](FRun& Self)
+		{
+			CheckCopies(Self, *C, true, TEXT("copied"));
+			CheckPattern(Self, *S, *C, TEXT("copied"));
+			const AFGVehiclePathNode* Before = nullptr;
+			const FQuat Turn(FRotator(0, C->Yaw, 0));
+			TSet<const AActor*> Taken;
+			for (const FPiece& Piece : C->Pattern)
+			{
+				const AFGBuildable* Source = FindActor(Self.GetWorld(), Piece.Class, Piece.Transform.GetLocation(), 1.0, &Taken);
+				const AFGBuildable* Copy = FindActor(Self.GetWorld(), Piece.Class, Expected(*C, Piece).GetLocation(), 1.0, &Taken);
+				Taken.Add(Source);
+				Taken.Add(Copy);
+				if (const AFGBuildableDockingStation* Station = Cast<AFGBuildableDockingStation>(Copy))
+				{
+					Before = Station->GetDockingPathNode();
+					Self.Check(Before && Before != Cast<AFGBuildableDockingStation>(Source)->GetDockingPathNode(), TEXT("the copied station has a node of its own"));
+				}
+				if (const AFGBuildableLadder* Ladder = Cast<AFGBuildableLadder>(Copy))
+				{
+					Self.Check(Ladder->GetLadderNumSegments() == 7, FString::Printf(TEXT("the copied ladder has %d segments (want 7)"), Ladder->GetLadderNumSegments()));
+				}
+				if (const AFGVehiclePathSegment* Path = Cast<AFGVehiclePathSegment>(Copy))
+				{
+					const AFGVehiclePathSegment* Model = Cast<AFGVehiclePathSegment>(Source);
+					const FVector Want = C->Pivot + C->Delta + Turn.RotateVector(Model->GetEndNode()->GetActorLocation() - C->Pivot);
+					Self.Check(Path->GetStartNode() == Before && Path->GetEndNode() && FVector::Dist(Path->GetEndNode()->GetActorLocation(), Want) < 10.0 && Path->GetEndNode()->GetArrivingConnections().Num() == 1,
+						FString::Printf(TEXT("a copied path: from the node before it %d, ends at %s (want %s)"), Path->GetStartNode() == Before,
+							Path->GetEndNode() ? *Path->GetEndNode()->GetActorLocation().ToCompactString() : TEXT("-"), *Want.ToCompactString()));
+					Before = Path->GetEndNode();
+				}
+			}
+			const int32 Old = CountNodes(Self.GetWorld(), S->Center, 6000.0), New = CountNodes(Self.GetWorld(), C->Pivot + C->Delta, 6000.0);
+			Self.Check(Old == 3 && New == 3, FString::Printf(TEXT("path nodes: %d at the pattern, %d at the copy (want 3)"), Old, New));
+			return EStep::Next;
+		});
 	}
 
 	// Machines and stores with items and fluids in them
@@ -10601,7 +10748,7 @@ namespace
 			static const TMap<FString, TFunction<void(FRun&, FScene&, FCopyState&)>> Scenes = {
 				{ TEXT("UndoDismantle"), BuildUndoBasic }, { TEXT("UndoDismantleConnections"), BuildBelts }, { TEXT("UndoDismantlePipes"), BuildPipes }, { TEXT("UndoDismantlePower"), BuildPower },
 				{ TEXT("UndoDismantleContents"), BuildUndoContents }, { TEXT("UndoDismantleRail"), BuildRail }, { TEXT("UndoDismantleSupports"), BuildSupports },
-				{ TEXT("UndoDismantleHypertubes"), BuildHypertubes }, { TEXT("UndoDismantleSpecial"), BuildUndoSpecial }, { TEXT("UndoDismantleWater"), BuildUndoWater }, { TEXT("UndoDismantleSettings"), BuildUndoSettings },
+				{ TEXT("UndoDismantleHypertubes"), BuildHypertubes }, { TEXT("UndoDismantleSpecial"), BuildUndoSpecial }, { TEXT("UndoDismantleWater"), BuildUndoWater }, { TEXT("UndoDismantleFluids"), BuildUndoFluids }, { TEXT("UndoDismantlePaths"), BuildPaths }, { TEXT("UndoDismantleSettings"), BuildUndoSettings },
 				{ TEXT("UndoDismantleLinked"), BuildUndoLinked } };
 			if (const TFunction<void(FRun&, FScene&, FCopyState&)>* Build = Scenes.Find(R.Scenario))
 			{
@@ -10638,6 +10785,11 @@ namespace
 				AddUndoTimetable(R);
 				return true;
 			}
+		}
+		if (R.Scenario == TEXT("CopyPaths"))
+		{
+			AddCopyPaths(R);
+			return true;
 		}
 		if (R.Scenario == TEXT("CopyBelts") || R.Scenario == TEXT("CopyBeltsRotate"))
 		{

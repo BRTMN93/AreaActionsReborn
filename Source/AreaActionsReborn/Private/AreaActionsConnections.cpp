@@ -24,6 +24,11 @@
 #include "FGRailroadTrackConnectionComponent.h"
 #include "FGSplineBuildableInterface.h"
 #include "FGTrainPlatformConnection.h"
+#include "Buildables/FGBuildableDockingStation.h"
+#include "Buildables/FGBuildableLadder.h"
+#include "FGInventoryComponent.h"
+#include "WheeledVehicles/FGVehiclePathNode.h"
+#include "WheeledVehicles/FGVehiclePathSegment.h"
 #include "Serialization/MemoryReader.h"
 #include "Serialization/MemoryWriter.h"
 #include "Serialization/ObjectAndNameAsStringProxyArchive.h"
@@ -48,6 +53,8 @@ namespace AreaActionsBuildings
 				{ AFGBuildablePolePipe::StaticClass(), { TEXT("mVerticalAngle") } },
 				{ AFGBuildablePassthroughBase::StaticClass(), { TEXT("mSnappedBuildingThickness") } },
 				{ AFGBuildableWallPassthrough::StaticClass(), { TEXT("mPassthroughDepth") } },
+				{ AFGBuildableLadder::StaticClass(), { TEXT("mNumSegments") } },
+				{ AFGVehiclePathSegment::StaticClass(), { TEXT("mIsLegacyPath") } },
 				{ AFGBuildablePipelinePump::StaticClass(), { TEXT("mUserFlowLimit") } },
 				{ AFGBuildableRailroadSignal::StaticClass(), { TEXT("mIsBiDirectional"), TEXT("mIsLeftHanded") } },
 				{ AFGBuildableRailroadSwitchControl::StaticClass(), { TEXT("mSwitchData") } },
@@ -104,6 +111,23 @@ namespace AreaActionsBuildings
 		AFGBuildableRailroadTrack* TrackOf(const AActor* Platform)
 		{
 			return Platform && Platform->IsA<AFGBuildableTrainPlatform>() ? Cast<AFGBuildableRailroadTrack>(PlatformTrackProperty()->GetObjectPropertyValue_InContainer(Platform)) : nullptr;
+		}
+
+		const FObjectPropertyBase* NodeProperty(const AActor* Actor, FName Name)
+		{
+			return FindFProperty<FObjectPropertyBase>(Actor->GetClass(), Name);
+		}
+
+		void AddNode(TArray<FLink>& Out, const AFGBuildable* Actor, FName Name)
+		{
+			const FObjectPropertyBase* Property = NodeProperty(Actor, Name);
+			if (AActor* Node = Property ? Cast<AActor>(Property->GetObjectPropertyValue_InContainer(Actor)) : nullptr)
+			{
+				FLink& Link = Out.AddDefaulted_GetRef();
+				Link.Kind = ELink::PathNode;
+				Link.Own = Name;
+				Link.Other = Node;
+			}
 		}
 
 		template<class T>
@@ -250,7 +274,7 @@ namespace AreaActionsBuildings
 	bool IsConnector(const UClass* Class)
 	{
 		return Class && (Class->IsChildOf<AFGBuildableConveyorBase>() || Class->IsChildOf<AFGBuildablePipeBase>() || Class->IsChildOf<AFGBuildableRailroadTrack>()
-			|| Class->IsChildOf<AFGBuildableWire>());
+			|| Class->IsChildOf<AFGBuildableWire>() || Class->IsChildOf<AFGVehiclePathSegment>());
 	}
 
 	namespace
@@ -273,6 +297,12 @@ namespace AreaActionsBuildings
 
 	void GetEnds(const AFGBuildable* Actor, FVector (&Out)[2])
 	{
+		if (const AFGVehiclePathSegment* Path = Cast<AFGVehiclePathSegment>(Actor))
+		{
+			Out[0] = Path->GetStartNode() ? Path->GetStartNode()->GetActorLocation() : Path->GetActorLocation();
+			Out[1] = Path->GetEndNode() ? Path->GetEndNode()->GetActorLocation() : Path->GetActorLocation();
+			return;
+		}
 		const AFGBuildableWire* Wire = Cast<AFGBuildableWire>(Actor);
 		const UFGConnectionComponent* Ends[2] = { nullptr, nullptr };
 		GetEndComponents(Actor, Ends);
@@ -288,12 +318,36 @@ namespace AreaActionsBuildings
 		return Track && Track->GetIsOwnedByPlatform();
 	}
 
+	bool IsPart(const AFGBuildable* Actor)
+	{
+		return IsPlatformTrack(Actor) || (Actor && Actor->IsA<AFGVehiclePathNode>());
+	}
+
 	TSharedPtr<FWiring> ReadWiring(AFGBuildable* Actor)
 	{
 		TSharedRef<FWiring> Out = MakeShared<FWiring>();
 		Out->bConnector = IsConnector(Actor->GetClass());
 		SaveProperties(Actor, Out->Properties);
 		GetEnds(Actor, Out->Ends);
+		TArray<FInventoryStack> Cost;
+		Actor->GetDismantleRefundReturns(Cost);
+		for (const FInventoryStack& Stack : Cost)
+		{
+			Out->Cost.FindOrAdd(Stack.Item.GetItemClass()) += Stack.NumItems;
+		}
+		if (Actor->IsA<AFGVehiclePathSegment>())
+		{
+			Out->bSpline = true;
+			if (const FArrayProperty* Points = FindFProperty<FArrayProperty>(Actor->GetClass(), TEXT("mSplinePoints")))
+			{
+				Out->Spline = *Points->ContainerPtrToValuePtr<TArray<FSplinePointData>>(Actor);
+			}
+			Out->EndNames[0] = TEXT("mStartNode");
+			Out->EndNames[1] = TEXT("mEndNode");
+			AddNode(Out->Links, Actor, Out->EndNames[0]);
+			AddNode(Out->Links, Actor, Out->EndNames[1]);
+			return Out;
+		}
 		if (const AFGBuildableWire* Wire = Cast<AFGBuildableWire>(Actor))
 		{
 			for (int32 End = 0; End < 2; ++End)
@@ -367,6 +421,10 @@ namespace AreaActionsBuildings
 			Link.Kind = ELink::Snapped;
 			Link.Other = Monitor->GetSnappedSplineBuildable();
 		}
+		else if (Actor->IsA<AFGBuildableDockingStation>())
+		{
+			AddNode(Out->Links, Actor, TEXT("mDockingPathNode"));
+		}
 		if (!Out->bConnector && Out->Properties.IsEmpty() && Out->Links.IsEmpty())
 		{
 			return nullptr;
@@ -405,6 +463,8 @@ namespace AreaActionsBuildings
 		{
 			FSnapshot& Building = Buildings[LinkCursor++];
 			AFGBuildable* Actor = Building.Actor.Get();
+			// Taken down since it was found: its shape and links are not known
+			Building.bIgnored |= !Actor && Building.LightweightIndex == INDEX_NONE;
 			// A platform's track goes with its platform or not at all
 			Building.bIgnored |= Actor && IsPlatformTrack(Actor) && !PlatformTracks.Contains(Actor);
 			if (Actor && !Building.bIgnored)
@@ -455,7 +515,7 @@ namespace AreaActionsBuildings
 		};
 		// A connector left out frees the end of the next one, which may then lead out itself: again until none does
 		TArray<int32> Check;
-		for (int32 Current = 0; Current < Buildings.Num(); ++Current)
+		for (int32 Current = 0; !bLeftOut && Current < Buildings.Num(); ++Current)
 		{
 			if (!Buildings[Current].bIgnored && Buildings[Current].Wiring && Buildings[Current].Wiring->bConnector && !PlatformTracks.Contains(Buildings[Current].Actor.Get()))
 			{
@@ -480,8 +540,17 @@ namespace AreaActionsBuildings
 			}
 		}
 		// A signal, a switch or a monitor stands on a track or belt: without it there is nothing for the copy to stand on
-		for (FSnapshot& Building : Buildings)
+		TSet<int32> Nodes;
+		for (int32 Current = 0; !bLeftOut && Current < Buildings.Num(); ++Current)
 		{
+			FSnapshot& Building = Buildings[Current];
+			for (int32 Each = 0; !Building.bIgnored && Building.Wiring && Each < Building.Wiring->Links.Num(); ++Each)
+			{
+				if (Building.Wiring->Links[Each].Kind == ELink::PathNode)
+				{
+					Nodes.Add(Building.Wiring->Links[Each].OtherIndex);
+				}
+			}
 			if (!Building.bIgnored && Building.Wiring && GetPhase(Building) == 4 && !Building.Wiring->bConnector
 				&& !Building.Wiring->Links.ContainsByPredicate([&IsCopied](const FLink& Link) { return IsCopied(Link.OtherIndex); }))
 			{
@@ -489,9 +558,20 @@ namespace AreaActionsBuildings
 				++SkippedConnections;
 			}
 		}
-		// Those from outside the area at a copied building
-		for (const FSnapshot& Building : Buildings)
+		// A node without a path or a station
+		for (int32 Current = 0; !bLeftOut && Current < Buildings.Num(); ++Current)
 		{
+			Buildings[Current].bIgnored |= Buildings[Current].Class->IsChildOf<AFGVehiclePathNode>() && !Nodes.Contains(Current);
+		}
+		bLeftOut = true;
+		// Those from outside the area at a copied building
+		while (OutsideCursor < Buildings.Num())
+		{
+			if (TimeUp())
+			{
+				return false;
+			}
+			const FSnapshot& Building = Buildings[OutsideCursor++];
 			const AFGBuildable* Actor = Building.Actor.Get();
 			if (Building.bIgnored || !Actor)
 			{
@@ -541,14 +621,16 @@ namespace AreaActionsBuildings
 		{
 			return 1;
 		}
-		return Building.Class->IsChildOf<AFGBuildableTrainPlatform>() ? 2 : Building.Wiring->bConnector ? 3 : 0;
+		return Building.Class->IsChildOf<AFGBuildableTrainPlatform>() || Building.Class->IsChildOf<AFGBuildableDockingStation>() ? 2 : Building.Wiring->bConnector ? 3 : 0;
 	}
 
 	void ApplyShape(AFGBuildable* Actor, const FWiring& Wiring, const FQuat& Turn)
 	{
 		LoadProperties(Actor, Wiring.Properties);
 		IFGSplineBuildableInterface* Spline = Wiring.bSpline ? Cast<IFGSplineBuildableInterface>(Actor) : nullptr;
-		if (TArray<FSplinePointData>* Points = Spline ? Spline->GetMutableSplinePointData() : nullptr)
+		AFGVehiclePathSegment* Path = Cast<AFGVehiclePathSegment>(Actor);
+		TArray<FSplinePointData> OfPath;
+		if (TArray<FSplinePointData>* Points = Path ? &OfPath : Spline ? Spline->GetMutableSplinePointData() : nullptr)
 		{
 			*Points = Wiring.Spline;
 			// The points are in the actor's space, and the turn is the world's
@@ -559,6 +641,10 @@ namespace AreaActionsBuildings
 				Point.Location = Local.RotateVector(Point.Location);
 				Point.ArriveTangent = Local.RotateVector(Point.ArriveTangent);
 				Point.LeaveTangent = Local.RotateVector(Point.LeaveTangent);
+			}
+			if (Path)
+			{
+				Path->SetSplinePointsAndValidatePath(OfPath);
 			}
 		}
 	}
@@ -625,6 +711,13 @@ namespace AreaActionsBuildings
 			case ELink::OwnTrack:
 				PlatformTrackProperty()->SetObjectPropertyValue_InContainer(Actor, End.Other);
 				bJoined = true;
+				break;
+			case ELink::PathNode:
+				if (const FObjectPropertyBase* Property = NodeProperty(Actor, Link.Own); Property && End.Other->IsA<AFGVehiclePathNode>())
+				{
+					Property->SetObjectPropertyValue_InContainer(Actor, End.Other);
+					bJoined = true;
+				}
 				break;
 			case ELink::Snapped:
 				if (AFGBuildableSplineSnappedBase* Monitor = Cast<AFGBuildableSplineSnappedBase>(Actor))

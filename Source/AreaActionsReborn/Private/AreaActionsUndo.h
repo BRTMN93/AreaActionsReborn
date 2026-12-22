@@ -56,8 +56,10 @@ namespace AreaActionsUndo
 		TArray<FPart> Parts;
 		TArray<FReference> References;
 		TArray<FContents> Inventories;
-		// The fluid in the pipes it is joined to
-		TSubclassOf<UFGItemDescriptor> Fluid;
+		// The fluid at each of its pipe connections
+		TArray<TPair<FName, TSubclassOf<UFGItemDescriptor>>> Fluids;
+		// The Blueprint Designer it stood in
+		FReference Designer;
 		float Potential = 1.0f;
 		float Boost = 1.0f;
 		// A station's name
@@ -130,6 +132,9 @@ namespace AreaActionsUndo
 		void FillPipes(UWorld* World, const AreaActionsBuildings::FBuilt& Built) const;
 		// The stops at the stations that are back, each behind the nearest earlier stop that is still there
 		void RestoreTimetables(const AreaActionsBuildings::FBuilt& Built) const;
+		// The Blueprint Designer it stood in, or null
+		AFGBuildableBlueprintDesigner* FindDesigner(int32 Index, const AreaActionsBuildings::FBuilt& Built) const;
+		bool IsInDesigner(int32 Index) const;
 		// It names buildings of the record in its settings, so it is built after them
 		bool NeedsOthers(int32 Index) const;
 		void ForEachNamed(int32 Index, TFunctionRef<void(int32 Other)> Do) const;
@@ -145,6 +150,8 @@ namespace AreaActionsUndo
 
 		// The snapshots read before the first building went
 		TMap<FObjectKey, AreaActionsBuildings::FSnapshot> Read;
+		// And their settings that name others: the game clears them as those go (the HUB's locker, an elevator's stops)
+		TMap<FObjectKey, TPair<TArray<FSetting>, TArray<FReference>>> Early;
 		TMap<FObjectKey, int32> Index;
 		// Classes and assets the record names
 		TSet<TObjectPtr<UObject>> Keep;

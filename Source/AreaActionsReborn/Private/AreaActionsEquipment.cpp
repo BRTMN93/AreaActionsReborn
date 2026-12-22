@@ -164,7 +164,7 @@ void AAreaActionsEquipment::WasEquipped_Implementation()
 void AAreaActionsEquipment::ProcessEvent(UFunction* Function, void* Parameters)
 {
 	FAreaActionsModTime ModTime;
-	static const FName UnEquippedName(TEXT("WasUnEquipped")), TickName(TEXT("ReceiveTick"));
+	static const FName UnEquippedName(TEXT("WasUnEquipped")), TickName(TEXT("ReceiveTick")), DoActionName(TEXT("DoAction"));
 	const FName Name = Function ? Function->GetFName() : NAME_None;
 	// Only for the log lines
 	auto NetMode = [this]() { return GetWorld() ? static_cast<int32>(GetWorld()->GetNetMode()) : -1; };
@@ -201,6 +201,25 @@ void AAreaActionsEquipment::ProcessEvent(UFunction* Function, void* Parameters)
 			OrderCorners();
 		}
 		return;
+	}
+	// The menu's choice, bound to the menu's dispatcher: the graph starts no action with fewer than 3 corners, but Undo has no area. The
+	// graph sees three corners for this call then
+	if (Name == DoActionName && Parameters)
+	{
+		const FClassProperty* Param = CastField<FClassProperty>(Function->ChildProperties);
+		const UClass* Class = Param ? Cast<UClass>(Param->GetObjectPropertyValue_InContainer(Parameters)) : nullptr;
+		const AAreaActionBase* Action = Class && Class->IsChildOf<AAreaActionBase>() ? Class->GetDefaultObject<AAreaActionBase>() : nullptr;
+		FArrayProperty* Property = FindFProperty<FArrayProperty>(GetClass(), TEXT("CornerLocations"));
+		TArray<FVector>* Corners = Property ? Property->ContainerPtrToValuePtr<TArray<FVector>>(this) : nullptr;
+		if (Corners && Corners->Num() < 3 && Action && Action->NativeAction && !Action->NativeAction->GetDefaultObject<UAreaAction>()->NeedsArea())
+		{
+			TArray<FVector> Three;
+			Three.SetNumZeroed(3);
+			Swap(*Corners, Three);
+			Super::ProcessEvent(Function, Parameters);
+			Swap(*Corners, Three);
+			return;
+		}
 	}
 	if (Name == TickName)
 	{

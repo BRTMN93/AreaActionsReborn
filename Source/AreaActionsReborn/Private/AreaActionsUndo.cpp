@@ -36,6 +36,8 @@
 #include "Serialization/MemoryWriter.h"
 #include "Serialization/ObjectAndNameAsStringProxyArchive.h"
 #include "WheeledVehicles/FGDockingStationIdentifier.h"
+#include "WheeledVehicles/FGVehiclePathNode.h"
+#include "WheeledVehicles/FGVehiclePathSegment.h"
 
 namespace AreaActionsUndo
 {
@@ -51,6 +53,7 @@ namespace AreaActionsUndo
 				TEXT("mBuiltWithRecipe"), TEXT("mCustomizationData"), TEXT("mColorSlot"), TEXT("mBlueprintProxy"), TEXT("mBlueprintDesigner"), TEXT("mBuildables"),
 				TEXT("mConveyorChainActor"), TEXT("mTrackGraphID"), TEXT("mFlowIndicator"), TEXT("mWireInstances"), TEXT("mCachedLength"), TEXT("mSplineData"),
 				TEXT("mSnappedPassthroughs"), TEXT("mSnappedSplineBuildable"), TEXT("mRailroadTrack"),
+				TEXT("mStartNode"), TEXT("mEndNode"), TEXT("mSplinePoints"), TEXT("mArrivingConnections"), TEXT("mLeavingConnections"), TEXT("mPathNetworkID"), TEXT("mPathBlocks"),
 				TEXT("mOwningConnection"), TEXT("mGuardedConnections"), TEXT("mObservedConnections"), TEXT("mControlledConnections"), TEXT("mControlledConnection_DEPRECATED"),
 				TEXT("mCurrentRecipe"), TEXT("mCurrentPotential"), TEXT("mPendingPotential"), TEXT("mCurrentProductionBoost"), TEXT("mPendingProductionBoost"), TEXT("mIsProducing"),
 				TEXT("mDockedActor"), TEXT("mHasDockedActor"), TEXT("mIsLoadUnloading"), TEXT("mLoadUnloadCycleProgress"), TEXT("mVehicleTracking"), TEXT("mDockingPathNode"),
@@ -322,10 +325,25 @@ namespace AreaActionsUndo
 				Snapshot.Wiring->Links[Link].OtherKey = FObjectKey(Snapshot.Wiring->Links[Link].Other.Get());
 			}
 			Read.Add(Building, MoveTemp(Snapshot));
+			TPair<TArray<FSetting>, TArray<FReference>> Named;
+			SaveSettings(Building, Building, Named.Key, Named.Value);
+			Named.Key.RemoveAll([](const FSetting& Setting) { return !Setting.bWorld; });
+			if (!Named.Key.IsEmpty())
+			{
+				for (const FReference& Reference : Named.Value)
+				{
+					Keep.Add(Reference.Asset);
+				}
+				Early.Add(Building, MoveTemp(Named));
+			}
 		};
 		ReadOne(Actor);
 		TArray<AActor*> Others;
 		IFGDismantleInterface::Execute_GetChildDismantleActors(Actor, Others);
+		if (const AFGVehiclePathSegment* Path = Cast<AFGVehiclePathSegment>(Actor))
+		{
+			Others.Append({ Path->GetStartNode(), Path->GetEndNode() });
+		}
 		TInlineComponentArray<UFGConnectionComponent*> Connections(Actor);
 		for (const UFGConnectionComponent* Each : Connections)
 		{
@@ -367,7 +385,17 @@ namespace AreaActionsUndo
 			Keep.Add(Rule.ItemClass.Get());
 		}
 		FState& State = States.AddDefaulted_GetRef();
+		// The numbers in the early settings are places in their references: those stay first
+		const TPair<TArray<FSetting>, TArray<FReference>>* Named = Early.Find(Actor);
+		State.References = Named ? Named->Value : TArray<FReference>();
 		SaveSettings(Actor, Actor, State.Settings, State.References);
+		for (int32 Each = 0; Named && Each < Named->Key.Num(); ++Each)
+		{
+			const FSetting& Setting = Named->Key[Each];
+			State.Settings.RemoveAll([&Setting](const FSetting& Late) { return Late.Name == Setting.Name; });
+			State.Settings.Add(Setting);
+		}
+		State.Designer = MakeReference(Actor->GetBlueprintDesigner());
 		TInlineComponentArray<UActorComponent*> Components(Actor);
 		for (UActorComponent* Component : Components)
 		{
@@ -380,9 +408,10 @@ namespace AreaActionsUndo
 					State.Parts.Add(MoveTemp(Part));
 				}
 			}
-			if (const UFGPipeConnectionComponent* Pipe = Cast<UFGPipeConnectionComponent>(Component); Pipe && !State.Fluid)
+			if (const UFGPipeConnectionComponent* Pipe = Cast<UFGPipeConnectionComponent>(Component); Pipe && Pipe->GetFluidDescriptor())
 			{
-				State.Fluid = Pipe->GetFluidDescriptor();
+				State.Fluids.Emplace(Pipe->GetFName(), Pipe->GetFluidDescriptor());
+				Keep.Add(Pipe->GetFluidDescriptor().Get());
 			}
 		}
 		ReadInventories(Actor, State.Inventories);
@@ -417,7 +446,7 @@ namespace AreaActionsUndo
 				}
 			}
 		}
-		Keep.Append({ State.Fluid.Get(), State.Drone.Get() });
+		Keep.Add(State.Drone.Get());
 		for (const FReference& Reference : State.References)
 		{
 			Keep.Add(Reference.Asset);
@@ -462,11 +491,11 @@ namespace AreaActionsUndo
 
 	void FRecord::Finish()
 	{
-		// The game takes a switch down with the tracks it turns, without asking and without a refund
+		// The game takes a switch down with the tracks it turns and a node with its last path, without asking and without a refund
 		for (TPair<FObjectKey, FSnapshot>& Entry : Read)
 		{
 			const AFGBuildable* Actor = Entry.Value.Actor.Get();
-			if (Entry.Value.Class->IsChildOf<AFGBuildableRailroadSwitchControl>() && !Index.Contains(Entry.Key) && (!Actor || Actor->GetIsDismantled()))
+			if ((Entry.Value.Class->IsChildOf<AFGBuildableRailroadSwitchControl>() || Entry.Value.Class->IsChildOf<AFGVehiclePathNode>()) && !Index.Contains(Entry.Key) && (!Actor || Actor->GetIsDismantled()))
 			{
 				Keep.Append({ Entry.Value.Class.Get(), Entry.Value.BuiltWith.Get() });
 				KeepAll(FFactoryCustomizationData::StaticStruct(), &Entry.Value.Customization);
@@ -475,8 +504,25 @@ namespace AreaActionsUndo
 			}
 		}
 		Read.Empty();
+		Early.Empty();
 		for (FState& State : States)
 		{
+			// Of the contents only what an inventory takes back is paid for: what lay on a belt stays in the crate
+			AreaActionsBuildings::FItemCounts Holds;
+			for (const TArray<FContents>* Inventories : { &State.Inventories, &State.DroneInventories })
+			{
+				for (const FContents& Each : *Inventories)
+				{
+					for (const TPair<int32, FInventoryStack>& Entry : Each.Stacks)
+					{
+						Holds.FindOrAdd(Entry.Value.Item.GetItemClass()) += Entry.Value.NumItems;
+					}
+				}
+			}
+			for (TPair<TSubclassOf<UFGItemDescriptor>, int32>& Entry : State.Contents)
+			{
+				Entry.Value = FMath::Min(Entry.Value, Holds.FindRef(Entry.Key));
+			}
 			// A drone that stayed is not made again
 			State.Drone = State.bDroneGone || !State.DroneActor.IsValid() ? State.Drone : nullptr;
 		}
@@ -505,6 +551,16 @@ namespace AreaActionsUndo
 	{
 		const int32* Found = Index.Find(Reference.Key);
 		return Found ? Built.Find(0, *Found) : Reference.Actor.Get();
+	}
+
+	AFGBuildableBlueprintDesigner* FRecord::FindDesigner(int32 Which, const FBuilt& Built) const
+	{
+		return Cast<AFGBuildableBlueprintDesigner>(Resolve(States[Which].Designer, Built));
+	}
+
+	bool FRecord::IsInDesigner(int32 Which) const
+	{
+		return Index.Contains(States[Which].Designer.Key);
 	}
 
 	bool FRecord::NeedsOthers(int32 Which) const
@@ -632,7 +688,8 @@ namespace AreaActionsUndo
 		SetStationName(Actor, State.Name);
 		if (AFGBuildablePortalBase* Portal = Cast<AFGBuildablePortalBase>(Actor))
 		{
-			if (AFGBuildablePortalBase* Other = Cast<AFGBuildablePortalBase>(Resolve(State.LinkedPortal, Built)))
+			// One the player has linked anew since keeps its new link
+			if (AFGBuildablePortalBase* Other = Cast<AFGBuildablePortalBase>(Resolve(State.LinkedPortal, Built)); Other && (!Other->GetLinkedPortal() || Other->GetLinkedPortal()->GetIsDismantled()))
 			{
 				Portal->MakeLinkToPortal(Other);
 			}
@@ -661,17 +718,13 @@ namespace AreaActionsUndo
 		AFGPipeSubsystem* Pipes = AFGPipeSubsystem::Get(World);
 		for (int32 Which = 0; Pipes && Which < States.Num(); ++Which)
 		{
-			const AFGBuildable* Actor = States[Which].Fluid ? Built.Find(0, Which) : nullptr;
-			if (!Actor)
+			AFGBuildable* Actor = States[Which].Fluids.IsEmpty() ? nullptr : Built.Find(0, Which);
+			for (int32 Each = 0; Actor && Each < States[Which].Fluids.Num(); ++Each)
 			{
-				continue;
-			}
-			TInlineComponentArray<UFGPipeConnectionComponent*> Connections(Actor);
-			for (const UFGPipeConnectionComponent* Connection : Connections)
-			{
-				if (Connection->GetPipeNetworkID() != INDEX_NONE && !Connection->GetFluidDescriptor())
+				const UFGPipeConnectionComponent* Connection = FindObjectFast<UFGPipeConnectionComponent>(Actor, States[Which].Fluids[Each].Key);
+				if (Connection && Connection->GetPipeNetworkID() != INDEX_NONE && !Connection->GetFluidDescriptor())
 				{
-					Pipes->TrySetNetworkFluidDescriptor(Connection->GetPipeNetworkID(), States[Which].Fluid);
+					Pipes->TrySetNetworkFluidDescriptor(Connection->GetPipeNetworkID(), States[Which].Fluids[Each].Value);
 				}
 			}
 		}
@@ -710,7 +763,17 @@ namespace AreaActionsUndo
 					continue;
 				}
 				const AFGBuildableRailroadStation* Station = Cast<AFGBuildableRailroadStation>(Built.Find(0, *Found));
-				if (Station && Station->GetStationIdentifier() && Stops.Num() < Live->GetMaxNumStops())
+				// The player may have built the station again and added its stop since
+				int32 Already = Last + 1;
+				while (Station && Already < Stops.Num() && Stops[Already].Station != Station->GetStationIdentifier())
+				{
+					++Already;
+				}
+				if (Station && Already < Stops.Num())
+				{
+					Last = Already;
+				}
+				else if (Station && Station->GetStationIdentifier() && Stops.Num() < Live->GetMaxNumStops())
 				{
 					FTimeTableStop Stop;
 					Stop.Station = Station->GetStationIdentifier();

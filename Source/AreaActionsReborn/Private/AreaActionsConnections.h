@@ -2,10 +2,13 @@
 
 #include "CoreMinimal.h"
 #include "Components/SplineComponent.h"
+#include "Templates/SubclassOf.h"
 #include "UObject/ObjectKey.h"
 
 class AActor;
 class AFGBuildable;
+class AFGBuildableBlueprintDesigner;
+class UFGItemDescriptor;
 struct FAreaActionsArea;
 
 // What joins buildings: belts, lifts, pipes, hypertubes, tracks and wires, and the links between any two buildings. Copy and Fill read it
@@ -34,7 +37,9 @@ namespace AreaActionsBuildings
 		// A floor or wall hole a lift or a pipe goes through (Own is the connection the hole holds, bTop its side)
 		Hole,
 		// The belt a throughput monitor hangs on
-		Snapped
+		Snapped,
+		// A vehicle path's or a truck station's node (Own is the property)
+		PathNode
 	};
 
 	// One end of a building at another building. Components are found by name: the copy has the class of its source
@@ -72,12 +77,16 @@ namespace AreaActionsBuildings
 		FName EndNames[2];
 		TArray<FSavedProperty> Properties;
 		TArray<FLink> Links;
+		// What one like it costs, by its length or thickness: read with the shape, the actor may be gone when it is asked for
+		TMap<TSubclassOf<UFGItemDescriptor>, int32> Cost;
 	};
 
-	// Belts, lifts, pipes, hypertubes, tracks, wires
+	// Belts, lifts, pipes, hypertubes, tracks, wires, vehicle paths
 	bool IsConnector(const UClass* Class);
 	// A train platform's own track: a part of it, copied with it and not counted
 	bool IsPlatformTrack(const AFGBuildable* Actor);
+	// A platform's track or a vehicle path's node, which the game makes with them: no result counts it
+	bool IsPart(const AFGBuildable* Actor);
 	// Where a standing connector's two ends are in the world; untouched for any other building
 	void GetEnds(const AFGBuildable* Actor, FVector (&Out)[2]);
 	// The shape and the ends of an actor; none when it has nothing the copy must carry
@@ -100,6 +109,8 @@ namespace AreaActionsBuildings
 		TSet<const AActor*> Outside;
 		int32 IndexCursor = 0;
 		int32 LinkCursor = 0;
+		int32 OutsideCursor = 0;
+		bool bLeftOut = false;
 	};
 
 	// The copies built so far, by grid cell and source building
@@ -112,6 +123,8 @@ namespace AreaActionsBuildings
 		bool bJoinStanding = false;
 		// Undo: a new actor's own settings, before its shape and its construction
 		TFunction<void(AFGBuildable* Actor, int32 Source)> Configure;
+		// Undo: the Blueprint Designer the building stood in, or null
+		TFunction<AFGBuildableBlueprintDesigner*(int32 Source)> Designer;
 
 		static uint64 Key(int32 Cell, int32 Source) { return static_cast<uint64>(static_cast<uint32>(Cell)) << 32 | static_cast<uint32>(Source); }
 		AFGBuildable* Find(int32 Cell, int32 Source) const
