@@ -7884,6 +7884,53 @@ namespace
 		});
 	}
 
+	// AA-087: the preview draws the belts and the lift where the copy will have them, the belt that leads out of the area is not in it. A
+	// client works out by itself which belts are joined to what: the game does not send it
+	void AddPreviewBelts(FRun& R)
+	{
+		FSceneRef S = MakeShared<FScene>();
+		FCopyRef C = MakeShared<FCopyState>();
+		AddCopyScene(R, S, C, BuildBelts);
+		AddBoth(R, [C](FRun& Self) { C->Delta = FVector(9000, 0, 0); C->Yaw = 0.0; return EStep::Next; });
+		AddOpenAction(R, TEXT("Copy"));
+		AddCopyWindow(R, FVector(90, 0, 0), 0.0, false, TEXT("PreviewButton"));
+		R.Steps.Add(WaitFrames(5));
+		R.Steps.Add([C](FRun& Self)
+		{
+			TArray<FVector> Drawn;
+			for (TActorIterator<AAreaActionsPreview> It(Self.GetWorld()); It; ++It)
+			{
+				TInlineComponentArray<UInstancedStaticMeshComponent*> Meshes(*It);
+				for (const UInstancedStaticMeshComponent* Mesh : Meshes)
+				{
+					for (int32 Each = 0; Each < Mesh->GetInstanceCount(); ++Each)
+					{
+						FTransform At;
+						Mesh->GetInstanceTransform(Each, At, true);
+						Drawn.Add(At.GetLocation());
+					}
+				}
+			}
+			int32 Shown = 0, Want = 0, Out = 0;
+			for (const FPiece& Piece : C->Pattern)
+			{
+				if (Piece.Class->IsChildOf<AFGBuildableConveyorBase>())
+				{
+					const FVector At = Expected(*C, Piece).GetLocation();
+					const bool bDrawn = Drawn.ContainsByPredicate([&At](const FVector& Each) { return FVector::Dist(Each, At) < 200.0; });
+					Want += Piece.bIgnored ? 0 : 1;
+					Shown += bDrawn && !Piece.bIgnored ? 1 : 0;
+					Out += bDrawn && Piece.bIgnored ? 1 : 0;
+				}
+			}
+			Self.Check(AAreaActionsPreview::LiveGhosts == 16, FString::Printf(TEXT("ghosts %d (want 16)"), AAreaActionsPreview::LiveGhosts));
+			Self.Check(Want == 3 && Shown == 3 && Out == 0, FString::Printf(TEXT("belts and lifts drawn: %d of %d (want 3), belts leading out %d (want 0), %d meshes"), Shown, Want, Out, Drawn.Num()));
+			CheckNothingBuilt(Self, *C, TEXT("preview"));
+			return EStep::Next;
+		});
+		AddCloseWithX(R, TEXT("Widget_Copy"));
+	}
+
 	// AA-089 point 2: a Fill preview with 300 of the game's holograms (the most a preview makes): none of their sound components plays
 	void AddPreviewSound(FRun& R)
 	{
@@ -10697,6 +10744,11 @@ namespace
 		if (R.Scenario == TEXT("PreviewHold"))
 		{
 			AddPreviewHold(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("PreviewBelts"))
+		{
+			AddPreviewBelts(R);
 			return true;
 		}
 		if (R.Scenario == TEXT("PreviewSound"))
