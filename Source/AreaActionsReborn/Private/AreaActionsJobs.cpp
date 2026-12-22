@@ -942,7 +942,14 @@ namespace
 			Crates.Finish(Result);
 			if (AAreaActionsServerSubsystem* Server = AAreaActionsServerSubsystem::Get(World); Server && Result.Buildings > 0)
 			{
+				const int32 Before = Record->Buildings.Num();
 				Record->Finish();
+				// The switches the game took down with their tracks
+				for (int32 Each = Before; Each < Record->Buildings.Num(); ++Each)
+				{
+					Result.AddCount(Record->Buildings[Each].Class);
+					++Result.Buildings;
+				}
 				Record->Crates = Crates.GetCrates();
 				Server->KeepUndo(Rco.Get(), Record);
 			}
@@ -1204,8 +1211,12 @@ namespace
 				}
 			}
 			Classes.FindOrAdd(Actor->GetClass())++;
-			Result.AddCount(Actor->GetClass());
-			++Result.Buildings;
+			// A part of another building (a pipe's flow indicator, a platform's track, a port's drone) is not counted, here and in Undo
+			if (Building && Recorded != INDEX_NONE && !AreaActionsBuildings::IsPlatformTrack(Building))
+			{
+				Result.AddCount(Actor->GetClass());
+				++Result.Buildings;
+			}
 			IFGDismantleInterface::Execute_Dismantle(Actor);
 			return Recorded;
 		}
@@ -1475,9 +1486,12 @@ namespace
 				return;
 			}
 			++Restored;
-			++Result.Buildings;
-			Result.AddCount(Record->Buildings[Each.Source].Class);
 			AFGBuildable* Actor = Built.Find(0, Each.Source);
+			if (!AreaActionsBuildings::IsPlatformTrack(Actor))
+			{
+				++Result.Buildings;
+				Result.AddCount(Record->Buildings[Each.Source].Class);
+			}
 			Pay(State.Cost, State.Contents, Actor ? Record->ConfigureAfter(Actor, Each.Source, Built) : AreaActionsBuildings::FItemCounts());
 		}
 

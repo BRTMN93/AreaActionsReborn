@@ -14,6 +14,7 @@
 #include "Buildables/FGBuildableResourceExtractorBase.h"
 #include "FGDroneStationInfo.h"
 #include "FGDroneVehicle.h"
+#include "FGWaterVolume.h"
 #include "FGRailroadTimeTable.h"
 #include "FGRailroadVehicle.h"
 #include "FGTrain.h"
@@ -4182,6 +4183,24 @@ namespace
 				}
 			}
 		}
+		for (int32 Each = 0; Joined != Want * 2 && Each < Pattern.Num(); ++Each)
+		{
+			for (const AFGBuildable* Building : { static_cast<const AFGBuildable*>(Pattern[Each]), static_cast<const AFGBuildable*>(Pairs.FindRef(Pattern[Each])) })
+			{
+				TInlineComponentArray<UFGConnectionComponent*> Ends;
+				if (Building)
+				{
+					Building->GetComponents(Ends);
+				}
+				for (const UFGConnectionComponent* End : Ends)
+				{
+					for (const UFGConnectionComponent* Other : LeadsTo(End))
+					{
+						UE_LOG(LogAreaActionsCpp, Display, TEXT("AATEST %s joint: %s.%s to %s.%s"), When, *Building->GetName(), *End->GetName(), *GetNameSafe(Other->GetOwner()), *Other->GetName());
+					}
+				}
+			}
+		}
 		// Both sides of a joint were counted
 		R.Check(Joined == Want * 2 && Missing == 0 && ToPattern == 0 && OfCopies == Joined, FString::Printf(TEXT("%s: joints between the copies %d of %d (want %d), missing %d, to the pattern %d"), When,
 			Joined / 2, OfCopies / 2, Want, Missing / 2, ToPattern));
@@ -6228,7 +6247,7 @@ namespace
 		return Actor ? Actor->GetClass()->GetName() + TEXT("@") + PlaceText(Actor->GetActorLocation()) : FString(TEXT("none"));
 	}
 
-	// Without the numbers the game gives its actors
+	// Without the numbers the game gives its actors and the sign of a zero
 	FString WithoutNumbers(const FString& Text)
 	{
 		static const FRegexPattern Pattern(TEXT("_2147\\d+|_UAID_\\w+"));
@@ -6240,7 +6259,7 @@ namespace
 			Out += Text.Mid(From, Matcher.GetMatchBeginning() - From);
 			From = Matcher.GetMatchEnding();
 		}
-		return Out + Text.Mid(From);
+		return (Out + Text.Mid(From)).Replace(TEXT("=-0.000000"), TEXT("=0.000000"));
 	}
 
 	void AddInventoryText(const AActor* Actor, const FString& Id, TArray<FString>& Out)
@@ -6267,7 +6286,10 @@ namespace
 			TEXT("mLastProductivityMeasurementProduceDuration"), TEXT("mLastProductivityMeasurementDuration"), TEXT("mCurrentProductivityMeasurementProduceDuration"),
 			TEXT("mCurrentProductivityMeasurementDuration"), TEXT("mProductivityMonitorEnabled"), TEXT("mExtractStartupTimer"), TEXT("mCurrentExtractProgress"), TEXT("mCachedFactoryTickData"),
 			TEXT("mCurrentManufacturingProgress"), TEXT("mSpaceElevatorTimerHandle"), TEXT("mVehicleTracking"), TEXT("mDockingPathNode"), TEXT("mInfo"), TEXT("mStationIdentifier"),
-			TEXT("mStationDrone"), TEXT("mDockedDrone"), TEXT("mRecentlyDockedDrone"), TEXT("mElevatorCabin"), TEXT("mProducingTimer"), TEXT("mPopulatedInitialInventory") };
+			TEXT("mStationDrone"), TEXT("mDockedDrone"), TEXT("mRecentlyDockedDrone"), TEXT("mElevatorCabin"), TEXT("mProducingTimer"), TEXT("mPopulatedInitialInventory"),
+			TEXT("mTimeSinceLastLoadTransferUpdate"), TEXT("mTimeSinceLastUnloadTransferUpdate"),
+			// Follows the swatch in the customization data, compared above, and only once that data is set
+			TEXT("mColorSlot") };
 		TArray<FString> Out;
 		const FBox Box = FBox::BuildAABB(S.Center, FVector(S.HalfSize + 5000.0, S.HalfSize + 5000.0, 8000.0));
 		const AFGBuildableSubsystem* Buildables = AFGBuildableSubsystem::Get(R.GetWorld());
@@ -6445,7 +6467,7 @@ namespace
 	}
 
 	// Build, write down, dismantle, wait until all is gone, undo, compare
-	void AddUndoScene(FRun& R, TFunction<void(FRun&, FScene&, FCopyState&)> Build, const TCHAR* Button = TEXT("YesButton"), const TCHAR* Label = TEXT("Refund to crate"),
+	FSceneRef AddUndoScene(FRun& R, TFunction<void(FRun&, FScene&, FCopyState&)> Build, const TCHAR* Button = TEXT("YesButton"), const TCHAR* Label = TEXT("Refund to crate"),
 		TFunction<void(FRun&, const FSceneRef&, const FUndoRef&)> Between = nullptr)
 	{
 		FSceneRef S = MakeShared<FScene>();
@@ -6483,6 +6505,148 @@ namespace
 		R.Steps.Add([S](FRun& Self)
 		{
 			Self.Check(S->Message.Contains(TEXT("Nothing to undo")), FString::Printf(TEXT("a second undo: '%s'"), *S->Message));
+			return EStep::Next;
+		});
+		return S;
+	}
+
+	double FluidIn(const AFGBuildable* Actor)
+	{
+		const FStructProperty* Fluid = FindFProperty<FStructProperty>(Actor->GetClass(), TEXT("mFluidBox"));
+		return Fluid ? Fluid->ContainerPtrToValuePtr<FFluidBox>(Actor)->Content : 0.0;
+	}
+
+	// The extractor that came back works: what it digs or pumps reaches the container or tank it is joined to
+	void AddUndoWorks(FRun& R, const FSceneRef& S)
+	{
+		struct FBefore { double Since = 0.0; double Amount = 0.0; };
+		const auto Amount = [S](const FRun& Self)
+		{
+			double Sum = 0.0;
+			for (TActorIterator<AFGBuildable> It(Self.GetWorld()); It; ++It)
+			{
+				if (!It->GetIsDismantled() && S->Area.Contains(It->GetActorLocation()))
+				{
+					Sum += It->IsA<AFGBuildableStorage>() ? StorageItems(*It) : It->IsA<AFGBuildablePipeReservoir>() ? FluidIn(*It) : 0.0;
+				}
+			}
+			return Sum;
+		};
+		R.Steps.Add([Amount, Before = MakeShared<FBefore>()](FRun& Self)
+		{
+			AFGGameState* State = Self.GetWorld()->GetGameState<AFGGameState>();
+			if (Before->Since == 0.0)
+			{
+				Before->Since = Self.Now();
+				Before->Amount = Amount(Self);
+				State->SetCheatNoPower(true);
+			}
+			const double Now = Amount(Self);
+			if (Now <= Before->Amount && Self.Now() - Before->Since < 45.0)
+			{
+				return EStep::Wait;
+			}
+			State->SetCheatNoPower(false);
+			Self.Check(Now > Before->Amount, FString::Printf(TEXT("the extractor works: %.2f before, %.2f after %.0f s with No Power"), Before->Amount, Now, Self.Now() - Before->Since));
+			return EStep::Next;
+		});
+	}
+
+	// Two games: a player undoes only a dismantle of their own. The other player, tool in hand, asks first and gets nothing
+	void AddUndoMp(FRun& R)
+	{
+		FSceneRef S = MakeShared<FScene>();
+		FDismantleRef D = MakeShared<FDismantleState>();
+		FUndoRef U = MakeShared<FUndoState>();
+		R.StepTimeoutSec = 60.0;
+		AddDismantleScene(R, S, D);
+		R.Steps.Add(WaitSeconds(4.0));
+		AddHost(R, [S, U](FRun& Self) { U->Before = WorldText(Self, *S); return EStep::Next; });
+		AddDismantle(R, S, TEXT("YesButton"), TEXT("Refund to crate"));
+		AddCheckGone(R, S, D);
+		AddHost(R, [S, U](FRun& Self)
+		{
+			U->Gone = WorldText(Self, *S);
+			const APlayerController* Other = Self.bPeerActs ? Self.GetLocalPlayer() : Self.Peer.Get();
+			AFGCharacterPlayer* Character = Other ? Cast<AFGCharacterPlayer>(Other->GetPawn()) : nullptr;
+			if (!Character)
+			{
+				Self.Check(Self.bDedicated, TEXT("no other player: a dedicated server"));
+				return EStep::Next;
+			}
+			UFGInventoryComponentEquipment* Arms = Character->GetEquipmentSlot(EEquipmentSlot::ES_ARMS);
+			int32 Free = INDEX_NONE;
+			for (int32 Index = 0; Index < Arms->GetSizeLinear() && Free == INDEX_NONE; ++Index)
+			{
+				Free = Arms->IsSomethingOnIndex(Index) || Index == Arms->GetActiveIndex() ? INDEX_NONE : Index;
+			}
+			Self.Check(Free != INDEX_NONE && Arms->AddStackToIndex(Free, FInventoryStack(1, LoadClass<UFGItemDescriptor>(nullptr, ToolItem))) == 1, TEXT("a tool for the other player"));
+			Arms->SetActiveIndex(Free);
+			return EStep::Next;
+		});
+		constexpr int32 Request = 501;
+		TSharedRef<int32> Code = MakeShared<int32>(-1);
+		Mark(R, ActSide(R) == ESide::Client ? ESide::Host : ESide::Client);
+		R.Steps.Add(WaitSeconds(3.0));
+		R.Steps.Add([Code](FRun& Self)
+		{
+			if (UAreaActionsRCO* Rco = Self.bDedicated ? nullptr : UAreaActionsRCO::Of(Self.GetLocalPlayer()))
+			{
+				Rco->OnResult.AddLambda([Weak = TWeakPtr<int32>(Code)](int32 Id, const FAreaActionsResult& Result)
+				{
+					if (const TSharedPtr<int32> Out = Weak.Pin(); Out && Id == Request)
+					{
+						*Out = static_cast<int32>(Result.Code);
+					}
+				});
+				Rco->ServerUndoDismantle(Request);
+			}
+			return EStep::Next;
+		});
+		R.Steps.Add([Code](FRun& Self)
+		{
+			if (Self.bDedicated)
+			{
+				return EStep::Next;
+			}
+			if (*Code < 0)
+			{
+				return EStep::Wait;
+			}
+			Self.Check(*Code == static_cast<int32>(EAreaActionsResultCode::NothingToUndo), FString::Printf(TEXT("the other player's undo: code %d (NothingToUndo %d)"), *Code,
+				static_cast<int32>(EAreaActionsResultCode::NothingToUndo)));
+			return EStep::Next;
+		});
+		AddHost(R, [S, U](FRun& Self)
+		{
+			CheckSameWorld(Self, U->Gone, WorldText(Self, *S), TEXT("asked by the other player"));
+			return EStep::Next;
+		});
+		AddUndo(R, S);
+		R.Steps.Add(WaitSeconds(4.0));
+		AddHost(R, [S, U](FRun& Self)
+		{
+			CheckSameWorld(Self, U->Before, WorldText(Self, *S), TEXT("undone"));
+			return EStep::Next;
+		});
+		AddChecks(R, [S, D](FRun& Self)
+		{
+			int32 Back = 0, Want = 0;
+			for (const FPiece& Piece : D->Pieces.Pattern)
+			{
+				// A wire has no place of its own
+				if (!Piece.Class->IsChildOf<AFGBuildableWire>())
+				{
+					++Want;
+					Back += (Piece.bLightweight ? FindLightweight(Self.GetWorld(), Piece.Class, Piece.Transform.GetLocation()) != nullptr
+						: FindActor(Self.GetWorld(), Piece.Class, Piece.Transform.GetLocation(), 1.0) != nullptr) ? 1 : 0;
+				}
+			}
+			Self.Check(Want > 5 && Back == Want, FString::Printf(TEXT("this game sees %d of %d buildings back"), Back, Want));
+			if (Self.Acts())
+			{
+				Self.Check(FirstNumber(S->Message) == D->Buildings && S->Message.Contains(TEXT(" back. ")), FString::Printf(TEXT("all %d are back: '%s'"), D->Buildings, *S->Message));
+			}
 			return EStep::Next;
 		});
 	}
@@ -6630,6 +6794,52 @@ namespace
 		}
 	}
 
+	void MoveArea(FScene& S, const FVector& To, double HalfSize)
+	{
+		S.HalfSize = HalfSize;
+		S.Center = To;
+		S.Area.MinZ = To.Z - 4000.0;
+		S.Area.MaxZ = To.Z + 6000.0;
+		S.Area.Polygon.Reset();
+		S.Corners.Reset();
+		for (const FVector2D Sign : { FVector2D(-1, -1), FVector2D(1, -1), FVector2D(1, 1), FVector2D(-1, 1) })
+		{
+			S.Corners.Add(To + FVector(Sign * HalfSize, 0));
+			S.Area.Polygon.Add(FVector2D(S.Corners.Last()));
+		}
+	}
+
+	// A water extractor in the nearest water, joined to a tank
+	void BuildUndoWater(FRun& R, FScene& S, FCopyState& C)
+	{
+		AFGWaterVolume* Water = nullptr;
+		FVector At = FVector::ZeroVector;
+		for (TActorIterator<AFGWaterVolume> It(R.GetWorld()); It; ++It)
+		{
+			const FBox Bounds = It->GetComponentsBoundingBox(true);
+			const FVector Top(Bounds.GetCenter().X, Bounds.GetCenter().Y, Bounds.Max.Z);
+			if (It->CanPlaceResourceExtractor() && Bounds.IsValid && (!Water || FVector::Dist(Top, S.Center) < FVector::Dist(At, S.Center)))
+			{
+				Water = *It;
+				At = Top;
+			}
+		}
+		R.Check(Water != nullptr, FString::Printf(TEXT("water: %s at %s"), *GetNameSafe(Water), *At.ToCompactString()));
+		if (!Water)
+		{
+			return;
+		}
+		MoveArea(S, At, 6000.0);
+		C.Base = At;
+		AFGBuildable* Pump = AddActor(R, S, C, TEXT("Build_WaterPump"), TEXT("Recipe_WaterPump"), FTransform(At), [Water](AFGBuildable* Actor)
+		{
+			Cast<AFGBuildableResourceExtractorBase>(Actor)->SetExtractableResource(Water);
+		});
+		AFGBuildable* Tank = AddActor(R, S, C, TEXT("Build_PipeStorageTank"), TEXT("Recipe_PipeStorageTank"), FTransform(At + FVector(0, 3500, 50)));
+		AddJoinedPipe(R, S, C, TEXT("Build_Pipeline"), TEXT("Recipe_Pipeline"), PipePort(Pump), PipePort(Tank));
+		AddControlStorages(R, S);
+	}
+
 	// The HUB and the Space Elevator, and a Miner on its node with a belt to a container
 	void BuildUndoSpecial(FRun& R, FScene& S, FCopyState& C)
 	{
@@ -6648,18 +6858,7 @@ namespace
 			return;
 		}
 		// The area goes to the node, with room for the HUB and the elevator beside it
-		const FVector Move = Node->GetActorLocation() - S.Center;
-		S.HalfSize = 9000.0;
-		S.Center = Node->GetActorLocation();
-		S.Area.MinZ = S.Center.Z - 4000.0;
-		S.Area.MaxZ = S.Center.Z + 6000.0;
-		S.Area.Polygon.Reset();
-		S.Corners.Reset();
-		for (const FVector2D Sign : { FVector2D(-1, -1), FVector2D(1, -1), FVector2D(1, 1), FVector2D(-1, 1) })
-		{
-			S.Corners.Add(S.Center + FVector(Sign * S.HalfSize, 0));
-			S.Area.Polygon.Add(FVector2D(S.Corners.Last()));
-		}
+		MoveArea(S, Node->GetActorLocation(), 9000.0);
 		C.Base = Node->GetActorLocation();
 		AFGBuildable* Miner = AddActor(R, S, C, TEXT("Build_MinerMk1"), TEXT("Recipe_MinerMk1"), FTransform(C.Base), [Node](AFGBuildable* Actor)
 		{
@@ -6760,24 +6959,33 @@ namespace
 		AddUndoScene(R, BuildUndoBasic, TEXT("YesButton"), TEXT("Refund to crate"), [](FRun& Then, const FSceneRef& S, const FUndoRef& U)
 		{
 			TSharedRef<FInventoryStack> Aside = MakeShared<FInventoryStack>();
-			Then.Steps.Add([S, U, Aside](FRun& Self)
+			// The player's own of the same item, else nothing would be missing
+			TSharedRef<int32> Own = MakeShared<int32>(0);
+			Then.Steps.Add([S, U, Aside, Own](FRun& Self)
 			{
 				const TArray<AFGCrate*> Crates = NewCrates(Self, *S);
 				if (Self.Check(!Crates.IsEmpty() && Crates[0]->GetInventory()->GetStackFromIndex(0, *Aside) && Aside->HasItems(), TEXT("a stack taken out of the refund's crate")))
 				{
 					Crates[0]->GetInventory()->RemoveAllFromIndex(0);
+					UFGInventoryComponent* Inventory = Cast<AFGCharacterPlayer>(Self.GetPlayer()->GetPawn())->GetInventory();
+					*Own = Inventory->GetNumItems(Aside->Item.GetItemClass());
+					Inventory->Remove(Aside->Item.GetItemClass(), *Own);
 				}
 				U->Gone = WorldText(Self, *S);
 				return EStep::Next;
 			});
 			AddUndo(Then, S);
-			Then.Steps.Add([S, U, Aside](FRun& Self)
+			Then.Steps.Add([S, U, Aside, Own](FRun& Self)
 			{
 				const FString Want = FString::Printf(TEXT(": %d %s"), Aside->NumItems, *UFGItemDescriptor::GetItemName(Aside->Item.GetItemClass()).ToString());
 				Self.Check(S->Message.Contains(TEXT("Items are missing")) && S->Message.Contains(Want), FString::Printf(TEXT("'%s' has '%s'"), *S->Message, *Want));
 				CheckSameWorld(Self, U->Gone, WorldText(Self, *S), TEXT("refused"));
 				AFGCharacterPlayer* Character = Cast<AFGCharacterPlayer>(Self.GetPlayer()->GetPawn());
 				Self.Check(Character->GetInventory()->AddStack(*Aside, true) == Aside->NumItems, TEXT("the stack in the player's inventory"));
+				if (*Own > 0)
+				{
+					Self.Check(Character->GetInventory()->AddStack(FInventoryStack(*Own, Aside->Item.GetItemClass()), true) == *Own, TEXT("the player's own items back"));
+				}
 				return EStep::Next;
 			});
 		});
@@ -10385,14 +10593,23 @@ namespace
 		}
 		if (R.Scenario.StartsWith(TEXT("Undo")))
 		{
+			if (R.bMp)
+			{
+				AddUndoMp(R);
+				return true;
+			}
 			static const TMap<FString, TFunction<void(FRun&, FScene&, FCopyState&)>> Scenes = {
 				{ TEXT("UndoDismantle"), BuildUndoBasic }, { TEXT("UndoDismantleConnections"), BuildBelts }, { TEXT("UndoDismantlePipes"), BuildPipes }, { TEXT("UndoDismantlePower"), BuildPower },
 				{ TEXT("UndoDismantleContents"), BuildUndoContents }, { TEXT("UndoDismantleRail"), BuildRail }, { TEXT("UndoDismantleSupports"), BuildSupports },
-				{ TEXT("UndoDismantleHypertubes"), BuildHypertubes }, { TEXT("UndoDismantleSpecial"), BuildUndoSpecial }, { TEXT("UndoDismantleSettings"), BuildUndoSettings },
+				{ TEXT("UndoDismantleHypertubes"), BuildHypertubes }, { TEXT("UndoDismantleSpecial"), BuildUndoSpecial }, { TEXT("UndoDismantleWater"), BuildUndoWater }, { TEXT("UndoDismantleSettings"), BuildUndoSettings },
 				{ TEXT("UndoDismantleLinked"), BuildUndoLinked } };
 			if (const TFunction<void(FRun&, FScene&, FCopyState&)>* Build = Scenes.Find(R.Scenario))
 			{
-				AddUndoScene(R, *Build);
+				const FSceneRef S = AddUndoScene(R, *Build);
+				if (R.Scenario == TEXT("UndoDismantleSpecial") || R.Scenario == TEXT("UndoDismantleWater"))
+				{
+					AddUndoWorks(R, S);
+				}
 				return true;
 			}
 			if (R.Scenario == TEXT("UndoDismantleNoRefund") || R.Scenario == TEXT("UndoDismantleCostOnly"))
