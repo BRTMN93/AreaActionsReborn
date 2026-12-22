@@ -200,10 +200,14 @@ namespace AreaActionsBuildings
 				// The game stops on a connection that is taken
 				if (A && B && !A->GetConnection() && !B->GetConnection())
 				{
+					// A belt's own ends have no direction before its BeginPlay, and the game refuses to connect one without
+					if (A->GetDirection() == EFactoryConnectionDirection::FCD_ANY)
+					{
+						A->SetDirection(B->GetCompatibleSnapDirection());
+					}
 					A->SetConnection(B);
-					return true;
 				}
-				return A && A->GetConnection() == B;
+				return A && B && A->GetConnection() == B;
 			}
 			if (Kind == ELink::Pipe)
 			{
@@ -232,7 +236,9 @@ namespace AreaActionsBuildings
 				UFGTrainPlatformConnection* B = Cast<UFGTrainPlatformConnection>(Other);
 				if (A && B && !A->GetConnectedTo() && !B->GetConnectedTo())
 				{
+					// Unlike the other kinds this sets one side only
 					A->AttachToConnection(B);
+					B->AttachToConnection(A);
 				}
 				return A && A->GetConnectedTo() == B;
 			}
@@ -635,12 +641,11 @@ namespace AreaActionsBuildings
 				UE_LOG(LogAreaActionsCpp, Warning, TEXT("%s: %s not joined to %s of %s"), *Actor->GetName(), *Link.Own.ToString(), *Link.OtherName.ToString(), *GetNameSafe(End.Other));
 			}
 		};
-		// Connections a Blueprint adds exist only after the construction, and a belt loses links made before it; then the finish is done in
-		// its two halves, with the links between
+		// Connections a Blueprint adds exist only after the construction; then the finish is done in its two halves, with the links between
 		const bool bNative = !Before.ContainsByPredicate([Actor](const FEnd& End)
 		{
 			const ELink Kind = End.Link->Kind;
-			return Kind == ELink::Belt || ((Kind == ELink::Pipe || Kind == ELink::Track || Kind == ELink::Platform || Kind == ELink::Hole) && !FindNamed<UFGConnectionComponent>(Actor, End.Link->Own));
+			return (Kind == ELink::Belt || Kind == ELink::Pipe || Kind == ELink::Track || Kind == ELink::Platform || Kind == ELink::Hole) && !FindNamed<UFGConnectionComponent>(Actor, End.Link->Own);
 		});
 		if (bNative)
 		{

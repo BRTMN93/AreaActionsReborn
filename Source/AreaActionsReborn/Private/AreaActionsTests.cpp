@@ -139,6 +139,8 @@
 namespace
 {
 	enum class EStep : uint8 { Next, Wait };
+	// AA-132: every game a test opens plays in one session, one group in the load menu
+	const TCHAR* const TestSessionOption = TEXT("?sessionName=Testy AreaActionsReborn");
 	// Two game instances: who runs a step
 	enum class ESide : uint8 { Each, Host, Client };
 
@@ -2803,6 +2805,8 @@ namespace
 		bool bIgnored = false;
 		float BeamLength = -1.0f;
 		TSubclassOf<UFGRecipe> BuiltWith;
+		// How many times its recipe the build gun charges for its length
+		int32 Times = 1;
 		// The classes by path: a load replaces the world, the pointers above may not survive it
 		FString ClassPath, RecipePath;
 
@@ -2905,8 +2909,33 @@ namespace
 		}
 	}
 
-	AFGBuildable* AddActor(FRun& R, FScene& S, FCopyState& C, const TCHAR* ClassName, const TCHAR* RecipeName, const FTransform& Transform, TFunction<void(AFGBuildable*)> Before = nullptr,
-		TFunction<void(AFGBuildable*)> Constructed = nullptr)
+	// The build gun's price by length: the recipe once per segment of the class's mesh, rounded, once at least (the holograms'
+	// GetBaseCostMultiplier: this same function on the same length)
+	int32 PriceTimes(const AFGBuildable* Actor)
+	{
+		if (const AFGBuildableConveyorBelt* Belt = Cast<AFGBuildableConveyorBelt>(Actor))
+		{
+			return AFGBuildable::GetCostMultiplierForLength(Belt->GetLength(), Belt->GetMeshLength());
+		}
+		if (const AFGBuildableConveyorLift* Lift = Cast<AFGBuildableConveyorLift>(Actor))
+		{
+			const FStructProperty* Top = FindFProperty<FStructProperty>(Lift->GetClass(), TEXT("mTopTransform"));
+			return AFGBuildable::GetCostMultiplierForLength(FMath::Abs(Top->ContainerPtrToValuePtr<FTransform>(Lift)->GetTranslation().Z), Lift->GetMeshHeight());
+		}
+		if (const AFGBuildablePipeBase* Pipe = Cast<AFGBuildablePipeBase>(Actor))
+		{
+			// The pipe hologram's segment is two meshes long (PIPE_COST_LENGTH_MULTIPLIER)
+			return AFGBuildable::GetCostMultiplierForLength(Pipe->GetLength(), 2.0f * Pipe->GetMeshLength());
+		}
+		if (const AFGBuildableWire* Wire = Cast<AFGBuildableWire>(Actor))
+		{
+			const FFloatProperty* PerCost = FindFProperty<FFloatProperty>(Wire->GetClass(), TEXT("mLengthPerCost"));
+			return AFGBuildable::GetCostMultiplierForLength(Wire->GetLength(), PerCost->GetPropertyValue_InContainer(Wire));
+		}
+		return 1;
+	}
+
+	AFGBuildable* AddActor(FRun& R, FScene& S, FCopyState& C, const TCHAR* ClassName, const TCHAR* RecipeName, const FTransform& Transform, TFunction<void(AFGBuildable*)> Before = nullptr)
 	{
 		UClass* Class = GameClass(ClassName);
 		AFGBuildableSubsystem* Buildables = AFGBuildableSubsystem::Get(R.GetWorld());
@@ -2932,20 +2961,10 @@ namespace
 		{
 			Before(Actor);
 		}
-		if (Constructed)
-		{
-			// Between the construction and BeginPlay, where the build gun sets the connections
-			Actor->ExecuteConstruction(Transform, nullptr, nullptr, false);
-			Constructed(Actor);
-			Actor->PostActorConstruction();
-			Actor->GetWorld()->OnActorFinishedSpawning(Actor);
-		}
-		else
-		{
-			Actor->FinishSpawning(Transform);
-		}
+		Actor->FinishSpawning(Transform);
 		S.Inside.Add(Actor);
 		C.Pattern.Add(MakePiece(Class, Transform, false, -1.0f, With));
+		C.Pattern.Last().Times = PriceTimes(Actor);
 		return Actor;
 	}
 
@@ -3174,16 +3193,12 @@ namespace
 		AreaActionsBuildings::FItemCounts Cost;
 		for (const FPiece& Piece : C.Pattern)
 		{
-			if (Piece.bIgnored || !Piece.BuiltWith)
+			// A wire is left out of the checks by place (it has none of its own), not out of the cost
+			if ((Piece.bIgnored && !Piece.Class->IsChildOf<AFGBuildableWire>()) || !Piece.BuiltWith)
 			{
 				continue;
 			}
-			int32 Times = 1;
-			// The build gun's price of a belt: the recipe once per started 2 m
-			if (const AFGBuildable* Belt = Piece.Class->IsChildOf<AFGBuildableConveyorBelt>() ? FindActor(R.GetWorld(), Piece.Class, Piece.Transform.GetLocation(), 1.0) : nullptr)
-			{
-				Times = FMath::CeilToInt32((Cast<AFGBuildableConveyorBelt>(Belt)->GetLength() - 1.0f) / 200.0f);
-			}
+			int32 Times = Piece.Times;
 			if (Piece.BeamLength > 0.0f)
 			{
 				Times = FMath::Max(1, Piece.Class->GetDefaultObject<AFGBuildableBeam>()->GetDismantleReturnsMultiplierForBeam(Piece.BeamLength));
@@ -3994,9 +4009,10 @@ namespace
 		AFGBuildable* Made = AddActor(R, S, C, TEXT("Build_ConveyorBeltMk1"), TEXT("Recipe_ConveyorBeltMk1"), FTransform(Start), [&](AFGBuildable* Actor)
 		{
 			SetCourse(Actor, Start, From->GetConnectorNormal(), End, To ? -To->GetConnectorNormal() : FVector(End - Start));
-		}, [&](AFGBuildable* Actor)
-		{
+			// Before its BeginPlay a belt's ends have no direction yet, and the game connects none without
 			AFGBuildableConveyorBelt* Belt = Cast<AFGBuildableConveyorBelt>(Actor);
+			Belt->GetConnection0()->SetDirection(EFactoryConnectionDirection::FCD_INPUT);
+			Belt->GetConnection1()->SetDirection(EFactoryConnectionDirection::FCD_OUTPUT);
 			Belt->GetConnection0()->SetConnection(From);
 			if (To)
 			{
@@ -4046,7 +4062,13 @@ namespace
 			return nullptr;
 		}
 		AFGBuildableWire* Wire = Cast<AFGBuildableWire>(AddActor(R, S, C, TEXT("Build_PowerLine"), TEXT("Recipe_PowerLine"), FTransform(A->GetComponentLocation())));
-		R.Check(Wire && Wire->Connect(A, B), TEXT("pattern wire"));
+		const bool bJoined = Wire && Wire->Connect(A, B);
+		R.Check(bJoined, TEXT("pattern wire"));
+		if (bJoined)
+		{
+			C.Pattern.Last().Times = PriceTimes(Wire);
+			UE_LOG(LogAreaActionsCpp, Display, TEXT("AATEST wire of %.0f cm: %d times its recipe"), Wire->GetLength(), C.Pattern.Last().Times);
+		}
 		return Wire;
 	}
 
@@ -4190,6 +4212,23 @@ namespace
 		AFGBuildable* To = AddActor(R, S, C, TEXT("Build_StorageContainerMk1"), TEXT("Recipe_StorageContainerMk1"), FTransform(C.Base + FVector(1800, 1200, 50)));
 		if (R.bClient)
 		{
+			// The host's belts and lift, as they came to this game: their places follow from ports this side does not join
+			AddActor(R, S, C, TEXT("Build_StorageContainerMk1"), TEXT("Recipe_StorageContainerMk1"), FTransform(C.Base + FVector(3300, 0, 50)));
+			int32 Found = 0;
+			for (TActorIterator<AFGBuildableConveyorBase> It(R.GetWorld()); It; ++It)
+			{
+				const FVector At = It->GetActorLocation();
+				if (FVector::Dist2D(At, C.Base) > 5000.0 || C.Pattern.ContainsByPredicate([&](const FPiece& Each) { return Each.Class == It->GetClass() && Each.Transform.GetLocation().Equals(At, 5.0); }))
+				{
+					continue;
+				}
+				C.Pattern.Add(MakePiece(It->GetClass(), It->GetActorTransform(), false, -1.0f, It->GetBuiltWithRecipe()));
+				C.Pattern.Last().bIgnored = It->GetConnection1()->GetConnectorLocation().X > C.Base.X + 4000.0;
+				S.Inside.Add(*It);
+				++Found;
+			}
+			// Three belts and the lift
+			R.Missing += FMath::Max(0, 4 - Found);
 			return;
 		}
 		UFGFactoryConnectionComponent* Out = BeltPort(From, EFactoryConnectionDirection::FCD_OUTPUT);
@@ -4384,6 +4423,115 @@ namespace
 		});
 	}
 
+	// AA-087 (4): what joins buildings is paid by its length. One item of each kind short: nothing is built or taken and the result names
+	// one of each; then exactly the cost: all of it is taken
+	void AddConnectionsCost(FRun& R, TFunction<void(FRun&, FScene&, FCopyState&)> Build, const TCHAR* Want)
+	{
+		FSceneRef S = MakeShared<FScene>();
+		FCopyRef C = MakeShared<FCopyState>();
+		R.StepTimeoutSec = 60.0;
+		AddCopyScene(R, S, C, Build);
+		R.Steps.Add([C](FRun& Self)
+		{
+			for (const FPiece& Piece : C->Pattern)
+			{
+				if (AreaActionsBuildings::IsConnector(Piece.Class))
+				{
+					Self.Step(FString::Printf(TEXT("%s: %d times its recipe"), *Piece.Class->GetName(), Piece.Times));
+				}
+			}
+			SetCostSources(Self, *C, CostAllButOne, CostNone, CostAll, CostNone);
+			return EStep::Next;
+		});
+		AddCopy(R, S, C, FVector(90, 0, 0), 0.0, true);
+		R.Steps.Add([S, C](FRun& Self)
+		{
+			Self.Check(S->Message.StartsWith(TEXT("Missing: ")), FString::Printf(TEXT("result '%s' lists what is missing"), *S->Message));
+			for (const TPair<TSubclassOf<UFGItemDescriptor>, int32>& Entry : C->Cost)
+			{
+				const FString One = FString::Printf(TEXT("1 %s"), *UFGItemDescriptor::GetItemName(Entry.Key).ToString());
+				Self.Check(S->Message.Contains(TEXT(" ") + One), FString::Printf(TEXT("missing has '%s'"), *One));
+			}
+			CheckSources(Self, *C, CostNone, CostNone, CostNone, TEXT("nothing taken"));
+			CheckNothingBuilt(Self, *C, TEXT("nothing built"));
+			SetCostSources(Self, *C, CostAll, CostNone, CostAll, CostNone);
+			return EStep::Next;
+		});
+		AddCopy(R, S, C, FVector(90, 0, 0), 0.0, true);
+		AddCheckMessage(R, S, Want);
+		R.Steps.Add([C](FRun& Self) { CheckSources(Self, *C, CostAll, CostNone, CostNone, TEXT("paid")); return EStep::Next; });
+	}
+
+	// The joints between the copies are there after a save and a load, and the belts carry
+	void AddConnectionsSaveLoad(FRun& R, TFunction<void(FRun&, FScene&, FCopyState&)> Build, int32 Joints, bool bBelts)
+	{
+		FSceneRef S = MakeShared<FScene>();
+		FCopyRef C = MakeShared<FCopyState>();
+		R.StepTimeoutSec = 60.0;
+		AddCopyScene(R, S, C, Build);
+		AddCopy(R, S, C, FVector(90, 0, 0), 90.0, false);
+		const FString Save = TEXT("AATest_") + R.Scenario;
+		AddSaveAndLoad(R, Save);
+		R.Steps.Add(WaitSeconds(2.0));
+		R.Steps.Add([C, Joints](FRun& Self) { CheckJoints(Self, *C, Joints, TEXT("loaded")); return EStep::Next; });
+		if (bBelts)
+		{
+			AddBeltRuns(R, C);
+		}
+		AddDeleteSave(R, Save);
+	}
+
+	// Two containers in line and the belt between them, nothing else
+	void BuildBeltUnit(FRun& R, FScene& S, FCopyState& C)
+	{
+		C.Base = Ground(R, S.Center);
+		AFGBuildable* One = AddActor(R, S, C, TEXT("Build_StorageContainerMk1"), TEXT("Recipe_StorageContainerMk1"), FTransform(C.Base + FVector(0, -1000, 50)));
+		AFGBuildable* Two = AddActor(R, S, C, TEXT("Build_StorageContainerMk1"), TEXT("Recipe_StorageContainerMk1"), FTransform(C.Base + FVector(0, 1000, 50)));
+		UFGFactoryConnectionComponent* Out = One ? BeltPort(One, EFactoryConnectionDirection::FCD_OUTPUT) : nullptr;
+		const bool bForward = Out && Out->GetConnectorNormal().Y > 0.0;
+		if (One && Two)
+		{
+			AddJoinedBelt(R, S, C, BeltPort(bForward ? One : Two, EFactoryConnectionDirection::FCD_OUTPUT), BeltPort(bForward ? Two : One, EFactoryConnectionDirection::FCD_INPUT));
+		}
+		AddControlStorages(R, S);
+	}
+
+	// AA-087 (5): W5 on a Fill of some 5,000 buildings, a third of them belts, every belt joined at both ends to its own cell's containers
+	void AddFillLargeBelts(FRun& R)
+	{
+		FSceneRef S = MakeShared<FScene>();
+		FCopyRef C = MakeShared<FCopyState>();
+		AddCopyScene(R, S, C, BuildBeltUnit);
+		R.Steps.Add([](FRun& Self)
+		{
+			Self.MaxFrameMs = 0.0;
+			Self.MaxModMs = 0.0;
+			Self.bMeasureFrames = true;
+			Self.StepTimeoutSec = 300.0;
+			return EStep::Next;
+		});
+		AddOpenAction(R, TEXT("Fill"));
+		AddFillWindow(R, FVector(1, 1, 0), FIntVector(56, 30, 1), FVector2D(0, 0), false);
+		AddResultWindow(R, S);
+		AddCheckMessage(R, S, TEXT("Filled with 5,037 buildings."));
+		R.Steps.Add(StopMeasuring());
+		R.Steps.Add([](FRun& Self)
+		{
+			Self.Check(Self.MaxModMs <= 200.0, FString::Printf(TEXT("longest frame of the mod's part during the job: %.1f ms (W5: 200); whole game frame %.1f ms (information)"), Self.MaxModMs, Self.MaxFrameMs));
+			int32 Belts = 0, Joined = 0;
+			for (TActorIterator<AFGBuildableConveyorBelt> It(Self.GetWorld()); It; ++It)
+			{
+				const UFGFactoryConnectionComponent* From = It->GetConnection0()->GetConnection();
+				const UFGFactoryConnectionComponent* To = It->GetConnection1()->GetConnection();
+				++Belts;
+				Joined += From && To && From->GetOwner() != To->GetOwner() && FVector::Dist(From->GetConnectorLocation(), It->GetConnection0()->GetConnectorLocation()) <= 1.0
+					&& FVector::Dist(To->GetConnectorLocation(), It->GetConnection1()->GetConnectorLocation()) <= 1.0 ? 1 : 0;
+			}
+			Self.Check(Belts == 1680 && Joined == Belts, FString::Printf(TEXT("belts %d (want 1680), joined at both ends %d"), Belts, Joined));
+			return EStep::Next;
+		});
+	}
+
 	// Conveyor poles, pipe and hypertube supports of set heights and tilt
 	void BuildSupports(FRun& R, FScene& S, FCopyState& C)
 	{
@@ -4541,19 +4689,24 @@ namespace
 			TInlineComponentArray<UFGTrainPlatformConnection*> FreightEnds(Freight);
 			for (UFGTrainPlatformConnection* Each : FreightEnds)
 			{
-				if (FVector::Dist(Each->GetComponentLocation(), Ends[1 - Out]->GetComponentLocation()) < 100.0 && !Ends[1 - Out]->GetConnectedTo())
+				if (FVector::Dist(Each->GetComponentLocation(), Ends[1 - Out]->GetComponentLocation()) < 100.0)
 				{
-					Ends[1 - Out]->AttachToConnection(Each);
-				}
-			}
-			for (const int32 A : { 0, 1 })
-			{
-				for (const int32 B : { 0, 1 })
-				{
-					if (FVector::Dist(FreightTrack->GetConnection(A)->GetConnectorLocation(), StationTrack->GetConnection(B)->GetConnectorLocation()) < 50.0
-						&& !FreightTrack->GetConnection(A)->GetConnections().Contains(StationTrack->GetConnection(B)))
+					// The game joins the platforms by itself here, not their rails. Each call sets its own side only
+					if (!Ends[1 - Out]->GetConnectedTo())
 					{
-						FreightTrack->GetConnection(A)->AddConnection(StationTrack->GetConnection(B));
+						Ends[1 - Out]->AttachToConnection(Each);
+					}
+					if (!Each->GetConnectedTo())
+					{
+						Each->AttachToConnection(Ends[1 - Out]);
+					}
+					UFGRailroadTrackConnectionComponent* A = Ends[1 - Out]->GetRailroadConnectionReference();
+					UFGRailroadTrackConnectionComponent* B = Each->GetRailroadConnectionReference();
+					R.Step(FString::Printf(TEXT("rails: the station's %s at %s, the platform's %s at %s"), *GetNameSafe(A), A ? *A->GetConnectorLocation().ToCompactString() : TEXT("-"),
+						*GetNameSafe(B), B ? *B->GetConnectorLocation().ToCompactString() : TEXT("-")));
+					if (A && B && !A->GetConnections().Contains(B))
+					{
+						A->AddConnection(B);
 					}
 				}
 			}
@@ -9567,6 +9720,23 @@ namespace
 			AddCopyBelts(R, R.Scenario == TEXT("CopyBelts") ? 0.0 : 90.0);
 			return true;
 		}
+		if (R.Scenario == TEXT("CopyConnectionsCost") || R.Scenario == TEXT("CopyPipesCost") || R.Scenario == TEXT("CopyPowerCost"))
+		{
+			const bool bBelts = R.Scenario == TEXT("CopyConnectionsCost"), bPipes = R.Scenario == TEXT("CopyPipesCost");
+			AddConnectionsCost(R, bBelts ? BuildBelts : bPipes ? BuildPipes : BuildPower, bBelts ? TEXT("Copied 16 buildings.") : bPipes ? TEXT("Copied 14 buildings.") : TEXT("Copied 5 buildings."));
+			return true;
+		}
+		if (R.Scenario == TEXT("CopyConnectionsSaveLoad") || R.Scenario == TEXT("CopyPipesSaveLoad") || R.Scenario == TEXT("CopyPowerSaveLoad"))
+		{
+			const bool bBelts = R.Scenario == TEXT("CopyConnectionsSaveLoad");
+			AddConnectionsSaveLoad(R, bBelts ? BuildBelts : R.Scenario == TEXT("CopyPipesSaveLoad") ? BuildPipes : BuildPower, bBelts ? 4 : 2, bBelts);
+			return true;
+		}
+		if (R.Scenario == TEXT("FillLargeBelts"))
+		{
+			AddFillLargeBelts(R);
+			return true;
+		}
 		if (R.Scenario == TEXT("CopyPipes"))
 		{
 			AddCopyPipes(R);
@@ -9868,7 +10038,7 @@ namespace
 					{
 						UE_LOG(LogAreaActionsCpp, Display, TEXT("AATEST series: in the menu %s after %.1f s, a new game for %s"), *Menu->GetMapName(), FPlatformTime::Seconds() - Since,
 							*Series[SeriesIndex]);
-						UGameplayStatics::OpenLevel(Menu, FName(TEXT("/Game/FactoryGame/Map/GameLevel01/Persistent_Level")), true, TEXT("skipOnboarding?listen"));
+						UGameplayStatics::OpenLevel(Menu, FName(TEXT("/Game/FactoryGame/Map/GameLevel01/Persistent_Level")), true, FString(TEXT("skipOnboarding?listen")) + TestSessionOption);
 						return false;
 					}
 				}
@@ -10038,7 +10208,7 @@ namespace
 					}
 					R.bLoadIssued = true;
 					R.Step(FString::Printf(TEXT("in %s: loading %s"), *Menu->GetMapName(), *R.LoadSave));
-					UGameplayStatics::OpenLevel(Menu, FName(TEXT("/Game/FactoryGame/Map/GameLevel01/Persistent_Level")), true, FString::Printf(TEXT("skipOnboarding?listen?loadgame=%s"), *R.LoadSave));
+					UGameplayStatics::OpenLevel(Menu, FName(TEXT("/Game/FactoryGame/Map/GameLevel01/Persistent_Level")), true, FString::Printf(TEXT("skipOnboarding?listen?loadgame=%s%s"), *R.LoadSave, TestSessionOption));
 				}
 			}
 			return true;
@@ -10454,7 +10624,7 @@ void FAreaActionsTests::JoinFromCommandLine()
 #endif
 					UE_LOG(LogAreaActionsCpp, Display, TEXT("AATEST load: %s from %s"), *LoadSave, *World->GetMapName());
 					bAwaitTestSave = false;
-					UGameplayStatics::OpenLevel(World, FName(TEXT("/Game/FactoryGame/Map/GameLevel01/Persistent_Level")), true, FString::Printf(TEXT("?loadgame=%s"), *LoadSave));
+					UGameplayStatics::OpenLevel(World, FName(TEXT("/Game/FactoryGame/Map/GameLevel01/Persistent_Level")), true, FString::Printf(TEXT("?loadgame=%s%s"), *LoadSave, TestSessionOption));
 					return true;
 				}
 				if (World == From.Get() || !World->GetMapName().Contains(TEXT("Persistent_Level")))
