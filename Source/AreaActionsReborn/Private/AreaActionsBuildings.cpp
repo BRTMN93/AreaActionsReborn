@@ -7,6 +7,7 @@
 #include "Buildables/FGBuildableCalendar.h"
 #include "Buildables/FGBuildableConveyorBase.h"
 #include "Buildables/FGBuildableGenerator.h"
+#include "Buildables/FGBuildableGeneratorGeoThermal.h"
 #include "Buildables/FGBuildableHubTerminal.h"
 #include "Buildables/FGBuildableManufacturer.h"
 #include "Buildables/FGBuildablePipeBase.h"
@@ -17,6 +18,7 @@
 #include "Buildables/FGBuildableRailroadSwitchControl.h"
 #include "Buildables/FGBuildableRailroadTrack.h"
 #include "Buildables/FGBuildableResourceExtractor.h"
+#include "Buildables/FGBuildableResourceExtractorBase.h"
 #include "Buildables/FGBuildableSpaceElevator.h"
 #include "Buildables/FGBuildableTradingPost.h"
 #include "Buildables/FGBuildableWire.h"
@@ -24,9 +26,11 @@
 #include "Components/InstancedStaticMeshComponent.h"
 #include "EngineUtils.h"
 #include "FGBuildableBeam.h"
+#include "FGBuildablePipelineFlowIndicator.h"
 #include "FGBuildableSubsystem.h"
 #include "FGLightweightBuildableSubsystem.h"
 #include "FGRecipe.h"
+#include "FGSplineBuildableInterface.h"
 #include "InstanceData.h"
 #include "Net/NetPushModelHelpers.h"
 #include "Resources/FGBuildingDescriptor.h"
@@ -74,27 +78,6 @@ namespace AreaActionsBuildings
 			return Out;
 		}
 
-		void FromActor(AFGBuildable* Actor, FSnapshot& Out, const TSet<const AActor*>& Parts)
-		{
-			Out.Class = Actor->GetClass();
-			Out.Transform = Actor->GetActorTransform();
-			Out.BuiltWith = Actor->GetBuiltWithRecipe();
-			Out.Customization = Actor->GetCustomizationData_Native();
-			Out.Actor = Actor;
-			// A part of an ignored building is ignored with it (the HUB's bench, storage and burners are buildings of their own), and so is a
-			// part its building makes itself (a copied Blueprint Designer makes its own storage)
-			const AActor* Parent = Actor->GetParentBuildableActor();
-			Out.bIgnored = ShouldIgnore(Out.Class) || (Parent && ShouldIgnore(Parent->GetClass())) || Parts.Contains(Actor);
-			if (const AFGBuildableManufacturer* Machine = Cast<AFGBuildableManufacturer>(Actor))
-			{
-				Out.MachineRecipe = Machine->GetCurrentRecipe();
-			}
-			if (const AFGBuildableSplitterSmart* Splitter = Cast<AFGBuildableSplitterSmart>(Actor))
-			{
-				Out.SortRules = Splitter->GetSortRules();
-			}
-		}
-
 		void FromLightweight(TSubclassOf<AFGBuildable> Class, int32 Index, const FRuntimeBuildableInstanceData& Data, FSnapshot& Out)
 		{
 			Out.Class = Class;
@@ -113,13 +96,44 @@ namespace AreaActionsBuildings
 		}
 	}
 
+	void FromActor(AFGBuildable* Actor, FSnapshot& Out, const TSet<const AActor*>& Parts)
+	{
+		Out.Class = Actor->GetClass();
+		Out.Transform = Actor->GetActorTransform();
+		Out.BuiltWith = Actor->GetBuiltWithRecipe();
+		Out.Customization = Actor->GetCustomizationData_Native();
+		Out.Actor = Actor;
+		// A part of an ignored building is ignored with it (the HUB's bench, storage and burners are buildings of their own), and so is a
+		// part its building makes itself (a copied Blueprint Designer makes its own storage)
+		const AActor* Parent = Actor->GetParentBuildableActor();
+		Out.bIgnored = ShouldIgnore(Out.Class) || (Parent && ShouldIgnore(Parent->GetClass())) || Parts.Contains(Actor);
+		if (const AFGBuildableManufacturer* Machine = Cast<AFGBuildableManufacturer>(Actor))
+		{
+			Out.MachineRecipe = Machine->GetCurrentRecipe();
+		}
+		if (const AFGBuildableSplitterSmart* Splitter = Cast<AFGBuildableSplitterSmart>(Actor))
+		{
+			Out.SortRules = Splitter->GetSortRules();
+		}
+	}
+
 	bool IsSingleInstance(const UClass* Class)
 	{
 		// The game allows one of each; its Build Gun refuses a second, a spawned copy would not be refused
 		return Class && (Class->IsChildOf<AFGBuildableTradingPost>() || Class->IsChildOf<AFGBuildableHubTerminal>() || Class->IsChildOf<AFGBuildableSpaceElevator>());
 	}
 
+	bool IsLimited(const UClass* Class)
+	{
+		return IsSingleInstance(Class) || (Class && (Class->IsChildOf<AFGBuildableResourceExtractorBase>() || Class->IsChildOf<AFGBuildableGeneratorGeoThermal>()));
+	}
+
 	bool ShouldIgnore(const UClass* Class)
+	{
+		return IsLimited(Class) || (Class && Class->IsChildOf<AFGBuildablePipelineFlowIndicator>());
+	}
+
+	bool IsOutOfFrame(const UClass* Class)
 	{
 		static const UClass* const Skipped[] = { AFGBuildableConveyorBase::StaticClass(), AFGBuildableWire::StaticClass(), AFGBuildableRailroadTrack::StaticClass(),
 			AFGBuildableRailroadSwitchControl::StaticClass(), AFGBuildablePole::StaticClass(), AFGBuildablePipeBase::StaticClass(), AFGBuildablePipeHyper::StaticClass(),
@@ -132,7 +146,7 @@ namespace AreaActionsBuildings
 				return true;
 			}
 		}
-		return IsSingleInstance(Class);
+		return ShouldIgnore(Class);
 	}
 
 	bool IsLightweightClass(const UClass* Class)
@@ -317,6 +331,12 @@ namespace AreaActionsBuildings
 		{
 			return Building.Transform.TransformPosition(FVector(Index & 1 ? Box.Max.X : Box.Min.X, Index & 2 ? Box.Max.Y : Box.Min.Y, Index & 4 ? Box.Max.Z : Box.Min.Z));
 		};
+		if (!bFrameChecked)
+		{
+			bFrameChecked = true;
+			bOnlyOutOfFrame = !Buildings.ContainsByPredicate([](const FSnapshot& Building) { return !Building.bIgnored && !IsOutOfFrame(Building.Class); });
+		}
+		auto InFrame = [this](const FSnapshot& Building) { return !Building.bIgnored && (bOnlyOutOfFrame || !IsOutOfFrame(Building.Class)); };
 		if (!bBoxesDone)
 		{
 			// The middle of the places (the original's AreaCenter), every building counted; the lowest and highest corner and the most common
@@ -326,7 +346,8 @@ namespace AreaActionsBuildings
 				const FSnapshot& Building = Buildings[Cursor++];
 				Places += FVector2D(Building.Transform.GetLocation());
 				FBox& Box = Boxes.Add_GetRef(FBox(ForceInit));
-				if (!Building.bIgnored && GetLocalBox(Building, Box))
+				const bool bCounts = InFrame(Building);
+				if (bCounts && GetLocalBox(Building, Box))
 				{
 					for (int32 Index = 0; Index < 8; ++Index)
 					{
@@ -339,7 +360,7 @@ namespace AreaActionsBuildings
 				{
 					Box.Init();
 				}
-				if (!Building.bIgnored)
+				if (bCounts)
 				{
 					++Yaws.FindOrAdd(FMath::RoundToInt64(Building.Transform.Rotator().Yaw * 100.0));
 				}
@@ -414,11 +435,11 @@ namespace AreaActionsBuildings
 	{
 		Out.Reset();
 		const FQuat Axes(FRotator(0.0, Frame.Yaw, 0.0));
-		auto Add = [&Out, Limit](int32 Source, const FTransform& Transform)
+		auto Add = [&Out, Limit](int32 Source, const FTransform& Transform, const FQuat& Turn, int32 Cell)
 		{
 			if (Out.Num() <= Limit)
 			{
-				Out.Add({ Source, Transform });
+				Out.Add({ Source, Transform, Turn, Cell });
 			}
 		};
 		// The buildings to copy, found once: Fill's loops below must not walk the ignored ones (belts, pipes) again for every cell, and
@@ -445,8 +466,12 @@ namespace AreaActionsBuildings
 				const FSnapshot& Building = Buildings[Index];
 				FTransform Copy = Building.Transform;
 				Copy.SetLocation(Pivot + Move + Turn.RotateVector(Building.Transform.GetLocation() - Pivot));
-				Copy.SetRotation(Turn * Building.Transform.GetRotation());
-				Add(Index, Copy);
+				// A belt's actor never turns, the points of its spline do (ApplyShape)
+				if (!Building.Wiring || !Building.Wiring->bSpline)
+				{
+					Copy.SetRotation(Turn * Building.Transform.GetRotation());
+				}
+				Add(Index, Copy, Turn, 0);
 			}
 			return;
 		}
@@ -460,6 +485,7 @@ namespace AreaActionsBuildings
 			return;
 		}
 		const FVector Pitch = Frame.PatternSize + Placement.Border;
+		int32 Cell = 0;
 		for (const int32 X : StepsX)
 		{
 			for (const int32 Y : StepsY)
@@ -473,11 +499,12 @@ namespace AreaActionsBuildings
 					FVector Offset = Pitch * FVector(X, Y, Z);
 					Offset.Z += FMath::Abs(X) * Placement.Ramp.X + FMath::Abs(Y) * Placement.Ramp.Y;
 					const FVector Move = Axes.RotateVector(Offset);
+					++Cell;
 					for (const int32 Index : Sources)
 					{
 						FTransform Copy = Buildings[Index].Transform;
 						Copy.AddToTranslation(Move);
-						Add(Index, Copy);
+						Add(Index, Copy, FQuat::Identity, Cell);
 					}
 					if (Out.Num() > Limit)
 					{
@@ -488,13 +515,33 @@ namespace AreaActionsBuildings
 		}
 	}
 
-	void DropDuplicates(UWorld* World, const TArray<FSnapshot>& Buildings, const TArray<FPlanned>& Planned, TArray<FPlanned>& Out)
+	void DropDuplicates(UWorld* World, const TArray<FSnapshot>& Buildings, const TArray<FPlanned>& Planned, TArray<FPlanned>& Out, FBuilt* Standing)
 	{
 		Out.Reset();
 		if (Planned.IsEmpty())
 		{
 			return;
 		}
+		// Belts, tracks and wires can start at one place: equal ones have both ends in common. The others have no ends
+		struct FPlace
+		{
+			FTransform Transform;
+			FVector Ends[2] = { FVector::ZeroVector, FVector::ZeroVector };
+			AFGBuildable* Actor = nullptr;
+			// Or the planned copy, by its key in FBuilt
+			uint64 Twin = 0;
+		};
+		auto PlaceOf = [&Buildings](const FPlanned& Copy)
+		{
+			FPlace Place{ Copy.Transform };
+			const FSnapshot& Source = Buildings[Copy.Source];
+			for (int32 End = 0; End < 2 && Source.Wiring && Source.Wiring->bConnector; ++End)
+			{
+				Place.Ends[End] = Copy.Transform.GetLocation() + Copy.Turn.RotateVector(Source.Wiring->Ends[End] - Source.Transform.GetLocation());
+			}
+			Place.Twin = FBuilt::Key(Copy.Cell, Copy.Source);
+			return Place;
+		};
 		// Only the standing buildings of the copied classes near the copies count: a whole save of foundations is not read into the map
 		TSet<UClass*> Classes;
 		FBox Near(ForceInit);
@@ -504,20 +551,32 @@ namespace AreaActionsBuildings
 			Near += Copy.Transform.GetLocation();
 		}
 		Near = Near.ExpandBy(2.0 * CellSize);
-		TMap<const UClass*, TMultiMap<FIntVector, FTransform>> Places;
-		auto Add = [&Places](const UClass* Class, const FTransform& Transform)
+		TMap<const UClass*, TMultiMap<FIntVector, FPlace>> Places;
+		// A connector is looked up by the middle of its ends: a wire's two plugs may come in either order
+		auto At = [](const UClass* Class, const FPlace& Place) { return IsConnector(Class) ? (Place.Ends[0] + Place.Ends[1]) / 2.0 : Place.Transform.GetLocation(); };
+		auto Add = [&Places, &At](const UClass* Class, const FPlace& Place)
 		{
-			Places.FindOrAdd(Class).Add(Cell(Transform.GetLocation()), Transform);
+			Places.FindOrAdd(Class).Add(Cell(At(Class, Place)), Place);
 		};
-		auto Contains = [&Places](const UClass* Class, const FTransform& Transform)
+		auto IsSame = [](const UClass* Class, const FPlace& A, const FPlace& B)
 		{
-			const TMultiMap<FIntVector, FTransform>* OfClass = Places.Find(Class);
+			if (IsConnector(Class))
+			{
+				return (FVector::Dist(A.Ends[0], B.Ends[0]) <= SameDistance && FVector::Dist(A.Ends[1], B.Ends[1]) <= SameDistance)
+					|| (Class->IsChildOf<AFGBuildableWire>() && FVector::Dist(A.Ends[0], B.Ends[1]) <= SameDistance && FVector::Dist(A.Ends[1], B.Ends[0]) <= SameDistance);
+			}
+			return FVector::Dist(A.Transform.GetLocation(), B.Transform.GetLocation()) <= SameDistance
+				&& FMath::RadiansToDegrees(A.Transform.GetRotation().AngularDistance(B.Transform.GetRotation())) <= SameDegrees;
+		};
+		auto FindSame = [&Places, &At, &IsSame](const UClass* Class, const FPlace& Place) -> const FPlace*
+		{
+			const TMultiMap<FIntVector, FPlace>* OfClass = Places.Find(Class);
 			if (!OfClass)
 			{
-				return false;
+				return nullptr;
 			}
-			const FIntVector Center = Cell(Transform.GetLocation());
-			TArray<const FTransform*> Found;
+			const FIntVector Center = Cell(At(Class, Place));
+			TArray<const FPlace*> Found;
 			for (int32 X = -1; X <= 1; ++X)
 			{
 				for (int32 Y = -1; Y <= 1; ++Y)
@@ -526,26 +585,28 @@ namespace AreaActionsBuildings
 					{
 						Found.Reset();
 						OfClass->MultiFindPointer(Center + FIntVector(X, Y, Z), Found);
-						for (const FTransform* Other : Found)
+						for (const FPlace* Other : Found)
 						{
-							if (FVector::Dist(Other->GetLocation(), Transform.GetLocation()) <= SameDistance
-								&& FMath::RadiansToDegrees(Other->GetRotation().AngularDistance(Transform.GetRotation())) <= SameDegrees)
+							if (IsSame(Class, *Other, Place))
 							{
-								return true;
+								return Other;
 							}
 						}
 					}
 				}
 			}
-			return false;
+			return nullptr;
 		};
 		if (AFGBuildableSubsystem* Buildables = AFGBuildableSubsystem::Get(World))
 		{
-			for (const AFGBuildable* Actor : Buildables->GetAllBuildablesRef())
+			for (AFGBuildable* Actor : Buildables->GetAllBuildablesRef())
 			{
 				if (IsValid(Actor) && Classes.Contains(Actor->GetClass()) && Near.IsInsideOrOn(Actor->GetActorLocation()))
 				{
-					Add(Actor->GetClass(), Actor->GetActorTransform());
+					FPlace Place{ Actor->GetActorTransform() };
+					Place.Actor = Actor;
+					GetEnds(Actor, Place.Ends);
+					Add(Actor->GetClass(), Place);
 				}
 			}
 		}
@@ -561,7 +622,7 @@ namespace AreaActionsBuildings
 				{
 					if (Data.IsValid() && Near.IsInsideOrOn(Data.Transform.GetLocation()))
 					{
-						Add(Entry.Key.Get(), Data.Transform);
+						Add(Entry.Key.Get(), FPlace{ Data.Transform });
 					}
 				}
 			}
@@ -569,10 +630,20 @@ namespace AreaActionsBuildings
 		for (const FPlanned& Copy : Planned)
 		{
 			UClass* Class = Buildings[Copy.Source].Class;
-			if (!Contains(Class, Copy.Transform))
+			const FPlace Place = PlaceOf(Copy);
+			const FPlace* Same = FindSame(Class, Place);
+			if (!Same)
 			{
-				Add(Class, Copy.Transform);
+				Add(Class, Place);
 				Out.Add(Copy);
+			}
+			else if (Standing && Same->Actor)
+			{
+				Standing->Actors.Add(Place.Twin, Same->Actor);
+			}
+			else if (Standing && Buildings[Copy.Source].Wiring)
+			{
+				Standing->Twins.Add(Place.Twin, Same->Twin);
 			}
 		}
 	}
@@ -592,6 +663,17 @@ namespace AreaActionsBuildings
 		const TSubclassOf<UFGRecipe> Recipe = GetRecipe(World, Building);
 		if (!Recipe)
 		{
+			return;
+		}
+		// A belt, pipe, track or wire costs by its length, as it was charged and is refunded
+		if (const AFGBuildable* Actor = Building.Actor.Get(); Actor && IsConnector(Building.Class))
+		{
+			TArray<FInventoryStack> Cost;
+			Actor->GetDismantleRefundReturns(Cost);
+			for (const FInventoryStack& Stack : Cost)
+			{
+				InOut.FindOrAdd(Stack.Item.GetItemClass()) += Stack.NumItems;
+			}
 			return;
 		}
 		int32 Times = 1;
@@ -616,7 +698,7 @@ namespace AreaActionsBuildings
 		}
 	}
 
-	bool Spawn(UWorld* World, const FSnapshot& Building, const FTransform& Transform)
+	bool Spawn(UWorld* World, const FSnapshot& Building, const FTransform& Transform, const FPlanned* Copy, FBuilt* Built)
 	{
 		const TSubclassOf<UFGRecipe> Recipe = GetRecipe(World, Building);
 		if (IsLightweightClass(Building.Class))
@@ -641,7 +723,19 @@ namespace AreaActionsBuildings
 		}
 		Actor->SetBuiltWithRecipe(Recipe);
 		Actor->SetCustomizationData_Native(Building.Customization);
-		Actor->FinishSpawning(Transform);
+		if (Building.Wiring && Copy && Built)
+		{
+			ApplyShape(Actor, *Building.Wiring, Copy->Turn);
+			FinishLinked(Actor, Transform, Building, *Copy, *Built);
+			if (!IsValid(Actor))
+			{
+				return false;
+			}
+		}
+		else
+		{
+			Actor->FinishSpawning(Transform);
+		}
 		if (AFGBuildableManufacturer* Machine = Cast<AFGBuildableManufacturer>(Actor); Machine && Building.MachineRecipe)
 		{
 			Machine->SetRecipe(Building.MachineRecipe);
@@ -655,6 +749,10 @@ namespace AreaActionsBuildings
 		{
 			Designer->Destroy();
 			return false;
+		}
+		if (Copy && Built)
+		{
+			Built->Actors.Add(FBuilt::Key(Copy->Cell, Copy->Source), Actor);
 		}
 		return true;
 	}
@@ -710,6 +808,21 @@ namespace AreaActionsBuildings
 		};
 		if (const AFGBuildable* Actor = Building.Actor.Get())
 		{
+			// The game bends a belt's instances in the shader: straight pieces along the spline show its course
+			const IFGSplineBuildableInterface* Spline = IsConnector(Building.Class) ? Cast<IFGSplineBuildableInterface>(Actor) : nullptr;
+			const USplineComponent* Course = Spline ? Spline->GetSplineComponent() : nullptr;
+			if (Course && Spline->GetSplineMesh() && Spline->GetMeshLength() > 1.0f)
+			{
+				const double Length = Course->GetSplineLength();
+				const int32 Pieces = FMath::Clamp(FMath::RoundToInt32(Length / Spline->GetMeshLength()), 1, 200);
+				for (int32 Piece = 0; Piece < Pieces; ++Piece)
+				{
+					const FVector From = Course->GetLocationAtDistanceAlongSpline(Length * Piece / Pieces, ESplineCoordinateSpace::Local);
+					const FVector To = Course->GetLocationAtDistanceAlongSpline(Length * (Piece + 1) / Pieces, ESplineCoordinateSpace::Local);
+					Out.Emplace(Spline->GetSplineMesh(), FTransform((To - From).Rotation(), From, FVector(FVector::Dist(From, To) / Spline->GetMeshLength(), 1.0, 1.0)));
+				}
+				return;
+			}
 			for (const FInstanceHandlePtr& Handle : Actor->GetLightweightInstanceHandles().HandleArray)
 			{
 				AddHandle(Handle.Get());

@@ -4,9 +4,26 @@
 
 #include "AreaActionBase.h"
 #include "Algo/Count.h"
+#include "Algo/Transform.h"
 #include "AreaActionsBuildings.h"
 #include "AreaActionsCopy.h"
 #include "Hologram/FGHologram.h"
+#include "Buildables/FGBuildablePole.h"
+#include "Buildables/FGBuildableRailroadSignal.h"
+#include "Buildables/FGBuildableRailroadStation.h"
+#include "Buildables/FGBuildableRailroadSwitchControl.h"
+#include "FGTrainStationIdentifier.h"
+#include "FGConstructionMessageInterface.h"
+#include "Buildables/FGBuildableConveyorLift.h"
+#include "Buildables/FGBuildablePipeline.h"
+#include "Buildables/FGBuildablePipeBase.h"
+#include "Buildables/FGBuildableTrainPlatform.h"
+#include "Buildables/FGBuildableRailroadTrack.h"
+#include "FGFactoryConnectionComponent.h"
+#include "FGPipeConnectionComponent.h"
+#include "FGRailroadTrackConnectionComponent.h"
+#include "FGSplineBuildableInterface.h"
+#include "FGTrainPlatformConnection.h"
 #include "Buildables/FGBuildableConveyorBelt.h"
 #include "Equipment/FGChainsaw.h"
 #include "AreaActionsJobs.h"
@@ -2888,7 +2905,8 @@ namespace
 		}
 	}
 
-	AFGBuildable* AddActor(FRun& R, FScene& S, FCopyState& C, const TCHAR* ClassName, const TCHAR* RecipeName, const FTransform& Transform, TFunction<void(AFGBuildable*)> Before = nullptr)
+	AFGBuildable* AddActor(FRun& R, FScene& S, FCopyState& C, const TCHAR* ClassName, const TCHAR* RecipeName, const FTransform& Transform, TFunction<void(AFGBuildable*)> Before = nullptr,
+		TFunction<void(AFGBuildable*)> Constructed = nullptr)
 	{
 		UClass* Class = GameClass(ClassName);
 		AFGBuildableSubsystem* Buildables = AFGBuildableSubsystem::Get(R.GetWorld());
@@ -2914,7 +2932,18 @@ namespace
 		{
 			Before(Actor);
 		}
-		Actor->FinishSpawning(Transform);
+		if (Constructed)
+		{
+			// Between the construction and BeginPlay, where the build gun sets the connections
+			Actor->ExecuteConstruction(Transform, nullptr, nullptr, false);
+			Constructed(Actor);
+			Actor->PostActorConstruction();
+			Actor->GetWorld()->OnActorFinishedSpawning(Actor);
+		}
+		else
+		{
+			Actor->FinishSpawning(Transform);
+		}
 		S.Inside.Add(Actor);
 		C.Pattern.Add(MakePiece(Class, Transform, false, -1.0f, With));
 		return Actor;
@@ -2991,7 +3020,11 @@ namespace
 		const FQuat Turn(FRotator(0, C.Yaw, 0));
 		FTransform Out = Piece.Transform;
 		Out.SetLocation(C.Pivot + C.Delta + Turn.RotateVector(Piece.Transform.GetLocation() - C.Pivot));
-		Out.SetRotation(Turn * Piece.Transform.GetRotation());
+		// A belt's or a pipe's actor is never turned, its course is
+		if (Piece.bLightweight || !Piece.Class->ImplementsInterface(UFGSplineBuildableInterface::StaticClass()))
+		{
+			Out.SetRotation(Turn * Piece.Transform.GetRotation());
+		}
 		return Out;
 	}
 
@@ -3039,7 +3072,8 @@ namespace
 					const TArray<FSplitterSortRule> Rules = Smart->GetSortRules();
 					bOk &= Rules.Num() == 1 && Rules[0].ItemClass == Item(Asset::IronPlateItem) && Rules[0].OutputIndex == 1;
 				}
-				if (Copy->IsA<AFGBuildableStorage>())
+				// Only the pattern's painted container is by the machines
+				if (Copy->IsA<AFGBuildableStorage>() && Piece.Transform.GetLocation().Equals(C.Base + FVector(-2500, 0, 50), 1.0))
 				{
 					bOk &= Copy->GetCustomizationData_Native() == TestColor();
 				}
@@ -3145,6 +3179,11 @@ namespace
 				continue;
 			}
 			int32 Times = 1;
+			// The build gun's price of a belt: the recipe once per started 2 m
+			if (const AFGBuildable* Belt = Piece.Class->IsChildOf<AFGBuildableConveyorBelt>() ? FindActor(R.GetWorld(), Piece.Class, Piece.Transform.GetLocation(), 1.0) : nullptr)
+			{
+				Times = FMath::CeilToInt32((Cast<AFGBuildableConveyorBelt>(Belt)->GetLength() - 1.0f) / 200.0f);
+			}
 			if (Piece.BeamLength > 0.0f)
 			{
 				Times = FMath::Max(1, Piece.Class->GetDefaultObject<AFGBuildableBeam>()->GetDismantleReturnsMultiplierForBeam(Piece.BeamLength));
@@ -3335,7 +3374,7 @@ namespace
 		FCopyRef C = MakeShared<FCopyState>();
 		AddCopyScene(R, S, C, BuildBasic);
 		AddCopy(R, S, C, FVector(20, 0, 0), 0.0, false);
-		AddCheckMessage(R, S, TEXT("Copied 9 buildings."));
+		AddCheckMessage(R, S, TEXT("Copied 10 buildings."));
 		AddChecks(R, [S, C](FRun& Self)
 		{
 			CheckCopies(Self, *C, true, TEXT("copied"));
@@ -3355,7 +3394,7 @@ namespace
 		AddCopyScene(R, S, C, BuildBasic);
 		// Round the middle of the area
 		AddCopy(R, S, C, FVector(0, 100, 0), 90.0, false);
-		AddCheckMessage(R, S, TEXT("Copied 9 buildings."));
+		AddCheckMessage(R, S, TEXT("Copied 10 buildings."));
 		R.Steps.Add([C](FRun& Self) { CheckCopies(Self, *C, true, TEXT("turned round the middle")); return EStep::Next; });
 		// Round a centre picked on the Constructor
 		R.Steps.Add([C](FRun& Self) { C->Delta = FVector(0, -10000, 0); C->Yaw = 90.0; return EStep::Next; });
@@ -3392,7 +3431,7 @@ namespace
 		});
 		AddCopyWindow(R, FVector(0, -100, 0), 90.0, false);
 		AddResultWindow(R, S);
-		AddCheckMessage(R, S, TEXT("Copied 9 buildings."));
+		AddCheckMessage(R, S, TEXT("Copied 10 buildings."));
 		R.Steps.Add([C](FRun& Self) { CheckCopies(Self, *C, true, TEXT("turned round the picked centre")); return EStep::Next; });
 	}
 
@@ -3404,7 +3443,7 @@ namespace
 		AddCopyScene(R, S, C, BuildBasic);
 		R.Steps.Add([C](FRun& Self) { SetCostSources(Self, *C, [](int32 Cost) { return 2 * Cost; }, CostNone, CostNone, CostNone); return EStep::Next; });
 		AddCopy(R, S, C, FVector(100, 0, 0), 0.0, true);
-		AddCheckMessage(R, S, TEXT("Copied 9 buildings."));
+		AddCheckMessage(R, S, TEXT("Copied 10 buildings."));
 		R.Steps.Add([C](FRun& Self)
 		{
 			CheckSources(Self, *C, CostAll, CostNone, CostNone, TEXT("first copy"));
@@ -3431,7 +3470,7 @@ namespace
 		FCopyRef C = MakeShared<FCopyState>();
 		AddCopyScene(R, S, C, BuildBasic);
 		AddCopy(R, S, C, FVector(20, 0, 0), 0.0, false);
-		AddCheckMessage(R, S, TEXT("Copied 9 buildings."));
+		AddCheckMessage(R, S, TEXT("Copied 10 buildings."));
 		R.Steps.Add([C](FRun& Self) { CheckCopies(Self, *C, true, TEXT("copied")); return EStep::Next; });
 		AddSaveAndLoad(R, TEXT("AATest_CopySaveLoad"));
 		R.Steps.Add([C](FRun& Self) { CheckCopies(Self, *C, true, TEXT("loaded")); return EStep::Next; });
@@ -3446,7 +3485,7 @@ namespace
 		AddCopyScene(R, S, C, BuildBasic);
 		AddHost(R, [C](FRun& Self) { SetCostSources(Self, *C, CostOne, CostAllButOne, CostAll, CostNone); return EStep::Next; });
 		AddCopy(R, S, C, FVector(20, 0, 0), 0.0, true);
-		AddCheckMessage(R, S, TEXT("Copied 9 buildings."));
+		AddCheckMessage(R, S, TEXT("Copied 10 buildings."));
 		AddChecks(R, [C](FRun& Self)
 		{
 			if (!Self.bClient)
@@ -3604,7 +3643,7 @@ namespace
 			return EStep::Next;
 		});
 		AddCopy(R, S, C, FVector(20, 0, 0), 0.0, true);
-		AddCheckMessage(R, S, TEXT("Copied 9 buildings."));
+		AddCheckMessage(R, S, TEXT("Copied 10 buildings."));
 		R.Steps.Add([C](FRun& Self)
 		{
 			CheckCopies(Self, *C, true, TEXT("no cost"));
@@ -3651,7 +3690,7 @@ namespace
 		});
 		R.Steps.Add([C](FRun& Self) { SetCostSources(Self, *C, CostOne, CostNone, CostNone, CostAllButOne); return EStep::Next; });
 		AddCopy(R, S, C, FVector(20, 0, 0), 0.0, true);
-		AddCheckMessage(R, S, TEXT("Copied 9 buildings."));
+		AddCheckMessage(R, S, TEXT("Copied 10 buildings."));
 		R.Steps.Add([C](FRun& Self)
 		{
 			CheckSources(Self, *C, CostOne, CostNone, CostAllButOne, TEXT("paid from the depot"));
@@ -3909,6 +3948,748 @@ namespace
 		{
 			CheckNothingBuilt(Self, *C, TEXT("refused request"));
 			Self.StepTimeoutSec = 30.0;
+			return EStep::Next;
+		});
+	}
+
+	// --- What joins buildings (AA-087) ---
+
+	UFGFactoryConnectionComponent* BeltPort(const AFGBuildable* Building, EFactoryConnectionDirection Direction)
+	{
+		TInlineComponentArray<UFGFactoryConnectionComponent*> Ports(Building);
+		UFGFactoryConnectionComponent** Port = Ports.FindByPredicate([Direction](const UFGFactoryConnectionComponent* Each) { return Each->GetDirection() == Direction && !Each->GetConnection(); });
+		return Port ? *Port : nullptr;
+	}
+
+	UFGPipeConnectionComponentBase* PipePort(const AFGBuildable* Building)
+	{
+		TInlineComponentArray<UFGPipeConnectionComponentBase*> Ports(Building);
+		UFGPipeConnectionComponentBase** Port = Ports.FindByPredicate([](const UFGPipeConnectionComponentBase* Each) { return Each->GetPipeConnectionType() != EPipeConnectionType::PCT_SNAP_ONLY && !Each->GetConnection(); });
+		return Port ? *Port : nullptr;
+	}
+
+	// A course between two places, leaving and arriving along the given directions; the actor stands at From and is not turned
+	void SetCourse(AFGBuildable* Actor, const FVector& From, const FVector& Leave, const FVector& To, const FVector& Arrive)
+	{
+		IFGSplineBuildableInterface* Spline = Cast<IFGSplineBuildableInterface>(Actor);
+		if (TArray<FSplinePointData>* Points = Spline ? Spline->GetMutableSplinePointData() : nullptr)
+		{
+			const double Length = FVector::Dist(From, To);
+			Points->Reset();
+			Points->Emplace(FVector::ZeroVector, Leave.GetSafeNormal() * Length);
+			Points->Emplace(To - From, Arrive.GetSafeNormal() * Length);
+		}
+	}
+
+	// A belt from an output port to an input port, or to a free place
+	AFGBuildable* AddJoinedBelt(FRun& R, FScene& S, FCopyState& C, UFGFactoryConnectionComponent* From, UFGFactoryConnectionComponent* To, const FVector& FreeEnd = FVector::ZeroVector)
+	{
+		if (!From || (!To && FreeEnd.IsZero()))
+		{
+			R.Check(R.bClient, FString::Printf(TEXT("ports for a belt: from %d, to %d"), From != nullptr, To != nullptr));
+			return nullptr;
+		}
+		const FVector Start = From->GetConnectorLocation();
+		const FVector End = To ? To->GetConnectorLocation() : FreeEnd;
+		AFGBuildable* Made = AddActor(R, S, C, TEXT("Build_ConveyorBeltMk1"), TEXT("Recipe_ConveyorBeltMk1"), FTransform(Start), [&](AFGBuildable* Actor)
+		{
+			SetCourse(Actor, Start, From->GetConnectorNormal(), End, To ? -To->GetConnectorNormal() : FVector(End - Start));
+		}, [&](AFGBuildable* Actor)
+		{
+			AFGBuildableConveyorBelt* Belt = Cast<AFGBuildableConveyorBelt>(Actor);
+			Belt->GetConnection0()->SetConnection(From);
+			if (To)
+			{
+				Belt->GetConnection1()->SetConnection(To);
+			}
+			UE_LOG(LogAreaActionsCpp, Display, TEXT("AATEST belt before BeginPlay: joined %d %d, the port %d"), Belt->GetConnection0()->GetConnection() == From, Belt->GetConnection1()->GetConnection() == To,
+				From->GetConnection() == Belt->GetConnection0());
+		});
+		const AFGBuildableConveyorBelt* Belt = Cast<AFGBuildableConveyorBelt>(Made);
+		R.Check(Belt && Belt->GetConnection0()->GetConnection() == From && Belt->GetConnection1()->GetConnection() == To, TEXT("pattern belt joined"));
+		return Made;
+	}
+
+	AFGBuildable* AddJoinedPipe(FRun& R, FScene& S, FCopyState& C, const TCHAR* ClassName, const TCHAR* RecipeName, UFGPipeConnectionComponentBase* From, UFGPipeConnectionComponentBase* To,
+		const FVector& FreeEnd = FVector::ZeroVector)
+	{
+		if (!From || (!To && FreeEnd.IsZero()))
+		{
+			R.Check(R.bClient, FString::Printf(TEXT("ports for %s: from %d, to %d"), ClassName, From != nullptr, To != nullptr));
+			return nullptr;
+		}
+		const FVector Start = From->GetConnectorLocation();
+		const FVector End = To ? To->GetConnectorLocation() : FreeEnd;
+		return AddActor(R, S, C, ClassName, RecipeName, FTransform(Start), [&](AFGBuildable* Actor)
+		{
+			AFGBuildablePipeBase* Pipe = Cast<AFGBuildablePipeBase>(Actor);
+			SetCourse(Actor, Start, From->GetConnectorNormal(), End, To ? -To->GetConnectorNormal() : FVector(End - Start));
+			UE_LOG(LogAreaActionsCpp, Display, TEXT("AATEST %s before its construction: connections %d %d"), ClassName, Pipe->GetConnection0() != nullptr, Pipe->GetConnection1() != nullptr);
+			if (Pipe->GetConnection0() && Pipe->GetConnection1())
+			{
+				Pipe->GetConnection0()->SetConnection(From);
+				if (To)
+				{
+					Pipe->GetConnection1()->SetConnection(To);
+				}
+			}
+		});
+	}
+
+	AFGBuildable* AddWire(FRun& R, FScene& S, FCopyState& C, const AFGBuildable* From, const AFGBuildable* To)
+	{
+		UFGPowerConnectionComponent* A = From ? From->FindComponentByClass<UFGPowerConnectionComponent>() : nullptr;
+		UFGPowerConnectionComponent* B = To ? To->FindComponentByClass<UFGPowerConnectionComponent>() : nullptr;
+		if (!A || !B)
+		{
+			R.Check(R.bClient, TEXT("plugs for a wire"));
+			return nullptr;
+		}
+		AFGBuildableWire* Wire = Cast<AFGBuildableWire>(AddActor(R, S, C, TEXT("Build_PowerLine"), TEXT("Recipe_PowerLine"), FTransform(A->GetComponentLocation())));
+		R.Check(Wire && Wire->Connect(A, B), TEXT("pattern wire"));
+		return Wire;
+	}
+
+	// What a connection leads to, whatever its kind
+	TArray<UFGConnectionComponent*> LeadsTo(const UFGConnectionComponent* Each)
+	{
+		TArray<UFGConnectionComponent*> Out;
+		if (const UFGFactoryConnectionComponent* Belt = Cast<UFGFactoryConnectionComponent>(Each))
+		{
+			Out.Add(Belt->GetConnection());
+		}
+		else if (const UFGPipeConnectionComponentBase* Pipe = Cast<UFGPipeConnectionComponentBase>(Each))
+		{
+			Out.Add(Pipe->GetConnection());
+		}
+		else if (const UFGRailroadTrackConnectionComponent* Track = Cast<UFGRailroadTrackConnectionComponent>(Each))
+		{
+			Out.Append(Track->GetConnections());
+		}
+		else if (const UFGTrainPlatformConnection* Platform = Cast<UFGTrainPlatformConnection>(Each))
+		{
+			Out.Add(Platform->GetConnectedTo());
+		}
+		else if (const UFGCircuitConnectionComponent* Plug = Cast<UFGCircuitConnectionComponent>(Each))
+		{
+			TArray<UFGCircuitConnectionComponent*> Others;
+			Plug->GetConnections(Others);
+			Out.Append(Others);
+		}
+		Out.Remove(nullptr);
+		return Out;
+	}
+
+	// The track a train platform keeps, or the building itself
+	TArray<AFGBuildable*> WithTrack(AFGBuildable* Building)
+	{
+		TArray<AFGBuildable*> Out = { Building };
+		if (const AFGBuildableTrainPlatform* Platform = Cast<AFGBuildableTrainPlatform>(Building); Platform && Platform->GetTrackPosition().Track.IsValid())
+		{
+			Out.Add(Platform->GetTrackPosition().Track.Get());
+		}
+		return Out;
+	}
+
+	// The copy of each building of the pattern that has connections, found by its class and place
+	void PairCopies(const FRun& R, const FCopyState& C, TMap<const AActor*, AFGBuildable*>& Pairs, TArray<AFGBuildable*>& Pattern)
+	{
+		for (const FPiece& Piece : C.Pattern)
+		{
+			AFGBuildable* Source = Piece.bLightweight || Piece.Class->IsChildOf<AFGBuildableWire>() ? nullptr : FindActor(R.GetWorld(), Piece.Class, Piece.Transform.GetLocation(), 1.0);
+			AFGBuildable* Copy = Source ? FindActor(R.GetWorld(), Piece.Class, Expected(C, Piece).GetLocation(), 1.0) : nullptr;
+			const TArray<AFGBuildable*> Sources = Source ? WithTrack(Source) : TArray<AFGBuildable*>();
+			const TArray<AFGBuildable*> Copies = Copy ? WithTrack(Copy) : TArray<AFGBuildable*>();
+			for (int32 Index = 0; Index < Sources.Num(); ++Index)
+			{
+				Pattern.Add(Sources[Index]);
+				if (Copies.IsValidIndex(Index))
+				{
+					Pairs.Add(Sources[Index], Copies[Index]);
+				}
+			}
+		}
+	}
+
+	// Every joint between two buildings of the pattern is there between their copies, no copy is joined to the pattern, and no joint of a
+	// copy is new. Want is the number of joints (each counted once) of the pattern the copy must have
+	void CheckJoints(FRun& R, const FCopyState& C, int32 Want, const TCHAR* When)
+	{
+		TMap<const AActor*, AFGBuildable*> Pairs;
+		TArray<AFGBuildable*> Pattern;
+		PairCopies(R, C, Pairs, Pattern);
+		TSet<const AActor*> Originals;
+		Algo::Transform(Pattern, Originals, [](const AFGBuildable* Each) { return Each; });
+		int32 Joined = 0, Missing = 0, ToPattern = 0, OfCopies = 0;
+		for (const AFGBuildable* Source : Pattern)
+		{
+			const AFGBuildable* Copy = Pairs.FindRef(Source);
+			TInlineComponentArray<UFGConnectionComponent*> Ends(Source);
+			for (const UFGConnectionComponent* End : Ends)
+			{
+				const UFGConnectionComponent* CopyEnd = Copy ? FindObjectFast<UFGConnectionComponent>(const_cast<AFGBuildable*>(Copy), End->GetFName()) : nullptr;
+				const TArray<UFGConnectionComponent*> CopyLeads = CopyEnd ? LeadsTo(CopyEnd) : TArray<UFGConnectionComponent*>();
+				OfCopies += CopyLeads.Num();
+				ToPattern += Algo::CountIf(CopyLeads, [&Originals](const UFGConnectionComponent* Each) { return Originals.Contains(Each->GetOwner()); });
+				for (const UFGConnectionComponent* Other : LeadsTo(End))
+				{
+					const AFGBuildable* OtherCopy = Pairs.FindRef(Other->GetOwner());
+					if (!Copy || !OtherCopy)
+					{
+						continue;
+					}
+					const bool bOk = CopyLeads.ContainsByPredicate([&](const UFGConnectionComponent* Each) { return Each->GetOwner() == OtherCopy && Each->GetFName() == Other->GetFName(); });
+					Joined += bOk ? 1 : 0;
+					Missing += bOk ? 0 : 1;
+					if (!bOk)
+					{
+						UE_LOG(LogAreaActionsCpp, Display, TEXT("AATEST %s: %s.%s not joined to %s.%s"), When, *Copy->GetName(), *End->GetName(), *OtherCopy->GetName(), *Other->GetName());
+					}
+				}
+			}
+		}
+		// Both sides of a joint were counted
+		R.Check(Joined == Want * 2 && Missing == 0 && ToPattern == 0 && OfCopies == Joined, FString::Printf(TEXT("%s: joints between the copies %d of %d (want %d), missing %d, to the pattern %d"), When,
+			Joined / 2, OfCopies / 2, Want, Missing / 2, ToPattern));
+	}
+
+	// The copied course has the points of the pattern's, turned
+	void CheckCourses(FRun& R, const FCopyState& C, int32 Want, const TCHAR* When)
+	{
+		int32 Same = 0;
+		double Worst = 0.0;
+		for (const FPiece& Piece : C.Pattern)
+		{
+			const AFGBuildable* Source = Piece.bLightweight ? nullptr : FindActor(R.GetWorld(), Piece.Class, Piece.Transform.GetLocation(), 1.0);
+			const AFGBuildable* Copy = Source ? FindActor(R.GetWorld(), Piece.Class, Expected(C, Piece).GetLocation(), 1.0) : nullptr;
+			const IFGSplineBuildableInterface* From = Cast<IFGSplineBuildableInterface>(Source);
+			const IFGSplineBuildableInterface* To = Cast<IFGSplineBuildableInterface>(Copy);
+			if (!From || !To || From->GetSplinePointData().Num() != To->GetSplinePointData().Num())
+			{
+				continue;
+			}
+			const FQuat Turn(FRotator(0, C.Yaw, 0));
+			double Off = 0.0;
+			for (int32 Point = 0; Point < From->GetSplinePointData().Num(); ++Point)
+			{
+				const FSplinePointData& A = From->GetSplinePointData()[Point];
+				const FSplinePointData& B = To->GetSplinePointData()[Point];
+				Off = FMath::Max3(Off, FVector::Dist(Turn.RotateVector(A.Location), B.Location), FVector::Dist(Turn.RotateVector(A.LeaveTangent), B.LeaveTangent));
+			}
+			Worst = FMath::Max(Worst, Off);
+			Same += Off <= 1.0 ? 1 : 0;
+		}
+		R.Check(Same == Want, FString::Printf(TEXT("%s: courses like the pattern's %d (want %d), farthest point %.2f cm"), When, Same, Want, Worst));
+	}
+
+	// BuildBasic with a belt from one container to another, one from the lift's top to a container, and a belt that ends outside the area
+	void BuildBelts(FRun& R, FScene& S, FCopyState& C)
+	{
+		BuildBasic(R, S, C);
+		AFGBuildable* From = AddActor(R, S, C, TEXT("Build_StorageContainerMk1"), TEXT("Recipe_StorageContainerMk1"), FTransform(C.Base + FVector(1800, -1800, 50)));
+		AFGBuildable* To = AddActor(R, S, C, TEXT("Build_StorageContainerMk1"), TEXT("Recipe_StorageContainerMk1"), FTransform(C.Base + FVector(1800, 1200, 50)));
+		if (R.bClient)
+		{
+			return;
+		}
+		UFGFactoryConnectionComponent* Out = BeltPort(From, EFactoryConnectionDirection::FCD_OUTPUT);
+		UFGFactoryConnectionComponent* In = BeltPort(To, EFactoryConnectionDirection::FCD_INPUT);
+		if (!Out || !In)
+		{
+			R.Check(false, TEXT("the containers' ports"));
+			return;
+		}
+		// Container, belt, lift 4 m up, belt, container
+		const FVector Foot = Out->GetConnectorLocation() + Out->GetConnectorNormal() * 600.0;
+		AFGBuildableConveyorLift* Lift = Cast<AFGBuildableConveyorLift>(AddActor(R, S, C, TEXT("Build_ConveyorLiftMk1"), TEXT("Recipe_ConveyorLiftMk1"),
+			FTransform((-Out->GetConnectorNormal()).Rotation(), Foot), [](AFGBuildable* Actor)
+		{
+			const FStructProperty* Top = FindFProperty<FStructProperty>(Actor->GetClass(), TEXT("mTopTransform"));
+			*Top->ContainerPtrToValuePtr<FTransform>(Actor) = FTransform(FVector(0, 0, 400));
+		}));
+		if (Lift)
+		{
+			AddJoinedBelt(R, S, C, Out, Lift->GetConnection0());
+			AddJoinedBelt(R, S, C, Lift->GetConnection1(), In);
+		}
+		if (AFGBuildable* Edge = AddActor(R, S, C, TEXT("Build_StorageContainerMk1"), TEXT("Recipe_StorageContainerMk1"), FTransform(C.Base + FVector(3300, 0, 50))))
+		{
+			AddJoinedBelt(R, S, C, BeltPort(Edge, EFactoryConnectionDirection::FCD_OUTPUT), nullptr, C.Base + FVector(5500, 0, 150));
+			C.Pattern.Last().bIgnored = true;
+		}
+	}
+
+	// 20 plates into the copy of the first container; they must come out in the copy of the second
+	void AddBeltRuns(FRun& R, const FCopyRef& C)
+	{
+		TSharedRef<TArray<TWeakObjectPtr<AFGBuildableStorage>>> Boxes = MakeShared<TArray<TWeakObjectPtr<AFGBuildableStorage>>>();
+		AddHost(R, [C, Boxes](FRun& Self)
+		{
+			for (const FPiece& Piece : C->Pattern)
+			{
+				const double Y = Piece.Transform.GetLocation().Y - C->Base.Y;
+				if (Piece.Class->IsChildOf<AFGBuildableStorage>() && FMath::IsNearlyEqual(Piece.Transform.GetLocation().X - C->Base.X, 1800.0, 1.0))
+				{
+					Boxes->Insert(Cast<AFGBuildableStorage>(FindActor(Self.GetWorld(), Piece.Class, Expected(*C, Piece).GetLocation(), 1.0)), Y < 0.0 ? 0 : Boxes->Num());
+				}
+			}
+			const bool bFound = Boxes->Num() == 2 && (*Boxes)[0].IsValid() && (*Boxes)[1].IsValid();
+			Self.Check(bFound, TEXT("the copied containers"));
+			if (bFound)
+			{
+				(*Boxes)[0]->GetStorageInventory()->AddStack(FInventoryStack(20, Item(Asset::IronPlateItem)), true);
+			}
+			return EStep::Next;
+		});
+		AddHost(R, [Boxes, Since = MakeShared<double>(0.0)](FRun& Self)
+		{
+			*Since = *Since > 0.0 ? *Since : Self.Now();
+			const int32 Came = Boxes->Num() == 2 ? StorageCount((*Boxes)[1], Item(Asset::IronPlateItem)) : 0;
+			if (Came < 20 && Self.Now() - *Since < 45.0)
+			{
+				return EStep::Wait;
+			}
+			Self.Check(Came == 20, FString::Printf(TEXT("plates through the copied belts and lift: %d of 20 after %.0f s"), Came, Self.Now() - *Since));
+			return EStep::Next;
+		});
+	}
+
+	void AddCopyBelts(FRun& R, double Yaw)
+	{
+		FSceneRef S = MakeShared<FScene>();
+		FCopyRef C = MakeShared<FCopyState>();
+		R.StepTimeoutSec = 60.0;
+		AddCopyScene(R, S, C, BuildBelts);
+		AddCopy(R, S, C, FVector(90, 0, 0), Yaw, false);
+		// BuildBasic's 10, three containers, a lift and two belts; the belt out of the area is not
+		AddCheckMessage(R, S, TEXT("Copied 16 buildings."));
+		AddCheckMessage(R, S, TEXT("lead out of the copy: 1."));
+		AddChecks(R, [S, C](FRun& Self)
+		{
+			CheckCopies(Self, *C, true, TEXT("copied"));
+			CheckPattern(Self, *S, *C, TEXT("copied"));
+			CheckCourses(Self, *C, 3, TEXT("copied"));
+			if (!Self.bClient)
+			{
+				CheckJoints(Self, *C, 4, TEXT("copied"));
+			}
+			return EStep::Next;
+		});
+		AddBeltRuns(R, C);
+	}
+
+	// Two tanks joined by a pipe through a valve, and a pipe that ends outside the area
+	void BuildPipes(FRun& R, FScene& S, FCopyState& C)
+	{
+		BuildBasic(R, S, C);
+		AFGBuildable* From = AddActor(R, S, C, TEXT("Build_PipeStorageTank"), TEXT("Recipe_PipeStorageTank"), FTransform(C.Base + FVector(1800, -1800, 50)));
+		AFGBuildable* To = AddActor(R, S, C, TEXT("Build_PipeStorageTank"), TEXT("Recipe_PipeStorageTank"), FTransform(C.Base + FVector(1800, 1800, 50)));
+		AFGBuildable* Edge = AddActor(R, S, C, TEXT("Build_PipeStorageTank"), TEXT("Recipe_PipeStorageTank"), FTransform(C.Base + FVector(3300, 0, 50)));
+		if (R.bClient)
+		{
+			return;
+		}
+		AddJoinedPipe(R, S, C, TEXT("Build_Pipeline"), TEXT("Recipe_Pipeline"), PipePort(From), PipePort(To));
+		AddJoinedPipe(R, S, C, TEXT("Build_Pipeline"), TEXT("Recipe_Pipeline"), PipePort(Edge), nullptr, C.Base + FVector(5500, 0, 150));
+		C.Pattern.Last().bIgnored = true;
+	}
+
+	void AddCopyPipes(FRun& R)
+	{
+		FSceneRef S = MakeShared<FScene>();
+		FCopyRef C = MakeShared<FCopyState>();
+		AddCopyScene(R, S, C, BuildPipes);
+		AddCopy(R, S, C, FVector(90, 0, 0), 90.0, false);
+		AddCheckMessage(R, S, TEXT("Copied 14 buildings."));
+		AddCheckMessage(R, S, TEXT("lead out of the copy: 1."));
+		R.Steps.Add(WaitSeconds(2.0));
+		AddChecks(R, [S, C](FRun& Self)
+		{
+			CheckCopies(Self, *C, true, TEXT("copied"));
+			CheckPattern(Self, *S, *C, TEXT("copied"));
+			CheckCourses(Self, *C, 2, TEXT("copied"));
+			CheckJoints(Self, *C, 2, TEXT("copied"));
+			// The copied pipe and its tanks are one network of their own
+			TMap<const AActor*, AFGBuildable*> Pairs;
+			TArray<AFGBuildable*> Pattern;
+			PairCopies(Self, *C, Pairs, Pattern);
+			for (const AFGBuildable* Source : Pattern)
+			{
+				if (const AFGBuildablePipeline* Pipe = Cast<AFGBuildablePipeline>(Source); Pipe && Pairs.Contains(Source))
+				{
+					TSet<int32> Networks;
+					const UFGPipeConnectionComponent* Own = Cast<UFGPipeConnectionComponent>(Cast<AFGBuildablePipeline>(Pairs[Source])->GetConnection0());
+					const UFGPipeConnectionComponent* PatternEnd = Cast<UFGPipeConnectionComponent>(Pipe->GetConnection0());
+					const UFGPipeConnectionComponent* Tank = Own ? Cast<UFGPipeConnectionComponent>(Own->GetConnection()) : nullptr;
+					Self.Check(Own && Tank && PatternEnd && Own->GetPipeNetworkID() == Tank->GetPipeNetworkID() && Own->GetPipeNetworkID() != INDEX_NONE && Own->GetPipeNetworkID() != PatternEnd->GetPipeNetworkID(),
+						FString::Printf(TEXT("pipe network of the copy %d, its tank %d, the pattern's %d"), Own ? Own->GetPipeNetworkID() : -2, Tank ? Tank->GetPipeNetworkID() : -2,
+							PatternEnd ? PatternEnd->GetPipeNetworkID() : -2));
+				}
+			}
+			return EStep::Next;
+		});
+	}
+
+	// A pole wired to two machines, and to a pole outside the area
+	void BuildPower(FRun& R, FScene& S, FCopyState& C)
+	{
+		C.Base = Ground(R, S.Center);
+		AFGBuildable* Pole = AddActor(R, S, C, TEXT("Build_PowerPoleMk2"), TEXT("Recipe_PowerPoleMk2"), FTransform(C.Base + FVector(0, 0, 50)));
+		AFGBuildable* One = AddActor(R, S, C, TEXT("Build_ConstructorMk1"), TEXT("Recipe_ConstructorMk1"), FTransform(C.Base + FVector(-1500, 0, 50)));
+		AFGBuildable* Two = AddActor(R, S, C, TEXT("Build_ConstructorMk1"), TEXT("Recipe_ConstructorMk1"), FTransform(C.Base + FVector(1500, 0, 50)));
+		for (AFGBuildable* Each : { One, Two })
+		{
+			if (AFGBuildableManufacturer* Machine = Cast<AFGBuildableManufacturer>(Each))
+			{
+				Machine->SetRecipe(Recipe(Asset::IronPlate));
+			}
+			AddWire(R, S, C, Pole, Each);
+			C.Pattern.Last().bIgnored = true;
+		}
+		// The outside pole and its wire are no pieces of the pattern
+		FCopyState Aside;
+		FScene AsideScene;
+		AFGBuildable* Outside = AddActor(R, AsideScene, Aside, TEXT("Build_PowerPoleMk2"), TEXT("Recipe_PowerPoleMk2"), FTransform(C.Base + FVector(0, 4600, 50)));
+		AddWire(R, AsideScene, Aside, Outside, Pole);
+		AddControlStorages(R, S);
+	}
+
+	void AddCopyPower(FRun& R)
+	{
+		FSceneRef S = MakeShared<FScene>();
+		FCopyRef C = MakeShared<FCopyState>();
+		AddCopyScene(R, S, C, BuildPower);
+		AddCopy(R, S, C, FVector(90, 0, 0), 90.0, false);
+		AddCheckMessage(R, S, TEXT("Copied 5 buildings."));
+		AddCheckMessage(R, S, TEXT("lead out of the copy: 1."));
+		R.Steps.Add(WaitSeconds(2.0));
+		AddChecks(R, [S, C](FRun& Self)
+		{
+			CheckPattern(Self, *S, *C, TEXT("copied"));
+			CheckJoints(Self, *C, 2, TEXT("copied"));
+			TMap<const AActor*, AFGBuildable*> Pairs;
+			TArray<AFGBuildable*> Pattern;
+			PairCopies(Self, *C, Pairs, Pattern);
+			TSet<int32> Own, Copied;
+			for (const AFGBuildable* Source : Pattern)
+			{
+				const UFGCircuitConnectionComponent* A = Source->FindComponentByClass<UFGPowerConnectionComponent>();
+				const UFGCircuitConnectionComponent* B = Pairs.Contains(Source) ? Pairs[Source]->FindComponentByClass<UFGPowerConnectionComponent>() : nullptr;
+				Own.Add(A ? A->GetCircuitID() : -2);
+				Copied.Add(B ? B->GetCircuitID() : -2);
+			}
+			Self.Check(Own.Num() == 1 && Copied.Num() == 1 && Own.Intersect(Copied).IsEmpty() && *Copied.CreateConstIterator() > 0, FString::Printf(TEXT("circuits: the pattern's %d (%d), the copy's %d (%d)"),
+				*Own.CreateConstIterator(), Own.Num(), *Copied.CreateConstIterator(), Copied.Num()));
+			return EStep::Next;
+		});
+	}
+
+	// Conveyor poles, pipe and hypertube supports of set heights and tilt
+	void BuildSupports(FRun& R, FScene& S, FCopyState& C)
+	{
+		C.Base = Ground(R, S.Center);
+		const auto Raise = [](AFGBuildable* Actor)
+		{
+			if (AFGBuildablePole* Pole = Cast<AFGBuildablePole>(Actor))
+			{
+				Pole->SetPoleHeight(500.0f);
+			}
+			if (const FFloatProperty* Tilt = FindFProperty<FFloatProperty>(Actor->GetClass(), TEXT("mVerticalAngle")))
+			{
+				Tilt->SetPropertyValue_InContainer(Actor, 30.0f);
+			}
+		};
+		AddActor(R, S, C, TEXT("Build_ConveyorPole"), TEXT("Recipe_ConveyorPole"), FTransform(C.Base + FVector(-1500, 0, 50)), Raise);
+		AddActor(R, S, C, TEXT("Build_ConveyorPoleStackable"), TEXT("Recipe_ConveyorPoleStackable"), FTransform(C.Base + FVector(-900, 0, 50)));
+		AddActor(R, S, C, TEXT("Build_PipelineSupport"), TEXT("Recipe_PipeSupport"), FTransform(C.Base + FVector(-300, 0, 50)), Raise);
+		AddActor(R, S, C, TEXT("Build_PipeSupportStackable"), TEXT("Recipe_PipeSupportStackable"), FTransform(C.Base + FVector(300, 0, 50)));
+		AddActor(R, S, C, TEXT("Build_PipeHyperSupport"), TEXT("Recipe_PipeHyperSupport"), FTransform(C.Base + FVector(900, 0, 50)), Raise);
+		AddActor(R, S, C, TEXT("Build_HyperPoleStackable"), TEXT("Recipe_HyperPoleStackable"), FTransform(C.Base + FVector(1500, 0, 50)));
+		AddControlStorages(R, S);
+	}
+
+	void AddCopySupports(FRun& R)
+	{
+		FSceneRef S = MakeShared<FScene>();
+		FCopyRef C = MakeShared<FCopyState>();
+		AddCopyScene(R, S, C, BuildSupports);
+		AddCopy(R, S, C, FVector(20, 0, 0), 90.0, false);
+		AddCheckMessage(R, S, TEXT("Copied 6 buildings."));
+		AddChecks(R, [S, C](FRun& Self)
+		{
+			CheckCopies(Self, *C, true, TEXT("copied"));
+			CheckPattern(Self, *S, *C, TEXT("copied"));
+			int32 Poles = 0, Same = 0;
+			for (const FPiece& Piece : C->Pattern)
+			{
+				const AFGBuildablePole* From = Cast<AFGBuildablePole>(FindActor(Self.GetWorld(), Piece.Class, Piece.Transform.GetLocation(), 1.0));
+				const AFGBuildablePole* To = Cast<AFGBuildablePole>(FindActor(Self.GetWorld(), Piece.Class, Expected(*C, Piece).GetLocation(), 1.0));
+				if (From)
+				{
+					const FFloatProperty* Tilt = FindFProperty<FFloatProperty>(From->GetClass(), TEXT("mVerticalAngle"));
+					const bool bSame = To && To->mHeight == From->mHeight && To->mSelectedPoleVersion == From->mSelectedPoleVersion
+						&& (!Tilt || Tilt->GetPropertyValue_InContainer(To) == Tilt->GetPropertyValue_InContainer(From));
+					++Poles;
+					Same += bSame ? 1 : 0;
+					Self.Step(FString::Printf(TEXT("%s: height %.0f, look %d, tilt %.0f; the copy's height %.0f, look %d"), *Piece.Class->GetName(), From->mHeight, From->mSelectedPoleVersion,
+						Tilt ? Tilt->GetPropertyValue_InContainer(From) : 0.0f, To ? To->mHeight : -1.0f, To ? To->mSelectedPoleVersion : -1));
+				}
+			}
+			Self.Check(Poles == 3 && Same == Poles, FString::Printf(TEXT("poles with the pattern's height, look and tilt: %d of %d (want 3)"), Same, Poles));
+			return EStep::Next;
+		});
+	}
+
+	// Two hypertube entrances joined by a tube
+	void BuildHypertubes(FRun& R, FScene& S, FCopyState& C)
+	{
+		C.Base = Ground(R, S.Center);
+		AFGBuildable* From = AddActor(R, S, C, TEXT("Build_PipeHyperStart"), TEXT("Recipe_PipeHyperStart"), FTransform(C.Base + FVector(-1500, 0, 50)));
+		AFGBuildable* To = AddActor(R, S, C, TEXT("Build_PipeHyperStart"), TEXT("Recipe_PipeHyperStart"), FTransform(C.Base + FVector(1500, 1000, 50)));
+		AddControlStorages(R, S);
+		if (!R.bClient)
+		{
+			AddJoinedPipe(R, S, C, TEXT("Build_PipeHyper"), TEXT("Recipe_PipeHyper"), PipePort(From), PipePort(To));
+		}
+	}
+
+	void AddCopyHypertubes(FRun& R)
+	{
+		FSceneRef S = MakeShared<FScene>();
+		FCopyRef C = MakeShared<FCopyState>();
+		AddCopyScene(R, S, C, BuildHypertubes);
+		AddCopy(R, S, C, FVector(60, 0, 0), 90.0, false);
+		AddCheckMessage(R, S, TEXT("Copied 3 buildings."));
+		AddChecks(R, [S, C](FRun& Self)
+		{
+			CheckCopies(Self, *C, true, TEXT("copied"));
+			CheckPattern(Self, *S, *C, TEXT("copied"));
+			CheckCourses(Self, *C, 1, TEXT("copied"));
+			CheckJoints(Self, *C, 2, TEXT("copied"));
+			return EStep::Next;
+		});
+	}
+
+	// A building as the build gun makes it, through its hologram: a train platform gets its track this way
+	AFGBuildable* ConstructAsGame(FRun& R, FScene& S, FCopyState& C, const TCHAR* ClassName, const TCHAR* RecipeName, const FTransform& Transform)
+	{
+		const TSubclassOf<UFGRecipe> With = RecipeOfClass(R, GameClass(ClassName), RecipeName);
+		APawn* Pawn = R.GetPlayer() ? R.GetPlayer()->GetPawn() : nullptr;
+		AFGHologram* Hologram = With ? AFGHologram::SpawnHologramFromRecipe(With, Pawn, Transform.GetLocation(), Pawn) : nullptr;
+		AFGBuildable* Built = nullptr;
+		if (Hologram)
+		{
+			Hologram->SetActorTransform(Transform);
+			TArray<AActor*> Children;
+			Built = Cast<AFGBuildable>(Hologram->Construct(Children, FNetConstructionID()));
+			Hologram->Destroy();
+		}
+		R.Check(Built != nullptr, FString::Printf(TEXT("%s by its hologram"), ClassName));
+		if (Built)
+		{
+			S.Inside.Add(Built);
+			C.Pattern.Add(MakePiece(Built->GetClass(), Built->GetActorTransform(), false, -1.0f, Built->GetBuiltWithRecipe()));
+		}
+		return Built;
+	}
+
+	UFGRailroadTrackConnectionComponent* FreeTrackEnd(const AFGBuildableRailroadTrack* Track)
+	{
+		return !Track ? nullptr : !Track->GetConnection(0)->IsConnected() ? Track->GetConnection(0) : !Track->GetConnection(1)->IsConnected() ? Track->GetConnection(1) : nullptr;
+	}
+
+	AFGBuildableRailroadTrack* AddTrack(FRun& R, FScene& S, FCopyState& C, UFGRailroadTrackConnectionComponent* From, const FVector& End, const FVector& Arrive)
+	{
+		if (!From)
+		{
+			R.Check(false, TEXT("a free track end"));
+			return nullptr;
+		}
+		const FVector Start = From->GetConnectorLocation();
+		return Cast<AFGBuildableRailroadTrack>(AddActor(R, S, C, TEXT("Build_RailroadTrack"), TEXT("Recipe_RailroadTrack"), FTransform(Start), [&](AFGBuildable* Actor)
+		{
+			SetCourse(Actor, Start, From->GetConnectorNormal(), End, Arrive);
+			Cast<AFGBuildableRailroadTrack>(Actor)->GetConnection(0)->AddConnection(From);
+		}));
+	}
+
+	// A station with a freight platform, a track from it to a switch, two tracks behind it, a signal before it
+	void BuildRail(FRun& R, FScene& S, FCopyState& C)
+	{
+		C.Base = Ground(R, S.Center);
+		AddControlStorages(R, S);
+		AFGBuildableTrainPlatform* Station = Cast<AFGBuildableTrainPlatform>(ConstructAsGame(R, S, C, TEXT("Build_TrainStation"), TEXT("Recipe_TrainStation"), FTransform(C.Base + FVector(-2500, 0, 50))));
+		if (!Station)
+		{
+			return;
+		}
+		TInlineComponentArray<UFGTrainPlatformConnection*> Ends(Station);
+		AFGBuildableRailroadTrack* StationTrack = Station->GetTrackPosition().Track.Get();
+		R.Check(Ends.Num() == 2 && StationTrack, FString::Printf(TEXT("the station: %d platform connections, its track %s at %s"), Ends.Num(), *GetNameSafe(StationTrack),
+			StationTrack ? *StationTrack->GetActorLocation().ToCompactString() : TEXT("-")));
+		if (Ends.Num() != 2 || !StationTrack)
+		{
+			return;
+		}
+		for (const UFGTrainPlatformConnection* End : Ends)
+		{
+			R.Step(FString::Printf(TEXT("station end %s at %s, type %d, to %s, rail %s"), *End->GetName(), *End->GetComponentLocation().ToCompactString(), static_cast<int32>(End->GetConnectionType()),
+				*End->GetComponentRotation().ToCompactString(), *GetNameSafe(End->GetRailroadConnectionReference())));
+		}
+		// The platform stands on beyond one end of the station, the tracks leave from the other
+		const FVector Along = (Ends[1]->GetComponentLocation() - Ends[0]->GetComponentLocation());
+		const int32 Out = Along.X > 0.0 ? 1 : 0;
+		AFGBuildableTrainPlatform* Freight = Cast<AFGBuildableTrainPlatform>(ConstructAsGame(R, S, C, TEXT("Build_TrainDockingStation"), TEXT("Recipe_TrainDockingStation"),
+			FTransform(Station->GetActorQuat(), Station->GetActorLocation() - (Out == 1 ? Along : -Along))));
+		if (AFGBuildableRailroadTrack* FreightTrack = Freight ? Freight->GetTrackPosition().Track.Get() : nullptr)
+		{
+			TInlineComponentArray<UFGTrainPlatformConnection*> FreightEnds(Freight);
+			for (UFGTrainPlatformConnection* Each : FreightEnds)
+			{
+				if (FVector::Dist(Each->GetComponentLocation(), Ends[1 - Out]->GetComponentLocation()) < 100.0 && !Ends[1 - Out]->GetConnectedTo())
+				{
+					Ends[1 - Out]->AttachToConnection(Each);
+				}
+			}
+			for (const int32 A : { 0, 1 })
+			{
+				for (const int32 B : { 0, 1 })
+				{
+					if (FVector::Dist(FreightTrack->GetConnection(A)->GetConnectorLocation(), StationTrack->GetConnection(B)->GetConnectorLocation()) < 50.0
+						&& !FreightTrack->GetConnection(A)->GetConnections().Contains(StationTrack->GetConnection(B)))
+					{
+						FreightTrack->GetConnection(A)->AddConnection(StationTrack->GetConnection(B));
+					}
+				}
+			}
+		}
+		UFGRailroadTrackConnectionComponent* Leave = FreeTrackEnd(StationTrack);
+		if (!Leave)
+		{
+			R.Check(false, TEXT("a free end of the station's track"));
+			return;
+		}
+		const FVector Way = Leave->GetConnectorNormal();
+		const FVector Side = FVector::CrossProduct(FVector::UpVector, Way);
+		const FVector Switch = Leave->GetConnectorLocation() + Way * 1300.0;
+		AFGBuildableRailroadTrack* Trunk = AddTrack(R, S, C, Leave, Switch, Way);
+		AFGBuildableRailroadTrack* Straight = Trunk ? AddTrack(R, S, C, Trunk->GetConnection(1), Switch + Way * 2400.0, Way) : nullptr;
+		AFGBuildableRailroadTrack* Branch = Trunk ? AddTrack(R, S, C, Trunk->GetConnection(1), Switch + Way * 2400.0 + Side * 800.0, Way) : nullptr;
+		if (!Straight || !Branch)
+		{
+			R.Check(false, TEXT("the tracks behind the switch"));
+			return;
+		}
+		AFGBuildableRailroadSwitchControl* Control = Cast<AFGBuildableRailroadSwitchControl>(AddActor(R, S, C, TEXT("Build_RailroadSwitchControl"), TEXT("Recipe_RailroadSwitchControl"),
+			FTransform(Switch - Side * 300.0), [Trunk](AFGBuildable* Actor) { Cast<AFGBuildableRailroadSwitchControl>(Actor)->AddControlledConnection(Trunk->GetConnection(1)); }));
+		if (Control)
+		{
+			Control->SetSwitchPosition(1);
+		}
+		AddActor(R, S, C, TEXT("Build_RailroadBlockSignal"), TEXT("Recipe_RailroadBlockSignal"), FTransform(Way.Rotation(), Leave->GetConnectorLocation() + Side * 300.0), [Leave, Trunk](AFGBuildable* Actor)
+		{
+			const auto Set = [Actor](const TCHAR* Name, UObject* Value)
+			{
+				const FProperty* Property = Actor->GetClass()->FindPropertyByName(Name);
+				if (const FArrayProperty* Array = CastField<FArrayProperty>(Property))
+				{
+					FScriptArrayHelper_InContainer Values(Array, Actor);
+					CastFieldChecked<FObjectPropertyBase>(Array->Inner)->SetObjectPropertyValue(Values.GetRawPtr(Values.AddValue()), Value);
+				}
+				else if (const FObjectPropertyBase* Single = CastField<FObjectPropertyBase>(Property))
+				{
+					Single->SetObjectPropertyValue_InContainer(Actor, Value);
+				}
+			};
+			Set(TEXT("mOwningConnection"), Leave);
+			Set(TEXT("mGuardedConnections"), Leave);
+			Set(TEXT("mObservedConnections"), Trunk->GetConnection(0));
+		});
+	}
+
+	void AddCopyRail(FRun& R)
+	{
+		FSceneRef S = MakeShared<FScene>();
+		FCopyRef C = MakeShared<FCopyState>();
+		AddCopyScene(R, S, C, BuildRail);
+		AddCopy(R, S, C, FVector(90, 0, 0), 90.0, false);
+		// Station, platform, three tracks, switch, signal; the platforms' own tracks are parts of them
+		AddCheckMessage(R, S, TEXT("Copied 7 buildings."));
+		R.Steps.Add(WaitSeconds(3.0));
+		AddChecks(R, [S, C](FRun& Self)
+		{
+			CheckCopies(Self, *C, true, TEXT("copied"));
+			CheckPattern(Self, *S, *C, TEXT("copied"));
+			CheckCourses(Self, *C, 3, TEXT("copied"));
+			TMap<const AActor*, AFGBuildable*> Pairs;
+			TArray<AFGBuildable*> Pattern;
+			PairCopies(Self, *C, Pairs, Pattern);
+			// Platform to platform, their tracks, the trunk, and both tracks behind the switch; the platforms' plugs come on top
+			CheckJoints(Self, *C, 5, TEXT("copied"));
+			TSet<int32> Graphs, Copied;
+			for (const AFGBuildable* Source : Pattern)
+			{
+				const AFGBuildable* Copy = Pairs.FindRef(Source);
+				if (const AFGBuildableRailroadTrack* Track = Cast<AFGBuildableRailroadTrack>(Source))
+				{
+					Graphs.Add(Track->GetTrackGraphID());
+					Copied.Add(Copy ? Cast<AFGBuildableRailroadTrack>(Copy)->GetTrackGraphID() : -2);
+				}
+				if (const AFGBuildableRailroadSwitchControl* Control = Cast<AFGBuildableRailroadSwitchControl>(Source))
+				{
+					const AFGBuildableRailroadSwitchControl* Other = Cast<AFGBuildableRailroadSwitchControl>(Copy);
+					Self.Check(Other && Other->GetControlledConnections().Num() == 1 && Other->GetSwitchPosition() == Control->GetSwitchPosition() && Other->GetNumSwitchPositions() == Control->GetNumSwitchPositions(),
+						FString::Printf(TEXT("switch: position %d of %d, the copy's %d of %d, turns %d connections"), Control->GetSwitchPosition(), Control->GetNumSwitchPositions(),
+							Other ? Other->GetSwitchPosition() : -1, Other ? Other->GetNumSwitchPositions() : -1, Other ? Other->GetControlledConnections().Num() : -1));
+				}
+				if (const AFGBuildableRailroadSignal* Signal = Cast<AFGBuildableRailroadSignal>(Source))
+				{
+					const AFGBuildableRailroadSignal* Other = Cast<AFGBuildableRailroadSignal>(Copy);
+					Self.Check(Other && Other->HasValidConnections() && Other->GetBlockValidation() == Signal->GetBlockValidation() && Other->GetAspect() == Signal->GetAspect()
+						&& Pairs.FindRef(Signal->GetGuardedConnections()[0]->GetOwner()) == Other->GetGuardedConnections()[0]->GetOwner(),
+						FString::Printf(TEXT("signal: validation %d, aspect %d, the copy's %d, %d"), static_cast<int32>(Signal->GetBlockValidation()), static_cast<int32>(Signal->GetAspect()),
+							Other ? static_cast<int32>(Other->GetBlockValidation()) : -1, Other ? static_cast<int32>(Other->GetAspect()) : -1));
+				}
+				if (const AFGBuildableRailroadStation* Station = Cast<AFGBuildableRailroadStation>(Source))
+				{
+					const AFGBuildableRailroadStation* Other = Cast<AFGBuildableRailroadStation>(Copy);
+					const AFGTrainStationIdentifier* Name = Other ? Other->GetStationIdentifier() : nullptr;
+					Self.Check(Name && Station->GetStationIdentifier() && Name != Station->GetStationIdentifier(), FString::Printf(TEXT("station '%s', the copy is a station of its own: '%s'"),
+						Station->GetStationIdentifier() ? *Station->GetStationIdentifier()->GetStationName().ToString() : TEXT("-"), Name ? *Name->GetStationName().ToString() : TEXT("-")));
+				}
+			}
+			Self.Check(Graphs.Num() == 1 && Copied.Num() == 1 && Graphs.Intersect(Copied).IsEmpty(), FString::Printf(TEXT("track graphs: the pattern's %d (%d), the copy's %d (%d)"),
+				*Graphs.CreateConstIterator(), Graphs.Num(), *Copied.CreateConstIterator(), Copied.Num()));
+			return EStep::Next;
+		});
+	}
+
+	// A miner with a belt to a container
+	void BuildLimited(FRun& R, FScene& S, FCopyState& C)
+	{
+		BuildBasic(R, S, C);
+		AFGBuildable* Miner = AddActor(R, S, C, TEXT("Build_MinerMk1"), TEXT("Recipe_MinerMk1"), FTransform(C.Base + FVector(1800, -1800, 50)));
+		AFGBuildable* Box = AddActor(R, S, C, TEXT("Build_StorageContainerMk1"), TEXT("Recipe_StorageContainerMk1"), FTransform(C.Base + FVector(1800, 1200, 50)));
+		if (!R.bClient)
+		{
+			AddJoinedBelt(R, S, C, BeltPort(Miner, EFactoryConnectionDirection::FCD_OUTPUT), BeltPort(Box, EFactoryConnectionDirection::FCD_INPUT));
+			C.Pattern.Last().bIgnored = true;
+		}
+	}
+
+	void AddCopySkipsLimited(FRun& R)
+	{
+		FSceneRef S = MakeShared<FScene>();
+		FCopyRef C = MakeShared<FCopyState>();
+		AddCopyScene(R, S, C, BuildLimited);
+		AddCopy(R, S, C, FVector(90, 0, 0), 0.0, false);
+		AddCheckMessage(R, S, TEXT("Copied 11 buildings."));
+		AddCheckMessage(R, S, TEXT("lead out of the copy: 1."));
+		AddCheckMessage(R, S, TEXT("because the game limits them: 1."));
+		AddChecks(R, [S, C](FRun& Self)
+		{
+			CheckCopies(Self, *C, true, TEXT("copied"));
+			CheckPattern(Self, *S, *C, TEXT("copied"));
 			return EStep::Next;
 		});
 	}
@@ -6247,7 +7028,7 @@ namespace
 		TSharedRef<int32> Saved = MakeShared<int32>(-1);
 		AddCopyScene(R, S, C, BuildBasic);
 		AddCopy(R, S, C, FVector(20, 0, 0), 0.0, false);
-		AddCheckMessage(R, S, TEXT("Copied 9 buildings."));
+		AddCheckMessage(R, S, TEXT("Copied 10 buildings."));
 		AddChecks(R, [C](FRun& Self)
 		{
 			CheckCopies(Self, *C, true, TEXT("copied"));
@@ -8783,6 +9564,41 @@ namespace
 		{
 			R.StepTimeoutSec = 60.0;
 			AddDismantleProbe(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("CopyBelts") || R.Scenario == TEXT("CopyBeltsRotate"))
+		{
+			AddCopyBelts(R, R.Scenario == TEXT("CopyBelts") ? 0.0 : 90.0);
+			return true;
+		}
+		if (R.Scenario == TEXT("CopyPipes"))
+		{
+			AddCopyPipes(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("CopyPower"))
+		{
+			AddCopyPower(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("CopySupports"))
+		{
+			AddCopySupports(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("CopyHypertubes"))
+		{
+			AddCopyHypertubes(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("CopyRail"))
+		{
+			AddCopyRail(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("CopySkipsLimited"))
+		{
+			AddCopySkipsLimited(R);
 			return true;
 		}
 		if (R.Scenario == TEXT("CopyBasic"))

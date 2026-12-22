@@ -104,6 +104,14 @@ struct AREAACTIONSREBORN_API FAreaActionsResult
 	UPROPERTY(BlueprintReadOnly, Category = "Area Actions")
 	int32 Skipped = 0;
 
+	// Copy, Fill: belts, pipes, tracks and wires left out because they lead out of the copy, and buildings the game limits (HUB, Space
+	// Elevator, extractors), of the pattern
+	UPROPERTY(BlueprintReadOnly, Category = "Area Actions")
+	int32 SkippedConnections = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Area Actions")
+	int32 SkippedLimited = 0;
+
 	// Changed buildings per class
 	UPROPERTY(BlueprintReadOnly, Category = "Area Actions")
 	TArray<FAreaActionsClassCount> Counts;

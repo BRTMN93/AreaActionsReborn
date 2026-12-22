@@ -97,6 +97,8 @@ private:
 	void Open();
 
 	AreaActionsBuildings::FCollector Collector;
+	AreaActionsBuildings::FLinker Linker;
+	bool bLinked = false;
 	AreaActionsBuildings::FFrameBuilder FrameBuilder;
 	bool bCollected = false;
 	double GatherStarted = 0.0;

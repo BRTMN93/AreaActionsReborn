@@ -269,7 +269,7 @@ bool AAreaActionsEquipment::GetLocalBox(const AFGBuildable* Buildable, FBox& Out
 		return true;
 	}
 	// The class default's bounds say nothing of a belt's or a wire's shape; the buildings skipped for being one of a kind are boxes as any
-	if (AreaActionsBuildings::ShouldIgnore(Buildable->GetClass()) && !AreaActionsBuildings::IsSingleInstance(Buildable->GetClass()))
+	if (AreaActionsBuildings::IsOutOfFrame(Buildable->GetClass()) && !AreaActionsBuildings::IsSingleInstance(Buildable->GetClass()))
 	{
 		return false;
 	}

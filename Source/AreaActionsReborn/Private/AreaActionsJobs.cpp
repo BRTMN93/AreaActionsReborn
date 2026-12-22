@@ -15,6 +15,7 @@
 #include "FGInventoryComponent.h"
 #include "EngineUtils.h"
 #include "Algo/Count.h"
+#include "Algo/StableSort.h"
 #include "Buildables/FGBuildableWire.h"
 #include "FGCircuitConnectionComponent.h"
 #include "FGLightweightBuildableSubsystem.h"
@@ -621,6 +622,16 @@ namespace
 					return false;
 				}
 				bCollected = true;
+			}
+			if (!bLinked)
+			{
+				if (!Linker.Step(Area, Buildings, EndTime))
+				{
+					return false;
+				}
+				bLinked = true;
+				Result.SkippedConnections = Linker.SkippedConnections;
+				Result.SkippedLimited = Linker.SkippedLimited;
 				if (!CheckCount())
 				{
 					return true;
@@ -652,10 +663,14 @@ namespace
 				{
 					++Unpaid;
 				}
-				else if (!bRefused && AreaActionsBuildings::Spawn(World, Source, Copy.Transform))
+				else if (!bRefused && AreaActionsBuildings::Spawn(World, Source, Copy.Transform, &Copy, &Built))
 				{
-					++Result.Buildings;
-					Result.AddCount(Source.Class);
+					// A platform's track is a part of the platform
+					if (!AreaActionsBuildings::IsPlatformTrack(Source.Actor.Get()))
+					{
+						++Result.Buildings;
+						Result.AddCount(Source.Class);
+					}
 					if (Cost)
 					{
 						for (const TPair<TSubclassOf<UFGItemDescriptor>, int32>& Entry : *Cost)
@@ -748,7 +763,9 @@ namespace
 			}
 			// shortcut: DropDuplicates walks every standing building of the copied classes in this one frame (it keeps only those in the
 			// copies' box); fine to some 140k buildings (BigSave), split it when bigger saves show long frames
-			AreaActionsBuildings::DropDuplicates(World, Buildings, Planned, Copies);
+			AreaActionsBuildings::DropDuplicates(World, Buildings, Planned, Copies, &Built);
+			// What joins buildings comes after the buildings it joins
+			Algo::StableSortBy(Copies, [this](const AreaActionsBuildings::FPlanned& Copy) { return AreaActionsBuildings::GetPhase(Buildings[Copy.Source]); });
 			const AFGCharacterPlayer* Player = Character.Get();
 			const UFGInventoryComponent* Inventory = Player ? Player->GetInventory() : nullptr;
 			if (Copies.IsEmpty() || !bUseCost || (Inventory && Inventory->GetNoBuildCost()))
@@ -793,6 +810,9 @@ namespace
 		double ContainerDistance;
 		AreaActionsBuildings::FCollector Collector;
 		TArray<AreaActionsBuildings::FSnapshot> Buildings;
+		AreaActionsBuildings::FLinker Linker;
+		bool bLinked = false;
+		AreaActionsBuildings::FBuilt Built;
 		AreaActionsBuildings::FFrameBuilder FrameBuilder;
 		bool bPlanned = false;
 		TArray<AreaActionsBuildings::FPlanned> Copies;

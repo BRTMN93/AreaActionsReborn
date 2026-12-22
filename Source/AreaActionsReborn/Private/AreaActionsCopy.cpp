@@ -88,8 +88,10 @@ void AAreaActionsPreview::Show(const TArray<AreaActionsBuildings::FSnapshot>& Bu
 	for (const AreaActionsBuildings::FPlanned& Copy : Copies)
 	{
 		const AreaActionsBuildings::FSnapshot& Source = Buildings[Copy.Source];
-		// The game's hologram shows the class at its defaults: a building with data of its own (a beam's length) keeps the meshes
-		const TSubclassOf<UFGRecipe> Recipe = Holograms.Num() < MaxHolograms && !Source.TypeData.IsValid() ? AreaActionsBuildings::GetRecipe(GetWorld(), Source) : nullptr;
+		// The game's hologram shows the class at its defaults: a building with data of its own (a beam's length, a pole's height, a belt's
+		// course) keeps the meshes
+		const bool bShaped = Source.Wiring && (Source.Wiring->bConnector || !Source.Wiring->Properties.IsEmpty());
+		const TSubclassOf<UFGRecipe> Recipe = Holograms.Num() < MaxHolograms && !Source.TypeData.IsValid() && !bShaped ? AreaActionsBuildings::GetRecipe(GetWorld(), Source) : nullptr;
 		AFGHologram* Hologram = Recipe ? AFGHologram::SpawnHologramFromRecipe(Recipe, this, Copy.Transform.GetLocation(), Pawn) : nullptr;
 		if (Hologram && !Hologram->GetHologramChildren().IsEmpty())
 		{
@@ -151,7 +153,7 @@ void AAreaActionsPreview::Show(const TArray<AreaActionsBuildings::FSnapshot>& Bu
 				Component->SetupAttachment(RootComponent);
 				Component->RegisterComponent();
 			}
-			Component->AddInstance(Part.Value * Copy.Transform, true);
+			Component->AddInstance(Part.Value * FTransform(Copy.Turn * Source.Transform.GetRotation(), Copy.Transform.GetLocation(), Copy.Transform.GetScale3D()), true);
 		}
 		++Ghosts;
 	}
@@ -208,7 +210,9 @@ void UAreaActionPlaceCopies::Gather()
 	{
 		bCollected = Collector.Step(Shell->GetWorld(), Shell->GetArea(), Buildings, EndTime);
 	}
-	const bool bDone = bCollected && FrameBuilder.Step(Buildings, EndTime);
+	// The server leaves out what leads out of the area; so does the preview
+	bLinked = bLinked || (bCollected && Linker.Step(Shell->GetArea(), Buildings, EndTime));
+	const bool bDone = bLinked && FrameBuilder.Step(Buildings, EndTime);
 	++GatherFrames;
 	GatherMaxMs = FMath::Max(GatherMaxMs, (FPlatformTime::Seconds() - SliceStart) * 1000.0);
 	Shell->GetWorldTimerManager().SetTimerForNextTick(FTimerDelegate::CreateUObject(this, bDone ? &UAreaActionPlaceCopies::Open : &UAreaActionPlaceCopies::Gather));
@@ -395,9 +399,22 @@ void UAreaActionPlaceCopies::OnResult(const FAreaActionsResult& Result)
 	switch (Result.Code)
 	{
 	case EAreaActionsResultCode::Ok:
-		Shell->ShowMessage(bFill ? LOCTEXT("FillDone", "Fill complete") : LOCTEXT("CopyDone", "Copy complete"),
-			FText::Format(bFill ? LOCTEXT("Filled", "Filled with {Count} buildings.") : LOCTEXT("Copied", "Copied {Count} buildings."), FFormatNamedArguments{ { TEXT("Count"), Result.Buildings } }));
+	{
+		FString Text = FText::Format(bFill ? LOCTEXT("Filled", "Filled with {Count} buildings.") : LOCTEXT("Copied", "Copied {Count} buildings."),
+			FFormatNamedArguments{ { TEXT("Count"), Result.Buildings } }).ToString();
+		if (Result.SkippedConnections > 0)
+		{
+			Text += TEXT("\n") + FText::Format(LOCTEXT("SkippedConnections", "Belts, pipes, tracks and wires left out because they lead out of the copy: {Count}."),
+				FFormatNamedArguments{ { TEXT("Count"), Result.SkippedConnections } }).ToString();
+		}
+		if (Result.SkippedLimited > 0)
+		{
+			Text += TEXT("\n") + FText::Format(LOCTEXT("SkippedLimited", "Buildings left out because the game limits them: {Count}."),
+				FFormatNamedArguments{ { TEXT("Count"), Result.SkippedLimited } }).ToString();
+		}
+		Shell->ShowMessage(bFill ? LOCTEXT("FillDone", "Fill complete") : LOCTEXT("CopyDone", "Copy complete"), FText::FromString(Text));
 		return;
+	}
 	case EAreaActionsResultCode::NothingInArea:
 		Shell->ShowMessage(Failed, LOCTEXT("NoBuildings", "No buildings in the area"));
 		return;
