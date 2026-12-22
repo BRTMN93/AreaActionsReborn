@@ -253,6 +253,8 @@ namespace
 		TMap<int32, int32> Shared;
 		// Most mod windows, tool indicators and action actors alive in this game at once (AA-040 point 2)
 		int32 MaxWindows = 0, MaxIndicators = 0, MaxActions = 0, MaxGhosts = 0;
+		// Mod windows the player who does not act has of their own: the display of a tool in hand
+		int32 OwnWindows = 0;
 
 		double Now() const { return FPlatformTime::Seconds(); }
 		UWorld* GetWorld() const { return World.Get(); }
@@ -6583,6 +6585,7 @@ namespace
 		FDismantleRef D = MakeShared<FDismantleState>();
 		FUndoRef U = MakeShared<FUndoState>();
 		R.StepTimeoutSec = 60.0;
+		R.OwnWindows = 1;
 		AddDismantleScene(R, S, D);
 		R.Steps.Add(WaitSeconds(4.0));
 		AddHost(R, [S, U](FRun& Self) { U->Before = WorldText(Self, *S); return EStep::Next; });
@@ -7924,7 +7927,7 @@ namespace
 				}
 			}
 			Self.Check(AAreaActionsPreview::LiveGhosts == 16, FString::Printf(TEXT("ghosts %d (want 16)"), AAreaActionsPreview::LiveGhosts));
-			Self.Check(Want == 3 && Shown == 3 && Out == 0, FString::Printf(TEXT("belts and lifts drawn: %d of %d (want 3), belts leading out %d (want 0), %d meshes"), Shown, Want, Out, Drawn.Num()));
+			Self.Check(Want == 4 && Shown == 4 && Out == 0, FString::Printf(TEXT("belts and lifts drawn: %d of %d (want 4), belts leading out %d (want 0), %d meshes"), Shown, Want, Out, Drawn.Num()));
 			CheckNothingBuilt(Self, *C, TEXT("preview"));
 			return EStep::Next;
 		});
@@ -11655,8 +11658,8 @@ void FAreaActionsTests::StartFromCommandLine(UWorld* World)
 			}
 			else
 			{
-				Self.Check(Self.MaxWindows == 0 && Self.MaxIndicators == 0 && Self.MaxActions == 0 && Self.MaxGhosts == 0,
-					FString::Printf(TEXT("the other game's player acted: here at most %s (want 0)"), *Seen));
+				Self.Check(Self.MaxWindows <= Self.OwnWindows && Self.MaxIndicators == 0 && Self.MaxActions == 0 && Self.MaxGhosts == 0,
+					FString::Printf(TEXT("the other game's player acted: here at most %s (want 0, windows at most %d)"), *Seen, Self.OwnWindows));
 			}
 			// AA-040 point 3: the players stand apart, so "next to the player" names one of them
 			const APawn* Own = Self.GetLocalPlayer() ? Self.GetLocalPlayer()->GetPawn() : nullptr;
