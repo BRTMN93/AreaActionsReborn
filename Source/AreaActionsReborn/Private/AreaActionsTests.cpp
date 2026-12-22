@@ -4493,11 +4493,6 @@ namespace
 		return Built;
 	}
 
-	UFGRailroadTrackConnectionComponent* FreeTrackEnd(const AFGBuildableRailroadTrack* Track)
-	{
-		return !Track ? nullptr : !Track->GetConnection(0)->IsConnected() ? Track->GetConnection(0) : !Track->GetConnection(1)->IsConnected() ? Track->GetConnection(1) : nullptr;
-	}
-
 	AFGBuildableRailroadTrack* AddTrack(FRun& R, FScene& S, FCopyState& C, UFGRailroadTrackConnectionComponent* From, const FVector& End, const FVector& Arrive)
 	{
 		if (!From)
@@ -4518,7 +4513,7 @@ namespace
 	{
 		C.Base = Ground(R, S.Center);
 		AddControlStorages(R, S);
-		AFGBuildableTrainPlatform* Station = Cast<AFGBuildableTrainPlatform>(ConstructAsGame(R, S, C, TEXT("Build_TrainStation"), TEXT("Recipe_TrainStation"), FTransform(C.Base + FVector(-2500, 0, 50))));
+		AFGBuildableTrainPlatform* Station = Cast<AFGBuildableTrainPlatform>(ConstructAsGame(R, S, C, TEXT("Build_TrainStation"), TEXT("Recipe_TrainStation"), FTransform(C.Base + FVector(-1500, 0, 50))));
 		if (!Station)
 		{
 			return;
@@ -4563,12 +4558,13 @@ namespace
 				}
 			}
 		}
-		UFGRailroadTrackConnectionComponent* Leave = FreeTrackEnd(StationTrack);
-		if (!Leave)
-		{
-			R.Check(false, TEXT("a free end of the station's track"));
-			return;
-		}
+		// The end of the station's track away from the platform
+		const int32 Away = FVector::DistSquared(StationTrack->GetConnection(0)->GetConnectorLocation(), Ends[Out]->GetComponentLocation())
+			< FVector::DistSquared(StationTrack->GetConnection(1)->GetConnectorLocation(), Ends[Out]->GetComponentLocation()) ? 0 : 1;
+		UFGRailroadTrackConnectionComponent* Leave = StationTrack->GetConnection(Away);
+		R.Check(!Leave->IsConnected() && StationTrack->GetConnection(1 - Away)->IsConnected() && Ends[1 - Out]->GetConnectedTo(),
+			FString::Printf(TEXT("the station's track: free end %d, joined to the platform's %d, platforms joined %d"), !Leave->IsConnected(), StationTrack->GetConnection(1 - Away)->IsConnected(),
+				Ends[1 - Out]->GetConnectedTo() != nullptr));
 		const FVector Way = Leave->GetConnectorNormal();
 		const FVector Side = FVector::CrossProduct(FVector::UpVector, Way);
 		const FVector Switch = Leave->GetConnectorLocation() + Way * 1300.0;
