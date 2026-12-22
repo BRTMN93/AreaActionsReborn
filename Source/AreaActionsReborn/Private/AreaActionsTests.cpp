@@ -4473,7 +4473,16 @@ namespace
 		const FString Save = TEXT("AATest_") + R.Scenario;
 		AddSaveAndLoad(R, Save);
 		R.Steps.Add(WaitSeconds(2.0));
-		R.Steps.Add([C, Joints](FRun& Self) { CheckJoints(Self, *C, Joints, TEXT("loaded")); return EStep::Next; });
+		R.Steps.Add([C, Joints](FRun& Self)
+		{
+			// The load may have replaced the classes
+			for (FPiece& Piece : C->Pattern)
+			{
+				Piece.Resolve();
+			}
+			CheckJoints(Self, *C, Joints, TEXT("loaded"));
+			return EStep::Next;
+		});
 		if (bBelts)
 		{
 			AddBeltRuns(R, C);
