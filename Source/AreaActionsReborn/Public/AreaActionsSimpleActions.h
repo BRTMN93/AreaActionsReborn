@@ -2,8 +2,11 @@
 
 #include "CoreMinimal.h"
 #include "AreaActionBase.h"
+#include "AreaActionsBuildings.h"
 #include "AreaActionsSimpleActions.generated.h"
 
+class AFGCharacterPlayer;
+class UFGBuildGunStateDismantle;
 class UFGRecipe;
 class UUserWidget;
 
@@ -89,6 +92,34 @@ public:
 	void Undo();
 	UFUNCTION()
 	void Cancel();
+};
+
+// The area's buildings into the selection of the Build Gun's dismantle mode, on the player's own machine: the dismantling, its refund and its
+// checks on the server are the game's. The tool goes out of the player's hands for the Build Gun, and this action with it, so the marking
+// goes on without either
+UCLASS()
+class AREAACTIONSREBORN_API UAreaActionSelectDismantle : public UAreaAction
+{
+	GENERATED_BODY()
+
+public:
+	virtual void Start() override;
+
+	// The game's limit of one selection in this mode, and what is selected now (for the test mode)
+	static int32 GetLimit(const UFGBuildGunStateDismantle* State);
+	static int32 GetSelected(const UFGBuildGunStateDismantle* State);
+	// The player's Build Gun when it is out and in its dismantle mode, else null
+	static UFGBuildGunStateDismantle* GetState(const AFGCharacterPlayer* Player);
+
+private:
+	// The buildings of the area, a slice a frame
+	void Gather();
+	struct FMarking;
+	// The next slice of the marking, once the Build Gun is out; false when it is over
+	static bool Mark(FMarking& Marking);
+
+	AreaActionsBuildings::FCollector Collector;
+	TArray<AreaActionsBuildings::FSnapshot> Buildings;
 };
 
 // "Load" or "Unload", then the request; closing the window cancels

@@ -2,6 +2,11 @@
 #include "AreaActionsLog.h"
 #include "AreaActionsRCO.h"
 #include "AreaActionsEquipment.h"
+#include "AreaActionsServerSubsystem.h"
+#include "Equipment/FGBuildGun.h"
+#include "Equipment/FGBuildGunDismantle.h"
+#include "FGLightweightBuildableSubsystem.h"
+#include "TimerManager.h"
 #include "FGCharacterPlayer.h"
 #include "FGInventoryComponent.h"
 #include "Buildables/FGBuildable.h"
@@ -351,6 +356,127 @@ void UAreaActionUndoDismantle::OnResult(const FAreaActionsResult& Result)
 			FText::Format(LOCTEXT("UndoSkipped", "{Skipped} {Skipped}|plural(one=building,other=buildings) could not be put back: the place is taken, or the game refused."), Arguments));
 	}
 	Shell->ShowMessage(LOCTEXT("UndoneTitle", "Dismantle undone"), Message);
+}
+
+// Of a frame, for gathering and marking (ms)
+static constexpr double SelectSliceMs = 5.0;
+
+struct UAreaActionSelectDismantle::FMarking
+{
+	TWeakObjectPtr<AFGCharacterPlayer> Player;
+	TArray<AreaActionsBuildings::FSnapshot> Buildings;
+	int32 Next = 0;
+	int32 Marked = 0;
+	int32 Refused = 0;
+	double Started = 0.0;
+	double MaxMs = 0.0;
+	bool bOut = false;
+};
+
+void UAreaActionSelectDismantle::Start()
+{
+	Gather();
+}
+
+void UAreaActionSelectDismantle::Gather()
+{
+	FAreaActionsModTime ModTime;
+	AAreaActionBase* Shell = GetActiveShell();
+	const APlayerController* Owner = Shell ? Cast<APlayerController>(Shell->GetOwner()) : nullptr;
+	AFGCharacterPlayer* Player = Owner ? Cast<AFGCharacterPlayer>(Owner->GetPawn()) : nullptr;
+	if (!Player)
+	{
+		return;
+	}
+	if (!Collector.Step(Shell->GetWorld(), Shell->GetArea(), Buildings, FPlatformTime::Seconds() + SelectSliceMs / 1000.0))
+	{
+		Shell->GetWorldTimerManager().SetTimerForNextTick(FTimerDelegate::CreateUObject(this, &UAreaActionSelectDismantle::Gather));
+		return;
+	}
+	if (Buildings.IsEmpty())
+	{
+		Shell->ShowMessage(LOCTEXT("SelectNoneTitle", "Couldn't select"), LOCTEXT("NoBuildings", "No buildings in the area"));
+		return;
+	}
+	TSharedRef<FMarking> Marking = MakeShared<FMarking>();
+	Marking->Player = Player;
+	Marking->Buildings = MoveTemp(Buildings);
+	Marking->Started = FPlatformTime::Seconds();
+	UWorld* World = Shell->GetWorld();
+	TSharedRef<TFunction<void()>> Step = MakeShared<TFunction<void()>>();
+	*Step = [World, Marking, Weak = TWeakPtr<TFunction<void()>>(Step)]()
+	{
+		if (Mark(*Marking))
+		{
+			World->GetTimerManager().SetTimerForNextTick([Step = Weak.Pin()]() { (*Step)(); });
+		}
+	};
+	World->GetTimerManager().SetTimerForNextTick([Step]() { (*Step)(); });
+	// The game's own key for the dismantle mode: it puts the tool away, which ends this action
+	Player->HotKeyDismantle();
+}
+
+UFGBuildGunStateDismantle* UAreaActionSelectDismantle::GetState(const AFGCharacterPlayer* Player)
+{
+	AFGBuildGun* Gun = Player && Player->IsBuildGunEquipped() ? Player->GetBuildGun() : nullptr;
+	return Gun && Gun->IsInState(EBuildGunState::BGS_DISMANTLE) ? Cast<UFGBuildGunStateDismantle>(Gun->GetCurrentState()) : nullptr;
+}
+
+int32 UAreaActionSelectDismantle::GetLimit(const UFGBuildGunStateDismantle* State)
+{
+	return State ? State->GetMaxNumPendingDismantleActors() : 0;
+}
+
+int32 UAreaActionSelectDismantle::GetSelected(const UFGBuildGunStateDismantle* State)
+{
+	return State ? State->GetNumPendingDismantleActors(false) : 0;
+}
+
+bool UAreaActionSelectDismantle::Mark(FMarking& Marking)
+{
+	FAreaActionsModTime ModTime;
+	AFGCharacterPlayer* Player = Marking.Player.Get();
+	UFGBuildGunStateDismantle* State = GetState(Player);
+	const double Start = FPlatformTime::Seconds();
+	if (!State)
+	{
+		// The Build Gun comes out over a few frames (a client's through its server); put away again, the marking is over
+		return Player && !Marking.bOut && Start - Marking.Started < 5.0;
+	}
+	if (!Marking.bOut)
+	{
+		Marking.bOut = true;
+		UE_LOG(LogAreaActionsCpp, Display, TEXT("Select for Dismantle: the Build Gun is out after %.2f s, its limit %d, %d buildings to mark"), Start - Marking.Started, GetLimit(State), Marking.Buildings.Num());
+	}
+	AFGLightweightBuildableSubsystem* Lightweights = AFGLightweightBuildableSubsystem::Get(Player->GetWorld());
+	while (Marking.Next < Marking.Buildings.Num() && FPlatformTime::Seconds() < Start + SelectSliceMs / 1000.0)
+	{
+		const AreaActionsBuildings::FSnapshot& Building = Marking.Buildings[Marking.Next++];
+		AFGBuildable* Actor = Building.Actor.Get();
+		if (Building.LightweightIndex != INDEX_NONE)
+		{
+			// The game's own stand-in actor, which its dismantle mode selects too when the player points at a lightweight building
+			FRuntimeBuildableInstanceData* Data = Lightweights ? Lightweights->GetRuntimeDataForBuildableClassAndIndex(Building.Class, Building.LightweightIndex) : nullptr;
+			bool bSpawned = false;
+			const FInstanceToTemporaryBuildable* StandIn = Data && Data->IsValid() && Data->Transform.Equals(Building.Transform, 0.01)
+				? Lightweights->FindOrSpawnBuildableForRuntimeData(Building.Class, Data, Building.LightweightIndex, bSpawned) : nullptr;
+			Actor = StandIn ? StandIn->Buildable.Get() : nullptr;
+		}
+		const int32 Before = GetSelected(State);
+		if (IsValid(Actor) && !Actor->GetIsDismantled() && State->CanDismantleActor(Actor))
+		{
+			State->AddPendingDismantleActor(Actor);
+		}
+		(GetSelected(State) > Before ? Marking.Marked : Marking.Refused)++;
+	}
+	Marking.MaxMs = FMath::Max(Marking.MaxMs, (FPlatformTime::Seconds() - Start) * 1000.0);
+	if (Marking.Next < Marking.Buildings.Num())
+	{
+		return true;
+	}
+	UE_LOG(LogAreaActionsCpp, Display, TEXT("Select for Dismantle: %d of %d marked, %d refused, %d in the selection, limit %d, longest slice %.2f ms"), Marking.Marked, Marking.Buildings.Num(),
+		Marking.Refused, GetSelected(State), GetLimit(State), Marking.MaxMs);
+	return false;
 }
 
 void UAreaActionSetStationMode::Start()

@@ -30,19 +30,26 @@ The tool's menu has two links in its bottom right corner, both open in your brow
 - Satisfactory 1.x, changelist 520140 or newer
 - Satisfactory Mod Loader (SML) 3.12.1 or newer
 
-## Settings for a server
+## Limits
 
-Console variables, with their defaults:
+The mod's page in the game's mod settings has a section "Limits". In multiplayer the values of the host or of the dedicated server count,
+not those of the players who join; only the last one belongs to each player's own game.
 
-| Variable | Default | Meaning |
-|---|---|---|
-| `AreaActions.ServerBudgetMs` | 2.0 | Time per frame the server spends on area actions, for all players together (ms) |
-| `AreaActions.MaxSpawnPerRequest` | 10000 | Most buildings one Copy or Fill may build |
-| `AreaActions.DismantleActorsPerFrame` | 25 | Most building actors one Mass Dismantle takes down in a frame |
-| `AreaActions.MaxCorners` | 256 | Most corners an area may have |
-| `AreaActions.MaxDistance` | 0 | Farthest an area may be from the player (cm); 0 = no limit |
-| `AreaActions.MaxContainerDistance` | 1000000 | Farthest a container may be from the player to pay a Copy or Fill (cm) |
-| `AreaActions.PreviewHolograms` | 300 | Most copies a preview shows as the game's own holograms |
+| Setting | In the file | Default | Meaning |
+|---|---|---|---|
+| Time per frame (ms) | `ServerBudgetMs` | 2.0 | Time per frame for area actions, for all players together; 0 = one building per frame |
+| Most buildings of one Copy or Fill | `MaxSpawnPerRequest` | 10000 | A larger request is refused before anything changes |
+| Machines dismantled per frame | `DismantleActorsPerFrame` | 25 | Most buildings other than foundations, walls and the like one Mass Dismantle takes down in a frame; 0 = only the time per frame counts |
+| Most corners of an area | `MaxCorners` | 256 | An action on an area with more corners is refused |
+| Farthest area (m) | `MaxDistance` | 0 | Farthest an area may be from the player; 0 = no limit |
+| Farthest container (m) | `MaxContainerDistance` | 10000 | Farthest a container may be from the player to pay a Copy or Fill |
+| Holograms in a preview | `PreviewHolograms` | 300 | Most copies a preview shows as the game's own holograms |
+
+A dedicated server has no such page: stop it, edit the section `Limits` of `FactoryGame/Configs/AreaActionsReborn.cfg` in the server's
+folder and start it again. The server writes the values it uses to its log at each load (`Server subsystem Init, limits: ...`).
+
+Each limit is also a console variable, `AreaActions.` and the name in the file, with the two distances in centimetres. A value set in the
+console or in `Engine.ini` goes before the one in the settings.
 
 ## Building from source
 

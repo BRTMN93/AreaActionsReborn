@@ -1,4 +1,5 @@
 #include "AreaActionsServerSubsystem.h"
+#include "AreaActionsConfig.h"
 #include "AreaActionsLog.h"
 #include "AreaActionsRCO.h"
 #include "FGPlayerController.h"
@@ -57,7 +58,7 @@ AAreaActionsServerSubsystem* AAreaActionsServerSubsystem::Get(UWorld* World)
 void AAreaActionsServerSubsystem::Init()
 {
 	Super::Init();
-	UE_LOG(LogAreaActionsCpp, Display, TEXT("Server subsystem Init"));
+	UE_LOG(LogAreaActionsCpp, Display, TEXT("Server subsystem Init, limits: %s"), *UAreaActionsConfig::DescribeLimits());
 }
 
 void AAreaActionsServerSubsystem::EndPlay(const EEndPlayReason::Type Reason)

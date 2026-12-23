@@ -48,6 +48,7 @@
 #include "FGTrainPlatformConnection.h"
 #include "Buildables/FGBuildableConveyorBelt.h"
 #include "Equipment/FGChainsaw.h"
+#include "Equipment/FGWeapon.h"
 #include "AreaActionsJobs.h"
 #include "Algo/AnyOf.h"
 #include "Async/Async.h"
@@ -134,6 +135,7 @@
 #include "Engine/SimpleConstructionScript.h"
 #include "Equipment/FGBuildGun.h"
 #include "Equipment/FGBuildGunBuild.h"
+#include "Equipment/FGBuildGunDismantle.h"
 #include "FGSchematic.h"
 #include "FGSchematicManager.h"
 #include "FGUnlockSubsystem.h"
@@ -148,6 +150,8 @@
 #include "Misc/OutputDeviceRedirector.h"
 #include "Misc/FileHelper.h"
 #include "AreaActionsConfig.h"
+#include "Configuration/Properties/ConfigPropertyInteger.h"
+#include "Configuration/Properties/ConfigPropertySection.h"
 #include "AreaActionsUpdateCheck.h"
 #include "HAL/PlatformMisc.h"
 #include "HAL/FileManager.h"
@@ -1021,7 +1025,7 @@ namespace
 			const FString Title = Popup->GetTitle().ToString();
 			Self.Check(!Version.IsEmpty() && Title.Contains(Version), FString::Printf(TEXT("title '%s' has the version '%s'"), *Title, *Version));
 			const int32 Actions = NamedButtons(Popup, TEXT("Action_")).Num();
-			Self.Check(Actions == 7, FString::Printf(TEXT("action list items: %d"), Actions));
+			Self.Check(Actions == 8, FString::Printf(TEXT("action list items: %d (want 8)"), Actions));
 			// AA-131 (6): no modes for the area's top and bottom, its walls are dragged; the help says so
 			const UEnum* Enum = LoadObject<UEnum>(nullptr, StateEnum);
 			int32 Wanted = 0;
@@ -1751,6 +1755,29 @@ namespace
 	UObject* ActiveAction(const FRun& R)
 	{
 		return ObjectValue(GetTool(R), TEXT("ActiveAction"));
+	}
+
+	// The Copy or Fill the player has open, if any
+	UAreaActionPlaceCopies* PlaceAction(const FRun& R)
+	{
+		const AAreaActionBase* Shell = Cast<AAreaActionBase>(ActiveAction(R));
+		return Shell ? Cast<UAreaActionPlaceCopies>(Shell->GetAction()) : nullptr;
+	}
+
+	// The preview comes a slice a frame: waits until all of it stands. A changed field starts one in the next frame, so a few frames go first
+	FStepFn WaitPreview()
+	{
+		return [Until = MakeShared<uint64>(0)](FRun& Self)
+		{
+			*Until = *Until > 0 ? *Until : GFrameCounter + 5;
+			const UAreaActionPlaceCopies* Place = PlaceAction(Self);
+			if (GFrameCounter < *Until || (Place && Place->IsPreviewBusy()))
+			{
+				return EStep::Wait;
+			}
+			*Until = 0;
+			return EStep::Next;
+		};
 	}
 
 	// Right mouse button, then the action's entry in the menu
@@ -3187,6 +3214,14 @@ namespace
 		}
 	}
 
+	// What the game's input box draws (its InputText), not only what its edit box holds
+	FString DrawnNumber(const UUserWidget* Window, const TCHAR* Name)
+	{
+		UUserWidget* Box = Window ? Cast<UUserWidget>(Window->GetWidgetFromName(Name)) : nullptr;
+		const UTextBlock* Drawn = Box ? Cast<UTextBlock>(ObjectValue(Box, TEXT("InputText"))) : nullptr;
+		return Drawn ? Drawn->GetText().ToString() : FString(TEXT("-"));
+	}
+
 	void SetCost(UUserWidget* Window, bool bUseCost)
 	{
 		if (UAreaActionsPlaceWindow* Place = Cast<UAreaActionsPlaceWindow>(Window))
@@ -3519,7 +3554,7 @@ namespace
 			return EStep::Next;
 		});
 		AddCopy(R, S, C, FVector(100, 0, 0), 0.0, true);
-		AddCheckMessage(R, S, TEXT("Copied 0 buildings."));
+		AddCheckMessage(R, S, TEXT("the same buildings already stand in every place"));
 		R.Steps.Add([C](FRun& Self)
 		{
 			CheckSources(Self, *C, CostNone, CostNone, CostNone, TEXT("second copy"));
@@ -3833,7 +3868,7 @@ namespace
 		AddBoth(R, [C](FRun& Self) { C->Delta = FVector(2000, 0, 0); C->Yaw = 0.0; return EStep::Next; });
 		AddOpenAction(R, TEXT("Copy"));
 		AddCopyWindow(R, FVector(20, 0, 0), 0.0, false, TEXT("PreviewButton"));
-		R.Steps.Add(WaitFrames(5));
+		R.Steps.Add(WaitPreview());
 		R.Steps.Add([C](FRun& Self)
 		{
 			Self.Check(AAreaActionsPreview::LiveGhosts == 10, FString::Printf(TEXT("ghosts %d (want 10)"), AAreaActionsPreview::LiveGhosts));
@@ -3918,6 +3953,328 @@ namespace
 			return EStep::Next;
 		});
 		AddDeleteSave(R, TEXT("AATest_Preview"));
+	}
+
+	// The popup over a Copy or Fill window that stays open: its text, then OK, then the window is on top again without ghosts
+	void AddNothingToPreview(FRun& R, const TCHAR* Window, const TCHAR* Way)
+	{
+		R.Steps.Add(WaitPreview());
+		R.Steps.Add([Way](FRun& Self)
+		{
+			UFGPopupWidget* Popup = ShownPopup(Self);
+			const FString Body = PopupBody(Popup);
+			Self.Check(PopupTitle(Popup) == TEXT("Nothing to preview") && Body.Contains(TEXT("the same buildings already stand in every place")) && Body.Contains(Way),
+				FString::Printf(TEXT("preview onto standing buildings says '%s': '%s'"), *PopupTitle(Popup), *Body));
+			Self.Check(Popup && PressButton(Popup, TEXT("OkButton")), TEXT("its OK pressed"));
+			return EStep::Next;
+		});
+		R.Steps.Add(WaitFrames(5));
+		AddOnWindow(R, Window, [](FRun& Self, UUserWidget* Open)
+		{
+			Self.Check(Open->GetVisibility() == ESlateVisibility::Visible && AAreaActionsPreview::LiveGhosts == 0 && PreviewHolograms(Self) == 0,
+				FString::Printf(TEXT("the window stays open, ghosts %d"), AAreaActionsPreview::LiveGhosts));
+		});
+	}
+
+	// AA-134: Copy opens with its copies beside the original (the area's width along its X axis, up to a whole metre); copies that all
+	// fall onto equal buildings say so in the preview and as the result, in Fill too; a part of them builds the rest
+	void AddCopyWindowOffset(FRun& R)
+	{
+		FSceneRef S = MakeShared<FScene>();
+		FCopyRef C = MakeShared<FCopyState>();
+		// 12.5 m of foundations along X: the window must say 13
+		const auto Foundations = [C](const FRun& Self, std::initializer_list<double> Places)
+		{
+			UClass* Class = GameClass(TEXT("Build_Foundation_8x1_01"));
+			return static_cast<int32>(Algo::CountIf(Places, [&](double X) { return FindLightweight(Self.GetWorld(), Class, C->Base + FVector(X, 0, 0)) != nullptr; }));
+		};
+		AddCopyScene(R, S, C, [](FRun& Self, FScene& Scene, FCopyState& Copy)
+		{
+			Copy.Base = Ground(Self, Scene.Center);
+			AddLightweight(Self, Copy, TEXT("Build_Foundation_8x1_01"), TEXT("Recipe_Foundation_8x1_01"), FTransform(Copy.Base));
+			AddLightweight(Self, Copy, TEXT("Build_Foundation_8x1_01"), TEXT("Recipe_Foundation_8x1_01"), FTransform(Copy.Base + FVector(450, 0, 0)));
+			AddControlStorages(Self, Scene);
+			Scene.Inside.Add(Scene.Controls[0]);
+		});
+		AddOpenAction(R, TEXT("Copy"));
+		AddOnWindow(R, TEXT("Widget_Copy"), [](FRun& Self, UUserWidget* Window) {});
+		AddOnWindow(R, TEXT("Widget_Copy"), [](FRun& Self, UUserWidget* Window)
+		{
+			const FString X = DrawnNumber(Window, TEXT("XNumberBox")), Y = DrawnNumber(Window, TEXT("YNumberBox")), Z = DrawnNumber(Window, TEXT("ZNumberBox"));
+			const FString Turn = DrawnNumber(Window, TEXT("RotationZ"));
+			Self.Check(X == TEXT("13") && Y == TEXT("0") && Z == TEXT("0") && Turn == TEXT("0"), FString::Printf(TEXT("Copy opens with offset %s, %s, %s, rotation %s (want 13, 0, 0, 0)"), *X, *Y, *Z, *Turn));
+			SetCost(Window, false);
+			Self.Check(PressButton(Window, TEXT("PreviewButton")), TEXT("Preview pressed, no number typed"));
+		});
+		R.Steps.Add(WaitPreview());
+		R.Steps.Add([C](FRun& Self)
+		{
+			int32 Beside = 0;
+			for (TActorIterator<AFGHologram> It(Self.GetWorld()); It; ++It)
+			{
+				const FVector At = It->GetActorLocation() - C->Base;
+				Beside += It->GetOwner() && It->GetOwner()->IsA<AAreaActionsPreview>() && (At.Equals(FVector(1300, 0, 0), 1.0) || At.Equals(FVector(1750, 0, 0), 1.0)) ? 1 : 0;
+			}
+			Self.Check(AAreaActionsPreview::LiveGhosts == 2 && Beside == 2, FString::Printf(TEXT("ghosts %d (want 2), beside the original %d (want 2)"), AAreaActionsPreview::LiveGhosts, Beside));
+			CheckNothingBuilt(Self, *C, TEXT("preview"));
+			return EStep::Next;
+		});
+		AddPress(R, TEXT("Widget_Copy"), TEXT("OkButton"));
+		AddResultWindow(R, S);
+		AddCheckMessage(R, S, TEXT("Copied 2 buildings."));
+		R.Steps.Add([C, Foundations](FRun& Self)
+		{
+			Self.Check(Foundations(Self, { 0.0, 450.0, 1300.0, 1750.0 }) == 4 && LightweightCount(Self.GetWorld()) == C->LightweightsBefore + 2,
+				FString::Printf(TEXT("the copies stand beside the original: foundations in place %d of 4"), Foundations(Self, { 0.0, 450.0, 1300.0, 1750.0 })));
+			CountWorld(Self, *C);
+			return EStep::Next;
+		});
+		// All copies onto their originals
+		AddOpenAction(R, TEXT("Copy"));
+		AddCopyWindow(R, FVector::ZeroVector, 0.0, false, TEXT("PreviewButton"));
+		AddNothingToPreview(R, TEXT("Widget_Copy"), TEXT("Paste to location"));
+		AddPress(R, TEXT("Widget_Copy"), TEXT("OkButton"));
+		AddResultWindow(R, S);
+		AddCheckMessage(R, S, TEXT("the same buildings already stand in every place"));
+		AddCheckMessage(R, S, TEXT("Paste to location"));
+		R.Steps.Add([C](FRun& Self) { CheckNothingBuilt(Self, *C, TEXT("copy onto the originals")); return EStep::Next; });
+		// The area holds four now: moved by 13 m two fall onto the first copy, two are new
+		AddCopy(R, S, C, FVector(13, 0, 0), 0.0, false);
+		AddCheckMessage(R, S, TEXT("Copied 2 buildings."));
+		R.Steps.Add([C, Foundations](FRun& Self)
+		{
+			Self.Check(Foundations(Self, { 2600.0, 3050.0 }) == 2 && LightweightCount(Self.GetWorld()) == C->LightweightsBefore + 2,
+				FString::Printf(TEXT("the new half is built: foundations in place %d of 2, lightweights %d (want %d)"), Foundations(Self, { 2600.0, 3050.0 }),
+					LightweightCount(Self.GetWorld()), C->LightweightsBefore + 2));
+			return EStep::Next;
+		});
+		// Fill: its numbers start as before; the same Fill again builds nothing (its copies stand outside the area)
+		AddOpenAction(R, TEXT("Fill"));
+		AddOnWindow(R, TEXT("Widget_Fill"), [](FRun& Self, UUserWidget* Window) {});
+		AddOnWindow(R, TEXT("Widget_Fill"), [](FRun& Self, UUserWidget* Window)
+		{
+			FString Shown;
+			for (const TCHAR* Field : { TEXT("XAmount"), TEXT("YAmount"), TEXT("ZAmount"), TEXT("XBorder"), TEXT("YBorder"), TEXT("ZBorder"), TEXT("XRamp"), TEXT("YRamp") })
+			{
+				Shown += DrawnNumber(Window, Field) + TEXT(" ");
+			}
+			Self.Check(Shown == TEXT("1 1 1 0 0 0 0 0 "), FString::Printf(TEXT("Fill opens with %s(want 1 1 1 0 0 0 0 0)"), *Shown));
+		});
+		AddFillWindow(R, FVector(100, 0, 0), FIntVector(2, 1, 1), FVector2D(0, 0), false);
+		AddResultWindow(R, S);
+		AddCheckMessage(R, S, TEXT("Filled with 6 buildings."));
+		R.Steps.Add([C](FRun& Self) { CountWorld(Self, *C); return EStep::Next; });
+		AddOpenAction(R, TEXT("Fill"));
+		AddFillWindow(R, FVector(100, 0, 0), FIntVector(2, 1, 1), FVector2D(0, 0), false, TEXT("PreviewButton"));
+		AddNothingToPreview(R, TEXT("Widget_Fill"), TEXT("Fill to location"));
+		AddPress(R, TEXT("Widget_Fill"), TEXT("OkButton"));
+		AddResultWindow(R, S);
+		AddCheckMessage(R, S, TEXT("the same buildings already stand in every place"));
+		AddCheckMessage(R, S, TEXT("Fill to location"));
+		R.Steps.Add([C](FRun& Self) { CheckNothingBuilt(Self, *C, TEXT("the same Fill again")); return EStep::Next; });
+	}
+
+	// AA-088: Fill's preview follows every field without a click on Preview, a grid of 101 x 50 too, within 50 ms of the mod's part of a
+	// frame; every field has a tip; too many copies only take the ghosts away
+	void AddFillLivePreview(FRun& R)
+	{
+		struct FGrid { FIntVector Amount = FIntVector(1, 1, 1); FVector Gap = FVector::ZeroVector; FVector2D Ramp = FVector2D::ZeroVector; };
+		FSceneRef S = MakeShared<FScene>();
+		FCopyRef C = MakeShared<FCopyState>();
+		TSharedRef<FGrid> Grid = MakeShared<FGrid>();
+		AddCopyScene(R, S, C, BuildSingle);
+		AddOpenAction(R, TEXT("Fill"));
+		AddOnWindow(R, TEXT("Widget_Fill"), [](FRun& Self, UUserWidget* Window) {});
+		AddOnWindow(R, TEXT("Widget_Fill"), [](FRun& Self, UUserWidget* Window)
+		{
+			TSet<FString> Tips;
+			for (const TCHAR* Field : { TEXT("XAmount"), TEXT("YAmount"), TEXT("ZAmount"), TEXT("XBorder"), TEXT("YBorder"), TEXT("ZBorder"), TEXT("XRamp"), TEXT("YRamp"), TEXT("UseBuildCost"),
+				TEXT("MaxDistNumberBox"), TEXT("MaxDistSlider") })
+			{
+				// The first tip from the field outwards, as the game shows it under the mouse
+				FString Tip;
+				for (const UWidget* Widget = Window->GetWidgetFromName(Field); Widget && Tip.IsEmpty(); Widget = Widget->GetParent())
+				{
+					Tip = Widget->GetToolTipText().ToString();
+				}
+				const bool bExample = Tip.FindLastCharByPredicate([](TCHAR Letter) { return FChar::IsDigit(Letter); }) != INDEX_NONE;
+				Self.Check(bExample && Tip.EndsWith(TEXT(".")), FString::Printf(TEXT("tip of %s: '%s'"), Field, *Tip));
+				Tips.Add(Tip);
+			}
+			Self.Check(Tips.Num() == 10, FString::Printf(TEXT("different tips %d (want 10: the distance's field and slider share one)"), Tips.Num()));
+			SetCost(Window, false);
+		});
+		R.Steps.Add(WaitCalm(30));
+		R.Steps.Add([](FRun& Self)
+		{
+			Self.MaxFrameMs = Self.MaxModMs = 0.0;
+			Self.bMeasureFrames = true;
+			return EStep::Next;
+		});
+		const auto AddField = [&R, C, Grid](const TCHAR* Field, double Value, TFunction<void(FGrid&)> Change)
+		{
+			AddOnWindow(R, TEXT("Widget_Fill"), [Field, Value, Grid, Change](FRun& Self, UUserWidget* Window)
+			{
+				Change(*Grid);
+				SetBox(Window, Field, Value);
+			});
+			R.Steps.Add(WaitPreview());
+			R.Steps.Add([C, Grid, Field, Value](FRun& Self)
+			{
+				// The foundation is 8 x 8 x 1 m; every ghost is a hologram or an instance of the foundation's own mesh at its place
+				TArray<FVector> Shown;
+				for (TActorIterator<AFGHologram> It(Self.GetWorld()); It; ++It)
+				{
+					if (It->GetOwner() && It->GetOwner()->IsA<AAreaActionsPreview>())
+					{
+						Shown.Add(It->GetActorLocation());
+					}
+				}
+				const int32 Holograms = Shown.Num();
+				for (TActorIterator<AAreaActionsPreview> It(Self.GetWorld()); It; ++It)
+				{
+					TInlineComponentArray<UInstancedStaticMeshComponent*> Meshes(*It);
+					for (const UInstancedStaticMeshComponent* Mesh : Meshes)
+					{
+						for (int32 Each = 0; Each < Mesh->GetInstanceCount(); ++Each)
+						{
+							FTransform At;
+							Mesh->GetInstanceTransform(Each, At, true);
+							Shown.Add(At.GetLocation());
+						}
+					}
+				}
+				TSet<FIntVector> Places;
+				for (const FVector& At : Shown)
+				{
+					Places.Add(FIntVector(FMath::RoundToInt32(At.X - C->Base.X), FMath::RoundToInt32(At.Y - C->Base.Y), FMath::RoundToInt32(At.Z - C->Base.Z)));
+				}
+				int32 Want = 0, InPlace = 0;
+				for (int32 X = 0; X < Grid->Amount.X; ++X)
+				{
+					for (int32 Y = 0; Y < Grid->Amount.Y; ++Y)
+					{
+						for (int32 Z = 0; Z < Grid->Amount.Z; ++Z)
+						{
+							if (X || Y || Z)
+							{
+								++Want;
+								InPlace += Places.Contains(FIntVector(FMath::RoundToInt32(X * (800.0 + Grid->Gap.X)), FMath::RoundToInt32(Y * (800.0 + Grid->Gap.Y)),
+									FMath::RoundToInt32(Z * (100.0 + Grid->Gap.Z) + X * Grid->Ramp.X + Y * Grid->Ramp.Y))) ? 1 : 0;
+							}
+						}
+					}
+				}
+				Self.Check(AAreaActionsPreview::LiveGhosts == Want && Shown.Num() == Want && InPlace == Want && Holograms == FMath::Min(Want, 300), FString::Printf(
+					TEXT("%s set to %g: ghosts %d, drawn %d, in place %d (want %d), holograms %d"), Field, Value, AAreaActionsPreview::LiveGhosts, Shown.Num(), InPlace, Want, Holograms));
+				return EStep::Next;
+			});
+		};
+		AddField(TEXT("XAmount"), 3, [](FGrid& G) { G.Amount.X = 3; });
+		AddField(TEXT("YAmount"), 2, [](FGrid& G) { G.Amount.Y = 2; });
+		AddField(TEXT("ZAmount"), 2, [](FGrid& G) { G.Amount.Z = 2; });
+		AddField(TEXT("XBorder"), 1, [](FGrid& G) { G.Gap.X = 100; });
+		AddField(TEXT("YBorder"), 2.5, [](FGrid& G) { G.Gap.Y = 250; });
+		AddField(TEXT("ZBorder"), 3, [](FGrid& G) { G.Gap.Z = 300; });
+		AddField(TEXT("XRamp"), -1, [](FGrid& G) { G.Ramp.X = -100; });
+		AddField(TEXT("YRamp"), 0.5, [](FGrid& G) { G.Ramp.Y = 50; });
+		// FillLarge's grid, every field once more
+		AddField(TEXT("ZAmount"), 1, [](FGrid& G) { G.Amount.Z = 1; });
+		AddField(TEXT("XAmount"), 101, [](FGrid& G) { G.Amount.X = 101; });
+		AddField(TEXT("YAmount"), 50, [](FGrid& G) { G.Amount.Y = 50; });
+		AddField(TEXT("XBorder"), 2, [](FGrid& G) { G.Gap.X = 200; });
+		AddField(TEXT("YBorder"), 1, [](FGrid& G) { G.Gap.Y = 100; });
+		AddField(TEXT("ZBorder"), 1, [](FGrid& G) { G.Gap.Z = 100; });
+		AddField(TEXT("XRamp"), 0, [](FGrid& G) { G.Ramp.X = 0; });
+		AddField(TEXT("YRamp"), 1, [](FGrid& G) { G.Ramp.Y = 100; });
+		AddField(TEXT("XAmount"), 100, [](FGrid& G) { G.Amount.X = 100; });
+		// 100 x 101 is over the limit: no popup while the player types, only no ghosts
+		AddOnWindow(R, TEXT("Widget_Fill"), [](FRun& Self, UUserWidget* Window) { SetBox(Window, TEXT("YAmount"), 101); });
+		R.Steps.Add(WaitPreview());
+		R.Steps.Add(StopMeasuring());
+		R.Steps.Add([C](FRun& Self)
+		{
+			Self.Check(AAreaActionsPreview::LiveGhosts == 0 && PreviewHolograms(Self) == 0 && !ShownPopup(Self), FString::Printf(TEXT("over the limit: ghosts %d, holograms %d, no popup %d"),
+				AAreaActionsPreview::LiveGhosts, PreviewHolograms(Self), ShownPopup(Self) == nullptr));
+			Self.Check(Self.MaxModMs > 0.0 && Self.MaxModMs <= 50.0, FString::Printf(TEXT("longest frame of the mod's part while the fields changed: %.1f ms (at most 50); whole game frame %.1f ms (information)"),
+				Self.MaxModMs, Self.MaxFrameMs));
+			CheckNothingBuilt(Self, *C, TEXT("preview"));
+			return EStep::Next;
+		});
+		AddOnWindow(R, TEXT("Widget_Fill"), [](FRun& Self, UUserWidget* Window) { Self.Check(CloseWithX(Self, Window), TEXT("Fill window closed with X")); });
+	}
+
+	// AA-072, two games: the runner gave the server's settings file 1.5 ms and 50 buildings, the client's 7 ms and 20000 (run_limits.ps1).
+	// Each game uses its own file; the client's Fill of 99 copies meets the server's limit
+	void AddServerLimits(FRun& R)
+	{
+		FSceneRef S = MakeShared<FScene>();
+		FCopyRef C = MakeShared<FCopyState>();
+		AddBoth(R, [](FRun& Self)
+		{
+			const FString Limits = UAreaActionsConfig::DescribeLimits();
+			const FString Want = Self.bClient ? TEXT("ServerBudgetMs=7 MaxSpawnPerRequest=20000 ") : TEXT("ServerBudgetMs=1.5 MaxSpawnPerRequest=50 ");
+			Self.Check(Limits.StartsWith(Want), FString::Printf(TEXT("limits in this game: %s (want %s)"), *Limits, *Want));
+			return EStep::Next;
+		});
+		AddCopyScene(R, S, C, BuildSingle);
+		AddOpenAction(R, TEXT("Fill"));
+		AddFillWindow(R, FVector(1, 1, 0), FIntVector(10, 10, 1), FVector2D(0, 0), false);
+		AddResultWindow(R, S);
+		AddCheckMessage(R, S, TEXT("99 buildings asked, at most 50 at once."));
+		AddChecks(R, [C](FRun& Self) { CheckNothingBuilt(Self, *C, TEXT("over the server's limit")); return EStep::Next; });
+		AddOpenAction(R, TEXT("Fill"));
+		AddFillWindow(R, FVector(1, 1, 0), FIntVector(7, 7, 1), FVector2D(0, 0), false);
+		AddResultWindow(R, S);
+		AddCheckMessage(R, S, TEXT("Filled with 48 buildings."));
+	}
+
+	// AA-072, one game: the page of limits has every number with a name and a tip; a change made as the mod menu makes it counts at once, a
+	// value out of range is the nearest allowed one, and one set in the console stays
+	void AddLimitsPage(FRun& R)
+	{
+		R.Steps.Add([](FRun& Self)
+		{
+			const UConfigPropertySection* Page = UAreaActionsConfig::GetLimits(Self.GetWorld()->GetGameInstance());
+			if (!Self.Check(Page && Page->SectionProperties.Num() == 7, FString::Printf(TEXT("limits on the page: %d (want 7)"), Page ? Page->SectionProperties.Num() : -1)))
+			{
+				return EStep::Next;
+			}
+			for (const TPair<FString, TObjectPtr<UConfigProperty>>& Entry : Page->SectionProperties)
+			{
+				Self.Check(!Entry.Value->DisplayName.IsEmpty() && !Entry.Value->Tooltip.IsEmpty() && !Entry.Value->GetClass()->HasAnyClassFlags(CLASS_Native),
+					FString::Printf(TEXT("%s: '%s', %s, tip '%s'"), *Entry.Key, *Entry.Value->DisplayName.ToString(), *Entry.Value->GetClass()->GetName(), *Entry.Value->Tooltip.ToString()));
+			}
+			const auto Variable = [](const TCHAR* Name) { return IConsoleManager::Get().FindConsoleVariable(*(FString(TEXT("AreaActions.")) + Name)); };
+			const auto Set = [Page](const TCHAR* Name, int32 Value)
+			{
+				UConfigPropertyInteger* Number = Cast<UConfigPropertyInteger>(Page->SectionProperties.FindRef(Name));
+				const int32 Old = Number ? Number->Value : 0;
+				if (Number)
+				{
+					Number->Value = Value;
+					Number->OnPropertyValueChanged.Broadcast();
+				}
+				return Old;
+			};
+			const int32 Corners = Set(TEXT("MaxCorners"), 77);
+			Self.Check(Variable(TEXT("MaxCorners"))->GetInt() == 77, FString::Printf(TEXT("MaxCorners changed on the page to 77: %d counts"), Variable(TEXT("MaxCorners"))->GetInt()));
+			Set(TEXT("MaxCorners"), -5);
+			Self.Check(Variable(TEXT("MaxCorners"))->GetInt() == 3, FString::Printf(TEXT("-5 on the page: %d counts (want 3)"), Variable(TEXT("MaxCorners"))->GetInt()));
+			Set(TEXT("MaxCorners"), Corners);
+			const int32 Metres = Set(TEXT("MaxDistance"), 250);
+			Self.Check(Variable(TEXT("MaxDistance"))->GetFloat() == 25000.0f, FString::Printf(TEXT("250 m on the page: %.0f cm"), Variable(TEXT("MaxDistance"))->GetFloat()));
+			Set(TEXT("MaxDistance"), Metres);
+			// Set in the console: that value stays; the variable goes back to the page's afterwards
+			IConsoleVariable* Console = Variable(TEXT("DismantleActorsPerFrame"));
+			Console->Set(TEXT("11"), ECVF_SetByConsole);
+			const int32 PerFrame = Set(TEXT("DismantleActorsPerFrame"), 40);
+			Self.Check(Console->GetInt() == 11, FString::Printf(TEXT("11 in the console, 40 on the page: %d counts (want 11)"), Console->GetInt()));
+			Set(TEXT("DismantleActorsPerFrame"), PerFrame);
+			Console->Set(*FString::FromInt(PerFrame), ECVF_SetByConsole);
+			Self.Step(FString::Printf(TEXT("limits at the end: %s"), *UAreaActionsConfig::DescribeLimits()));
+			return EStep::Next;
+		});
 	}
 
 	// The building selection on a foundation (lightweight): its box
@@ -6338,6 +6695,130 @@ namespace
 		}
 	}
 
+	void MouseButton(const FRun& R, EInputEvent Event);
+
+	// The items of the acting player and of all crates, per kind (the host's game)
+	FCounts PlayerAndCrates(const FRun& R)
+	{
+		FCounts Out;
+		TArray<FInventoryStack> Stacks;
+		const APlayerController* Acting = R.bMp && R.bPeerActs ? R.Peer.Get() : R.GetPlayer();
+		if (const AFGCharacterPlayer* Character = Acting ? Cast<AFGCharacterPlayer>(Acting->GetPawn()) : nullptr)
+		{
+			Character->GetInventory()->GetInventoryStacks(Stacks);
+			AddSolids(Out, Stacks);
+		}
+		for (TActorIterator<AFGCrate> It(R.GetWorld()); It; ++It)
+		{
+			if (IsValid(*It) && It->GetInventory())
+			{
+				Stacks.Reset();
+				It->GetInventory()->GetInventoryStacks(Stacks);
+				AddSolids(Out, Stacks);
+			}
+		}
+		return Out;
+	}
+
+	// AA-070: the area's buildings go into the selection of the Build Gun's dismantle mode, the player holds the mouse button, the game takes
+	// them down with its own refund (inventory, the rest in a crate). Foundations: how many more than the basic scene's
+	void AddSelectDismantle(FRun& R, int32 Foundations)
+	{
+		FSceneRef S = MakeShared<FScene>();
+		FDismantleRef D = MakeShared<FDismantleState>();
+		TSharedRef<FCounts> Before = MakeShared<FCounts>();
+		R.StepTimeoutSec = 120.0;
+		AddScene(R, S, 4000.0, [D, Foundations](FRun& Self, FScene& Scene)
+		{
+			BuildDismantleBasic(Self, Scene, *D);
+			for (int32 Index = 0; Index < Foundations; ++Index)
+			{
+				// Layers of 10 x 10, 1 m apart, above the scene
+				AddLightweight(Self, D->Pieces, TEXT("Build_Foundation_8x1_01"), TEXT("Recipe_Foundation_8x1_01"),
+					FTransform(Ground(Self, Scene.Center) + FVector((Index % 10) * 800.0 - 3600.0, (Index / 10 % 10) * 800.0 - 3600.0, 1500.0 + Index / 100 * 100.0)));
+			}
+		});
+		R.Steps.Add(WaitCalm(60));
+		AddHost(R, [S, D, Before](FRun& Self)
+		{
+			RecordRefund(Self, *S, *D);
+			// Crates are no buildings: this one stays
+			if (const AFGCrate* Crate = D->AreaCrate.Get())
+			{
+				TArray<FInventoryStack> Stacks;
+				const_cast<AFGCrate*>(Crate)->GetInventory()->GetInventoryStacks(Stacks);
+				FCounts Held;
+				AddSolids(Held, Stacks);
+				for (const TPair<TSubclassOf<UFGItemDescriptor>, int32>& Entry : Held)
+				{
+					D->Expected.FindOrAdd(Entry.Key) -= Entry.Value;
+				}
+			}
+			*Before = PlayerAndCrates(Self);
+			return EStep::Next;
+		});
+		R.Steps.Add([](FRun& Self)
+		{
+			Self.MaxFrameMs = Self.MaxModMs = 0.0;
+			Self.bMeasureFrames = true;
+			return EStep::Next;
+		});
+		AddOpenAction(R, TEXT("SelectDismantle"));
+		R.Steps.Add([S, D, Since = MakeShared<double>(0.0)](FRun& Self)
+		{
+			*Since = *Since > 0.0 ? *Since : Self.Now();
+			const int32 Want = S->Inside.Num() + Algo::CountIf(D->Pieces.Pattern, [](const FPiece& Piece) { return Piece.bLightweight; });
+			UFGBuildGunStateDismantle* State = UAreaActionSelectDismantle::GetState(GetCharacter(Self));
+			if (UAreaActionSelectDismantle::GetSelected(State) < Want && Self.Now() - *Since < 20.0)
+			{
+				return EStep::Wait;
+			}
+			Self.bMeasureFrames = false;
+			Self.Check(State && UAreaActionSelectDismantle::GetSelected(State) == Want, FString::Printf(TEXT("selected in the Build Gun's dismantle mode: %d (want %d), the game's limit %d, after %.1f s"),
+				UAreaActionSelectDismantle::GetSelected(State), Want, UAreaActionSelectDismantle::GetLimit(State), Self.Now() - *Since));
+			return EStep::Next;
+		});
+		// The selection stays while the player looks around
+		R.Steps.Add(WaitSeconds(5.0));
+		R.Steps.Add([](FRun& Self)
+		{
+			const UFGBuildGunStateDismantle* State = UAreaActionSelectDismantle::GetState(GetCharacter(Self));
+			Self.Check(Self.MaxModMs <= 50.0, FString::Printf(TEXT("longest frame of the mod's part: %.1f ms (at most 50); whole game frame %.1f ms (information)"), Self.MaxModMs, Self.MaxFrameMs));
+			Self.Step(FString::Printf(TEXT("5 s later selected %d, refund shown: %s; the left mouse button goes down"), UAreaActionSelectDismantle::GetSelected(State),
+				State ? *StacksText(State->GetPeekDismantleRefund()) : TEXT("-")));
+			MouseButton(Self, IE_Pressed);
+			return EStep::Next;
+		});
+		R.Steps.Add(WaitSeconds(6.0));
+		R.Steps.Add([](FRun& Self)
+		{
+			MouseButton(Self, IE_Released);
+			return EStep::Next;
+		});
+		R.Steps.Add(WaitSeconds(4.0));
+		AddChecks(R, [S, D, Before](FRun& Self)
+		{
+			const int32 Actors = Algo::CountIf(S->Inside, [](const TWeakObjectPtr<AFGBuildable>& Weak) { return IsValid(Weak.Get()) && !Weak->GetIsDismantled(); });
+			int32 Lightweights = 0;
+			for (FPiece& Piece : D->Pieces.Pattern)
+			{
+				Lightweights += Piece.bLightweight && FindLightweight(Self.GetWorld(), Piece.Class, Piece.Transform.GetLocation()) ? 1 : 0;
+			}
+			Self.Check(Actors == 0 && Lightweights == 0 && AllValid(S->Controls), FString::Printf(TEXT("after the game's dismantling: actors left %d of %d, lightweight buildings %d, controls %d"),
+				Actors, S->Inside.Num(), Lightweights, S->Controls.Num()));
+			if (!Self.bClient)
+			{
+				FCounts Got = PlayerAndCrates(Self);
+				for (const TPair<TSubclassOf<UFGItemDescriptor>, int32>& Entry : *Before)
+				{
+					Got.FindOrAdd(Entry.Key) -= Entry.Value;
+				}
+				Self.Check(SameCounts(Got, D->Expected), FString::Printf(TEXT("refund in the player's inventory and the game's crate: %s (want %s)"), *ItemsText(Got), *ItemsText(D->Expected)));
+			}
+			return EStep::Next;
+		});
+	}
+
 	// AA-086: the undo of a MassDismantle. What stands around the scene is written down as text before the dismantling and after the undo:
 	// both must read the same
 	struct FUndoState
@@ -7434,6 +7915,165 @@ namespace
 		});
 	}
 
+	// A rifle with rounds in its magazine; none: the item without a state, as a new one
+	FInventoryStack Rifle(TOptional<int32> Rounds)
+	{
+		FInventoryItem Item(TSubclassOf<UFGItemDescriptor>(GameClass(TEXT("BP_EquipmentDescriptorRifle"))));
+		if (Rounds.IsSet())
+		{
+			FFGWeaponItemState State;
+			State.CurrentAmmoCount = *Rounds;
+			State.CurrentAmmunitionClass = GameClass(TEXT("Desc_CartridgeStandard"));
+			FFGDynamicStruct Dynamic;
+			Dynamic.InitializeAs(State);
+			Item.SetItemState(Dynamic);
+		}
+		FInventoryStack Stack(Item);
+		Stack.NumItems = 1;
+		return Stack;
+	}
+
+	// The rifles in these inventories by their rounds, sorted ("0 7 10 new")
+	FString RiflesText(const TArray<const AActor*>& Actors)
+	{
+		TArray<FString> Out;
+		for (const AActor* Actor : Actors)
+		{
+			for (const FInventoryStack& Stack : Actor ? ContentsOf(Actor) : TArray<FInventoryStack>())
+			{
+				if (Stack.HasItems() && Stack.Item.GetItemClass() == GameClass(TEXT("BP_EquipmentDescriptorRifle")))
+				{
+					const FFGDynamicStruct& State = Stack.Item.GetItemState();
+					Out.Add(!State.IsValid() ? FString(TEXT("new")) : State.GetStruct() == FFGWeaponItemState::StaticStruct()
+						? FString::FromInt(static_cast<const FFGWeaponItemState*>(State.GetStructValueRaw())->CurrentAmmoCount) : FString(TEXT("other")));
+				}
+			}
+		}
+		Out.Sort();
+		return FString::Join(Out, TEXT(" "));
+	}
+
+	// AA-135: weapons come back with the state they have in the refund's crate when the undo runs. Four scenes, each its containers' rifles
+	// by rounds, what happens to them in the crate, and what each container must hold afterwards:
+	// (1) a full magazine emptied; (2) nothing changed; (3) two rifles of different states, one of them fired; (4) a rifle never fired
+	// that got a state, one swapped for the player's own, and a crate that lay in the area
+	void AddUndoItemState(FRun& R)
+	{
+		struct FCase
+		{
+			const TCHAR* Name;
+			// Per container
+			TArray<TArray<TOptional<int32>>> Rifles;
+			TArray<TOptional<int32>> LooseCrate;
+			// Which rifle in the crate (by rounds, -1: a new one) gets which rounds
+			TMap<int32, int32> Fired;
+			// The rifle with these rounds goes out of the crate, the player holds one with OwnRounds
+			TOptional<int32> Taken;
+			int32 OwnRounds = 0;
+			// All containers and the crate together; the containers one by one when nothing was changed
+			const TCHAR* Want;
+			TArray<FString> Each;
+		};
+		const TArray<FCase> Cases = {
+			{ TEXT("magazine emptied"), { { 10 } }, {}, { { 10, 0 } }, {}, 0, TEXT("0"), { TEXT("0") } },
+			{ TEXT("nothing changed"), { { 10 }, { 3, 7 } }, {}, {}, {}, 0, TEXT("10 3 7"), { TEXT("10"), TEXT("3 7") } },
+			{ TEXT("two states, one fired"), { { 10, 4 } }, {}, { { 10, 1 } }, {}, 0, TEXT("1 4"), { TEXT("1 4") } },
+			{ TEXT("new one fired, one swapped, a crate"), { { TOptional<int32>() }, { 6 } }, { 9 }, { { -1, 2 }, { 9, 8 } }, 6, 5, TEXT("2 5 8"), {} } };
+		for (int32 Number = 0; Number < Cases.Num(); ++Number)
+		{
+			const TSharedRef<FCase> Case = MakeShared<FCase>(Cases[Number]);
+			FSceneRef S = MakeShared<FScene>();
+			AddScene(R, S, 4000.0, [Case](FRun& Self, FScene& Scene)
+			{
+				int32 Slot = 0;
+				for (const TArray<TOptional<int32>>& Rifles : Case->Rifles)
+				{
+					AFGBuildableStorage* Box = SpawnStorage(Self, Scene.Slot(Slot++), 10, 0);
+					for (const TOptional<int32>& Rounds : Rifles)
+					{
+						Self.Check(Box && Box->GetStorageInventory()->AddStack(Rifle(Rounds), true) == 1, FString::Printf(TEXT("%s: a rifle with %d rounds in container %d"), Case->Name, Rounds.Get(-1), Slot));
+					}
+					Scene.Inside.Add(Box);
+				}
+				if (!Case->LooseCrate.IsEmpty())
+				{
+					TArray<FInventoryStack> Stacks;
+					for (const TOptional<int32>& Rounds : Case->LooseCrate)
+					{
+						Stacks.Add(Rifle(Rounds));
+					}
+					FSpawnInventoryCrateParameters Parameters;
+					Parameters.bAllowCrateMerging = false;
+					Self.Check(AFGItemPickup_Spawnable::SpawnInventoryCrate(Self.GetWorld(), Stacks, Scene.Slot(Slot) + FVector(0, 0, 100), Parameters) != nullptr, TEXT("a crate with a rifle in the area"));
+				}
+				for (const FVector& Place : Scene.ControlPlaces())
+				{
+					Scene.Controls.Add(SpawnStorage(Self, Place, 15, 0));
+				}
+			}, Number * 12000.0);
+			AddDismantle(R, S, TEXT("YesButton"), TEXT("Refund to crate"));
+			R.Steps.Add(WaitSeconds(2.0));
+			R.Steps.Add([S, Case](FRun& Self)
+			{
+				UFGInventoryComponent* Own = PlayerInventory(Self);
+				TArray<const AActor*> Crates;
+				for (AFGCrate* Crate : NewCrates(Self, *S))
+				{
+					Crates.Add(Crate);
+					UFGInventoryComponent* Inventory = Crate->GetInventory();
+					for (int32 Slot = 0; Slot < Inventory->GetSizeLinear(); ++Slot)
+					{
+						FInventoryStack Stack;
+						if (!Inventory->GetStackFromIndex(Slot, Stack) || !Stack.HasItems() || Stack.Item.GetItemClass() != Rifle({}).Item.GetItemClass())
+						{
+							continue;
+						}
+						const FFGWeaponItemState* State = Stack.Item.HasState() ? static_cast<const FFGWeaponItemState*>(Stack.Item.GetItemState().GetStructValueRaw()) : nullptr;
+						const int32 Rounds = State ? State->CurrentAmmoCount : -1;
+						if (Case->Taken.IsSet() && Rounds == *Case->Taken)
+						{
+							Inventory->RemoveAllFromIndex(Slot);
+							Self.Check(Own && Own->AddStack(Rifle(Case->OwnRounds), true) == 1, TEXT("the player holds another rifle instead"));
+						}
+						else if (const int32* Left = Case->Fired.Find(Rounds))
+						{
+							Inventory->SetStateOnIndex(Slot, Rifle(*Left).Item.GetItemState());
+						}
+					}
+				}
+				Self.Step(FString::Printf(TEXT("%s: rifles in the crates now: %s"), Case->Name, *RiflesText(Crates)));
+				return EStep::Next;
+			});
+			AddUndo(R, S);
+			R.Steps.Add(WaitSeconds(2.0));
+			R.Steps.Add([S, Case](FRun& Self)
+			{
+				Self.Check(S->Message.Contains(TEXT(" back. ")) && !S->Message.Contains(TEXT("could not")), FString::Printf(TEXT("%s: '%s'"), Case->Name, *S->Message));
+				TArray<const AActor*> Found;
+				TArray<FString> Each;
+				for (int32 Slot = 0; Slot < Case->Rifles.Num(); ++Slot)
+				{
+					const AActor* Box = FindActor(Self.GetWorld(), LoadClass<AActor>(nullptr, Asset::Storage), S->Slot(Slot));
+					Found.Add(Box);
+					Each.Add(RiflesText({ Box }));
+				}
+				for (TActorIterator<AFGCrate> It(Self.GetWorld()); It; ++It)
+				{
+					if (IsValid(*It) && S->Area.Contains(It->GetActorLocation()))
+					{
+						Found.Add(*It);
+					}
+				}
+				Self.Check(RiflesText(Found) == Case->Want && (Case->Each.IsEmpty() || Each == Case->Each), FString::Printf(TEXT("%s: rifles back with rounds '%s' (want '%s'), by container '%s'"),
+					Case->Name, *RiflesText(Found), Case->Want, *FString::Join(Each, TEXT("', '"))));
+				UFGInventoryComponent* Own = PlayerInventory(Self);
+				const int32 Kept = Own ? Own->GetNumItems(Rifle({}).Item.GetItemClass()) : -1;
+				Self.Check(Kept == 0, FString::Printf(TEXT("%s: rifles left with the player %d (want 0)"), Case->Name, Kept));
+				return EStep::Next;
+			});
+		}
+	}
+
 	// W5 on the undo of DismantleLarge
 	void AddUndoLarge(FRun& R)
 	{
@@ -8183,7 +8823,7 @@ namespace
 		AddBoth(R, [C](FRun& Self) { C->Delta = FVector(9000, 0, 0); C->Yaw = 0.0; return EStep::Next; });
 		AddOpenAction(R, TEXT("Copy"));
 		AddCopyWindow(R, FVector(90, 0, 0), 0.0, false, TEXT("PreviewButton"));
-		R.Steps.Add(WaitFrames(5));
+		R.Steps.Add(WaitPreview());
 		R.Steps.Add([C](FRun& Self)
 		{
 			TArray<FVector> Drawn;
@@ -8228,6 +8868,7 @@ namespace
 		AddCopyScene(R, S, C, BuildSingle);
 		AddOpenAction(R, TEXT("Fill"));
 		AddFillWindow(R, FVector(1, 1, 0), FIntVector(31, 10, 1), FVector2D(0, 0), false, TEXT("PreviewButton"));
+		R.Steps.Add(WaitPreview());
 		// The sounds get their time to start
 		R.Steps.Add(WaitSeconds(3.0));
 		R.Steps.Add([](FRun& Self)
@@ -8957,6 +9598,96 @@ namespace
 		return Steps && Steps->GetVisibility() != ESlateVisibility::Collapsed && Steps->GetVisibility() != ESlateVisibility::Hidden;
 	}
 
+	// AA-133: the two links under the menu's lists, the same line twice, clear of the lists and the help; a click gives the address and the
+	// test opens no browser
+	void AddMenuLinks(FRun& R)
+	{
+		AddEquipTool(R);
+		AddOpenMenu(R);
+		R.Steps.Add(WaitFrames(10));
+		const auto AddLayout = [&R](bool bHelp)
+		{
+			R.Steps.Add([bHelp](FRun& Self)
+			{
+				const UAreaActionsPopupBase* Popup = GetPopup(Self);
+				const auto Box = [Popup](const TCHAR* Name)
+				{
+					const UWidget* Widget = Popup ? Popup->GetWidgetFromName(Name) : nullptr;
+					const FGeometry Geometry = Widget ? Widget->GetCachedGeometry() : FGeometry();
+					return FBox2D(FVector2D(Geometry.GetAbsolutePosition()), FVector2D(Geometry.GetAbsolutePosition() + Geometry.GetAbsoluteSize()));
+				};
+				const FBox2D Root = Box(TEXT("MenuRoot")), Links = Box(TEXT("Links")), Help = Box(TEXT("TutorialWidget")), Discord = Box(TEXT("DiscordLink")), Trello = Box(TEXT("TrelloLink"));
+				const FBox2D DiscordIcon = Box(TEXT("DiscordLinkIcon")), TrelloIcon = Box(TEXT("TrelloLinkIcon"));
+				// The lists end where the help or, without it, the links begin
+				const FBox2D Lists = [Popup]
+				{
+					const UWidget* List = NamedButtons(const_cast<UAreaActionsPopupBase*>(Popup), TEXT("Action_")).IsEmpty() ? nullptr : NamedButtons(const_cast<UAreaActionsPopupBase*>(Popup), TEXT("Action_"))[0];
+					// Out of the list, its scroll box and the column, to the row of the two columns
+					while (List && List->GetParent() && List->GetParent()->GetFName() != TEXT("MenuRoot"))
+					{
+						List = List->GetParent();
+					}
+					const FGeometry Geometry = List ? List->GetCachedGeometry() : FGeometry();
+					return FBox2D(FVector2D(Geometry.GetAbsolutePosition()), FVector2D(Geometry.GetAbsolutePosition() + Geometry.GetAbsoluteSize()));
+				}();
+				Self.Check(TutorialShown(Self) == bHelp && Links.GetSize().Y > 20.0 && Links.Min.Y >= (bHelp ? Help : Lists).Max.Y - 1.0 && (!bHelp || Help.Min.Y >= Lists.Max.Y - 1.0)
+					&& Links.Max.Y <= Root.Max.Y + 1.0 && Root.Max.X - Links.Max.X < 40.0 && Lists.GetSize().Y > 200.0, FString::Printf(
+					TEXT("%s: lists %s, help %s, links %s in the window's %s"), bHelp ? TEXT("with the help") : TEXT("without the help"), *Lists.ToString(), *Help.ToString(), *Links.ToString(), *Root.ToString()));
+				Self.Check(Trello.Min.Y >= Discord.Max.Y && FMath::Abs(Trello.Max.X - Discord.Max.X) <= 1.0 && FMath::Abs(Trello.GetSize().Y - Discord.GetSize().Y) <= 1.0
+					&& FMath::Abs(DiscordIcon.GetSize().Y - TrelloIcon.GetSize().Y) <= 1.0 && DiscordIcon.GetSize().Y > 8.0 && DiscordIcon.GetSize().X > 8.0 && TrelloIcon.GetSize().X > 8.0,
+					FString::Printf(TEXT("one line under the other: buttons %s and %s, icons %s and %s"), *Discord.ToString(), *Trello.ToString(), *DiscordIcon.GetSize().ToString(), *TrelloIcon.GetSize().ToString()));
+				return EStep::Next;
+			});
+		};
+		// The first menu shows the help by itself; Done hides it
+		AddLayout(true);
+		R.Steps.Add([](FRun& Self)
+		{
+			UAreaActionsPopupBase* Popup = GetPopup(Self);
+			for (int32 Step = 0; Step < 20 && TutorialShown(Self); ++Step)
+			{
+				PressButton(Popup, TEXT("TutorialNext"));
+			}
+			return EStep::Next;
+		});
+		R.Steps.Add(WaitFrames(10));
+		AddLayout(false);
+		R.Steps.Add([](FRun& Self)
+		{
+			UAreaActionsPopupBase* Popup = GetPopup(Self);
+			const UPanelWidget* Links = Popup ? Cast<UPanelWidget>(Popup->GetWidgetFromName(TEXT("Links"))) : nullptr;
+			const TCHAR* const Lines[] = { TEXT("Bug report or idea? Find me on Discord"), TEXT("Follow Area Actions Reborn's progress on Trello") };
+			const TCHAR* const Names[] = { TEXT("DiscordLink"), TEXT("TrelloLink") };
+			const TCHAR* const Urls[] = { TEXT("https://discord.com/users/156876867691872256"), TEXT("https://trello.com/b/ZQ3dgqzF/area-actions-reborn") };
+			Self.Check(Links && Links->GetChildrenCount() == 2, TEXT("two lines"));
+			for (int32 Index = 0; Links && Index < 2; ++Index)
+			{
+				TArray<FString> Words;
+				TSet<float> Sizes;
+				TFunction<void(const UWidget*)> Collect = [&Words, &Sizes, &Collect](const UWidget* Widget)
+				{
+					if (const UTextBlock* Text = Cast<UTextBlock>(Widget))
+					{
+						Words.Add(Text->GetText().ToString());
+						Sizes.Add(Text->GetFont().Size);
+					}
+					const UPanelWidget* Panel = Cast<UPanelWidget>(Widget);
+					for (int32 Child = 0; Panel && Child < Panel->GetChildrenCount(); ++Child)
+					{
+						Collect(Panel->GetChildAt(Child));
+					}
+				};
+				Collect(Links->GetChildAt(Index));
+				Self.Check(FString::Join(Words, TEXT(" ")) == Lines[Index] && Sizes.Num() == 1, FString::Printf(TEXT("line %d: '%s', font sizes %d (want 1)"), Index + 1, *FString::Join(Words, TEXT(" ")), Sizes.Num()));
+				UAreaActionsPopupBase::LastLink.Reset();
+				Self.Check(PressButton(Popup, Names[Index]) && UAreaActionsPopupBase::LastLink == Urls[Index], FString::Printf(TEXT("%s gives %s"), Names[Index], *UAreaActionsPopupBase::LastLink));
+			}
+			Self.Check(Popup && Popup->IsInViewport(), TEXT("the menu stays open after the clicks"));
+			return EStep::Next;
+		});
+		AddCloseMenu(R);
+	}
+
 	FString SettingsText()
 	{
 		FString Text;
@@ -9223,7 +9954,7 @@ namespace
 			return EStep::Next;
 		});
 		AddFillWindow(R, FVector(1, 1, 0), FIntVector(31, 10, 1), FVector2D(0, 0), false, TEXT("PreviewButton"));
-		R.Steps.Add(WaitFrames(10));
+		R.Steps.Add(WaitPreview());
 		R.Steps.Add([](FRun& Self)
 		{
 			Self.Check(PreviewHolograms(Self) == 300, FString::Printf(TEXT("preview holograms %d (want 300)"), PreviewHolograms(Self)));
@@ -9765,7 +10496,7 @@ namespace
 		R.Steps.Add(WaitFrames(20));
 		Try(TEXT("Copy's window open"));
 		AddCopyWindow(R, FVector(0, 20, 0), 0.0, false, TEXT("PreviewButton"));
-		R.Steps.Add(WaitFrames(20));
+		R.Steps.Add(WaitPreview());
 		R.Steps.Add([](FRun& Self)
 		{
 			Self.Check(PreviewHolograms(Self) == 1, FString::Printf(TEXT("preview holograms %d (want 1)"), PreviewHolograms(Self)));
@@ -10052,11 +10783,10 @@ namespace
 		R.Steps.Add(WaitFrames(5));
 		R.Steps.Add([](FRun& Self)
 		{
-			// What the game's input box draws (its InputText), not only what its edit box holds
-			UUserWidget* Box = TopWindow(Self) ? Cast<UUserWidget>(TopWindow(Self)->GetWidgetFromName(TEXT("XNumberBox"))) : nullptr;
-			const UTextBlock* Drawn = Box ? Cast<UTextBlock>(ObjectValue(Box, TEXT("InputText"))) : nullptr;
-			const FString Text = Drawn ? Drawn->GetText().ToString() : FString(TEXT("-"));
-			Self.Check(Text == TEXT("0"), FString::Printf(TEXT("Copy's X field shows '%s' (want '0')"), *Text));
+			const UAreaActionPlaceCopies* Place = PlaceAction(Self);
+			const FString Want = Place ? FString::FromInt(FMath::CeilToInt32(Place->GetFrame().PatternSize.X / 100.0)) : FString(TEXT("no action"));
+			const FString Text = DrawnNumber(TopWindow(Self), TEXT("XNumberBox"));
+			Self.Check(Text == Want && Text != TEXT("0"), FString::Printf(TEXT("Copy's X field shows '%s' (want '%s', the area's width)"), *Text, *Want));
 			return EStep::Next;
 		});
 		Shot(TEXT("copy"));
@@ -10251,7 +10981,7 @@ namespace
 		});
 		AddOpenAction(R, TEXT("Copy"));
 		AddCopyWindow(R, FVector(0, 30, 0), 0.0, false, TEXT("PreviewButton"));
-		R.Steps.Add(WaitFrames(10));
+		R.Steps.Add(WaitPreview());
 		R.Steps.Add([Boxed](FRun& Self)
 		{
 			// AA-091 (3): no game class reaches the box branch (no meshes and no box), so the branch is gone
@@ -10736,7 +11466,7 @@ namespace
 		});
 		AddOpenAction(R, TEXT("Fill"));
 		AddFillWindow(R, FVector(1, 1, 0), FIntVector(1000000, 1000000, 1000000), FVector2D(0, 0), false, TEXT("PreviewButton"));
-		R.Steps.Add(WaitFrames(10));
+		R.Steps.Add(WaitPreview());
 		R.Steps.Add(StopMeasuring());
 		R.Steps.Add([](FRun& Self)
 		{
@@ -10838,7 +11568,7 @@ namespace
 			AddCopyScene(R, S, C, BuildBasic);
 			AddOpenAction(R, TEXT("Copy"));
 			AddCopyWindow(R, FVector(20, 0, 0), 0.0, false, TEXT("PreviewButton"));
-			R.Steps.Add(WaitFrames(5));
+			R.Steps.Add(WaitPreview());
 			AddOnWindow(R, TEXT("Widget_Copy"), [Load](FRun& Self, UUserWidget* Window)
 			{
 				// The save's own buildings may stand in the area too: at least the pattern's 9 ghosts
@@ -11964,6 +12694,11 @@ namespace
 				AddUndoScene(R, BuildUndoBasic, bNone ? TEXT("NoButton") : TEXT("ChoiceButton2"), bNone ? TEXT("No refund") : TEXT("Cost only"));
 				return true;
 			}
+			if (R.Scenario == TEXT("UndoDismantleItemState"))
+			{
+				AddUndoItemState(R);
+				return true;
+			}
 			if (R.Scenario == TEXT("UndoDismantleMissing"))
 			{
 				AddUndoMissing(R);
@@ -12065,6 +12800,36 @@ namespace
 		if (R.Scenario == TEXT("CopyRotate"))
 		{
 			AddCopyRotate(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("SelectDismantle") || R.Scenario == TEXT("SelectDismantle300") || R.Scenario == TEXT("SelectDismantle3000"))
+		{
+			AddSelectDismantle(R, FCString::Atoi(*R.Scenario.RightChop(15)));
+			return true;
+		}
+		if (R.Scenario == TEXT("ServerLimits"))
+		{
+			AddServerLimits(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("LimitsPage"))
+		{
+			AddLimitsPage(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("CopyWindowOffset"))
+		{
+			AddCopyWindowOffset(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("FillLivePreview"))
+		{
+			AddFillLivePreview(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("MenuLinks"))
+		{
+			AddMenuLinks(R);
 			return true;
 		}
 		if (R.Scenario == TEXT("CopyTwice"))

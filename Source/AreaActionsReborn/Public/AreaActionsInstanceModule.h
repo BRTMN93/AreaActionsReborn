@@ -23,6 +23,10 @@ private:
 	UFUNCTION()
 	void OnCheckForUpdatesChanged();
 
+	// A number of the settings page "Limits" changed in the mod menu: it counts from now on
+	UFUNCTION()
+	void OnLimitsChanged();
+
 	UPROPERTY()
 	TObjectPtr<class UConfigPropertyBool> CheckForUpdates;
 };

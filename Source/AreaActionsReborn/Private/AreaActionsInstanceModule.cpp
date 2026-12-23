@@ -5,6 +5,7 @@
 #include "AreaActionsTests.h"
 #include "AreaActionsUpdateCheck.h"
 #include "Configuration/Properties/ConfigPropertyBool.h"
+#include "Configuration/Properties/ConfigPropertySection.h"
 
 uint8 UAreaActionsInstanceModule::PhasesSeen = 0;
 
@@ -27,6 +28,18 @@ void UAreaActionsInstanceModule::DispatchLifecycleEvent(ELifecyclePhase Phase)
 	Super::DispatchLifecycleEvent(Phase);
 	PhasesSeen |= 1 << static_cast<uint8>(Phase);
 	UE_LOG(LogAreaActionsCpp, Display, TEXT("Instance module %s"), *LifecyclePhaseToString(Phase));
+	if (Phase == ELifecyclePhase::POST_INITIALIZATION)
+	{
+		UAreaActionsConfig::ApplyLimits(GetGameInstance());
+		const UConfigPropertySection* Limits = UAreaActionsConfig::GetLimits(GetGameInstance());
+		if (Limits)
+		{
+			for (const TPair<FString, TObjectPtr<UConfigProperty>>& Limit : Limits->SectionProperties)
+			{
+				Limit.Value->OnPropertyValueChanged.AddDynamic(this, &UAreaActionsInstanceModule::OnLimitsChanged);
+			}
+		}
+	}
 	// The setting goes into the shared file of the author's mods at the start and at each change, so another mod that checks first never
 	// reads an old value (a test run writes its own file). A dedicated server never checks.
 	if (Phase == ELifecyclePhase::POST_INITIALIZATION && !IsRunningDedicatedServer())
@@ -49,6 +62,12 @@ void UAreaActionsInstanceModule::DispatchLifecycleEvent(ELifecyclePhase Phase)
 		FAreaActionsTests::KeepFocusFromCommandLine();
 	}
 #endif
+}
+
+void UAreaActionsInstanceModule::OnLimitsChanged()
+{
+	UAreaActionsConfig::ApplyLimits(GetGameInstance());
+	UE_LOG(LogAreaActionsCpp, Display, TEXT("Limits changed: %s"), *UAreaActionsConfig::DescribeLimits());
 }
 
 void UAreaActionsInstanceModule::OnCheckForUpdatesChanged()

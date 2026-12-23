@@ -27,6 +27,7 @@
 #include "FGItemPickup_Spawnable.h"
 #include "FGRecipe.h"
 #include "Resources/FGExtractableResourceInterface.h"
+#include "Resources/FGEquipmentDescriptor.h"
 #include "Resources/FGItemDescriptor.h"
 
 static TAutoConsoleVariable<int32> CVarMaxSpawnPerRequest(TEXT("AreaActions.MaxSpawnPerRequest"), 10000,
@@ -622,7 +623,49 @@ namespace
 			return Want - Amount;
 		}
 
+		// A slot whose very item is to go back into a building
+		struct FPick
+		{
+			TWeakObjectPtr<UFGInventoryComponent> Inventory;
+			int32 Slot = 0;
+			int32 Num = 0;
+			TSubclassOf<UFGItemDescriptor> Item;
+		};
+
+		// The first slot not picked yet with as many of Want's item: with the same state (bSame), or whatever its state is. Its item goes into
+		// Out, the slot into Picks
+		bool Pick(const FInventoryStack& Want, bool bSame, TArray<FPick>& Picks, FInventoryItem& Out) const
+		{
+			const TSubclassOf<UFGItemDescriptor> Item = Want.Item.GetItemClass();
+			for (const TWeakObjectPtr<UFGInventoryComponent>& Inventory : Inventories)
+			{
+				if (!Inventory.IsValid() || Inventory->GetNumItems(Item) < Want.NumItems)
+				{
+					continue;
+				}
+				for (int32 Slot = 0; Slot < Inventory->GetSizeLinear(); ++Slot)
+				{
+					FInventoryStack Stack;
+					if (!Inventory->GetStackFromIndex(Slot, Stack) || Stack.Item.GetItemClass() != Item || Stack.NumItems < Want.NumItems
+						|| (bSame && !SameState(Stack.Item, Want.Item))
+						|| Picks.ContainsByPredicate([&Inventory, Slot](const FPick& Each) { return Each.Slot == Slot && Each.Inventory == Inventory; }))
+					{
+						continue;
+					}
+					Picks.Add({ Inventory, Slot, Want.NumItems, Item });
+					Out = Stack.Item;
+					return true;
+				}
+			}
+			return false;
+		}
+
 	private:
+		static bool SameState(const FInventoryItem& A, const FInventoryItem& B)
+		{
+			return A.HasState() == B.HasState() && (!A.HasState() || A.GetItemState().Identical(B.GetItemState()));
+		}
+
 		// Weak: the sources live as long as the job, over many frames, and a player who leaves takes the character's inventory along
 		TArray<TWeakObjectPtr<UFGInventoryComponent>> Inventories;
 		TWeakObjectPtr<AFGCentralStorageSubsystem> Depot;
@@ -1493,23 +1536,65 @@ namespace
 			return Price;
 		}
 
-		// Of the contents given back only what is in the building again
-		void Pay(const AreaActionsBuildings::FItemCounts& Cost, const AreaActionsBuildings::FItemCounts& Contents, const AreaActionsBuildings::FItemCounts& Put)
+		// An item with a state of its own (a weapon's magazine, a chainsaw's fuel) goes back as it lies in the crate or the inventory now: the
+		// player may have used it since. Each stack takes the state of one slot, first the slots nothing has changed in; Pay takes those very
+		// slots. Contents that did not go into the crates (Paid has none of them) come back as they were
+		TArray<FCostSources::FPick> PickStates(const TArray<FInventoryStack*>& Stacks, const AreaActionsBuildings::FItemCounts& Paid) const
 		{
+			TArray<FCostSources::FPick> Picks;
+			AreaActionsBuildings::FItemCounts Left = Paid;
+			TArray<FInventoryStack*> Open = Stacks.FilterByPredicate([](const FInventoryStack* Stack)
+			{
+				return Stack->Item.HasState() || (Stack->Item.GetItemClass() && Stack->Item.GetItemClass()->IsChildOf<UFGEquipmentDescriptor>());
+			});
+			for (const bool bSame : { true, false })
+			{
+				Open.RemoveAll([this, bSame, &Picks, &Left](FInventoryStack* Stack)
+				{
+					int32* Here = Left.Find(Stack->Item.GetItemClass());
+					FInventoryItem Item;
+					if (!Here || *Here < Stack->NumItems || !Sources->Pick(*Stack, bSame, Picks, Item))
+					{
+						return false;
+					}
+					*Here -= Stack->NumItems;
+					Stack->Item = Item;
+					return true;
+				});
+			}
+			return Picks;
+		}
+
+		// Of the contents given back only what is in the building again, the picked slots before anything else
+		void Pay(const AreaActionsBuildings::FItemCounts& Cost, AreaActionsBuildings::FItemCounts Contents, const AreaActionsBuildings::FItemCounts& Put, const TArray<FCostSources::FPick>& Picks)
+		{
+			for (TPair<TSubclassOf<UFGItemDescriptor>, int32>& Entry : Contents)
+			{
+				Entry.Value = FMath::Min(Entry.Value, Put.FindRef(Entry.Key));
+			}
+			for (const FCostSources::FPick& Pick : Picks)
+			{
+				int32* Amount = Contents.Find(Pick.Item);
+				if (Amount && *Amount >= Pick.Num && Pick.Inventory.IsValid())
+				{
+					Pick.Inventory->RemoveFromIndex(Pick.Slot, Pick.Num);
+					*Amount -= Pick.Num;
+					Result.Items += Pick.Num;
+				}
+			}
 			for (const TPair<TSubclassOf<UFGItemDescriptor>, int32>& Entry : Cost)
 			{
 				Result.Items += bNoCost || Entry.Value <= 0 ? 0 : Sources->Take(Entry.Key, Entry.Value);
 			}
 			for (const TPair<TSubclassOf<UFGItemDescriptor>, int32>& Entry : Contents)
 			{
-				const int32 Amount = FMath::Min(Entry.Value, Put.FindRef(Entry.Key));
-				Result.Items += Amount > 0 ? Sources->Take(Entry.Key, Amount) : 0;
+				Result.Items += Entry.Value > 0 ? Sources->Take(Entry.Key, Entry.Value) : 0;
 			}
 		}
 
 		void Build(UWorld* World, const AreaActionsBuildings::FPlanned& Each)
 		{
-			const AreaActionsUndo::FState& State = Record->States[Each.Source];
+			AreaActionsUndo::FState& State = Record->States[Each.Source];
 			if (!Sources->Has(PriceOf(Each.Source)))
 			{
 				++Unpaid;
@@ -1527,7 +1612,19 @@ namespace
 				++Result.Buildings;
 				Result.AddCount(Record->Buildings[Each.Source].Class);
 			}
-			Pay(State.Cost, State.Contents, Actor ? Record->ConfigureAfter(Actor, Each.Source, Built) : AreaActionsBuildings::FItemCounts());
+			TArray<FInventoryStack*> Stacks;
+			for (TArray<AreaActionsUndo::FContents>* Inventories : { &State.Inventories, &State.DroneInventories })
+			{
+				for (AreaActionsUndo::FContents& Contents : *Inventories)
+				{
+					for (TPair<int32, FInventoryStack>& Entry : Contents.Stacks)
+					{
+						Stacks.Add(&Entry.Value);
+					}
+				}
+			}
+			const TArray<FCostSources::FPick> Picks = PickStates(Stacks, State.Contents);
+			Pay(State.Cost, State.Contents, Actor ? Record->ConfigureAfter(Actor, Each.Source, Built) : AreaActionsBuildings::FItemCounts(), Picks);
 		}
 
 		void PutCrate(UWorld* World, const AreaActionsUndo::FLooseCrate& Loose)
@@ -1541,10 +1638,17 @@ namespace
 				++CratesLeft;
 				return;
 			}
+			TArray<FInventoryStack> Stacks = Loose.Stacks;
+			TArray<FInventoryStack*> Each;
+			for (FInventoryStack& Stack : Stacks)
+			{
+				Each.Add(&Stack);
+			}
+			const TArray<FCostSources::FPick> Picks = PickStates(Each, Loose.Contents);
 			FSpawnInventoryCrateParameters Parameters;
 			Parameters.bAllowCrateMerging = false;
 			Parameters.CrateType = Loose.bDeath ? EFGCrateType::CT_DeathCrate : EFGCrateType::CT_DismantleCrate;
-			AFGCrate* Crate = AFGItemPickup_Spawnable::SpawnInventoryCrate(World, Loose.Stacks, Loose.Location, Parameters);
+			AFGCrate* Crate = AFGItemPickup_Spawnable::SpawnInventoryCrate(World, Stacks, Loose.Location, Parameters);
 			AreaActionsBuildings::FItemCounts Put;
 			for (const FInventoryStack& Stack : Loose.Stacks)
 			{
@@ -1559,7 +1663,7 @@ namespace
 				++Result.Buildings;
 				Result.AddCount(Crate->GetClass());
 			}
-			Pay({}, Loose.Contents, Put);
+			Pay({}, Loose.Contents, Put, Picks);
 		}
 
 		TSharedRef<AreaActionsUndo::FRecord> Record;
