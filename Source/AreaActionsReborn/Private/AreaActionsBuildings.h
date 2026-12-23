@@ -95,6 +95,26 @@ namespace AreaActionsBuildings
 	};
 	void CollectAll(UWorld* World, const FAreaActionsArea& Area, TArray<FSnapshot>& Out);
 
+	// The lowest and highest point of the building, its place included (the place decides whether an area takes it): its box, or for a
+	// belt, wire or the like without one, the meshes it shows
+	void GetHeights(UWorld* World, const FSnapshot& Building, double& Low, double& High);
+	// The lowest and highest point of all buildings whose place is in the area, a part per call; true when done
+	struct FHeights
+	{
+		FAreaActionsArea Area;
+		double Low = TNumericLimits<double>::Max();
+		double High = TNumericLimits<double>::Lowest();
+		int32 Buildings = 0;
+
+		bool Step(UWorld* World, double EndTime);
+
+	private:
+		FCollector Collector;
+		TArray<FSnapshot> Found;
+		int32 Cursor = 0;
+		bool bCollected = false;
+	};
+
 	// The frame of the buildings found, a part per call (every building's box is read twice); true when done, then Frame holds it
 	struct FFrameBuilder
 	{

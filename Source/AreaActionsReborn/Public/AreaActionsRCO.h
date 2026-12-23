@@ -65,6 +65,13 @@ public:
 	void ClientResult(int32 RequestId, const FAreaActionsResult& Result);
 	TMulticastDelegate<void(int32 RequestId, const FAreaActionsResult& Result)> OnResult;
 
+	// The player's own game: the height limits of the selected area the player moved by hand. The tool keeps them where they are when the
+	// corners change; here, because the selection outlives the tool in hand
+	bool bBottomMoved = false;
+	bool bTopMoved = false;
+	// The tool was put away while the area's height was still being read: it is read again when the tool is taken
+	bool bHeightsUnread = false;
+
 	// Requests refused in this process (the test mode checks them)
 	static int32 RejectCount;
 	// Fly answers ignored as out of date in this process

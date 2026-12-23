@@ -151,7 +151,8 @@ UWidget* UAreaActionsPopupBase::BuildContent()
 	for (int32 Index = 0; Enum && States && Index < Enum->NumEnums() - 1; ++Index)
 	{
 		const FString Name = Enum->GetNameStringByIndex(Index);
-		if (Name.EndsWith(TEXT("NewEnumerator15")))
+		// Nor the modes that set the area's bottom (6) and top (7): the area gets both by itself and its walls are dragged
+		if (Name.EndsWith(TEXT("NewEnumerator15")) || Name.EndsWith(TEXT("NewEnumerator6")) || Name.EndsWith(TEXT("NewEnumerator7")))
 		{
 			continue;
 		}

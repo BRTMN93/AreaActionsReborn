@@ -12,13 +12,28 @@
 #include "Equipment/FGBuildGun.h"
 #include "FGCharacterPlayer.h"
 #include "FGRecipe.h"
+#include "FGPlayerController.h"
+#include "FGBlueprintFunctionLibrary.h"
 #include "FGRecipeManager.h"
+#include "Framework/Application/IInputProcessor.h"
+#include "Framework/Application/SlateApplication.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "Resources/FGBuildingDescriptor.h"
 
 static const FName InitOnServerName(TEXT("InitOnServer"));
 static const FName ToggleFlyName(TEXT("ToggleFly"));
 static const FName WasEquippedName(TEXT("WasEquipped"));
+
+// The least height of an area, and what one wheel notch or drag step moves a limit by
+static constexpr double LimitStep = 100.0;
+// A client's place of a building is rounded to whole cm: the limits stand this far outside the buildings, so that the server finds each
+static constexpr double LimitMargin = 0.9;
+// How long the heights may take in one frame
+static constexpr double HeightsBudgetSec = 0.004;
+// How far away the wheel takes a wall: the whole map's walls stand behind every look at the sky, kilometres away
+static constexpr double WheelRange = 100000.0;
+// How long after a notch the next one still belongs to it
+static constexpr double WheelGoesOnSec = 2.0;
 
 namespace
 {
@@ -28,6 +43,8 @@ namespace
 		FArrayProperty* Corners = nullptr;
 		FDoubleProperty* MinZ = nullptr;
 		FDoubleProperty* MaxZ = nullptr;
+		// The Blueprint's values for "no limit", its variables -Inf and +Inf
+		double NoMin = 0.0, NoMax = 0.0;
 		UFunction* Clear = nullptr;
 		UFunction* UpdateIndicators = nullptr;
 
@@ -38,13 +55,47 @@ namespace
 			Corners = Inner && Inner->Struct == TBaseStructure<FVector>::Get() ? Corners : nullptr;
 			MinZ = FindFProperty<FDoubleProperty>(Class, TEXT("MinZ"));
 			MaxZ = FindFProperty<FDoubleProperty>(Class, TEXT("MaxZ"));
+			const FDoubleProperty* Lowest = FindFProperty<FDoubleProperty>(Class, TEXT("-Inf"));
+			const FDoubleProperty* Highest = FindFProperty<FDoubleProperty>(Class, TEXT("+Inf"));
+			NoMin = Lowest ? Lowest->GetPropertyValue_InContainer(Class->GetDefaultObject()) : -UE_BIG_NUMBER;
+			NoMax = Highest ? Highest->GetPropertyValue_InContainer(Class->GetDefaultObject()) : UE_BIG_NUMBER;
 			Clear = Class->FindFunctionByName(TEXT("Clear"));
 			UpdateIndicators = Class->FindFunctionByName(TEXT("UpdateIndicators"));
 		}
 
 		bool HasArea() const { return Corners && MinZ && MaxZ; }
 		bool CanRedraw() const { return HasArea() && Clear && !Clear->ParmsSize && UpdateIndicators && !UpdateIndicators->ParmsSize; }
+		const TArray<FVector>& GetCorners(const UObject* Tool) const { return *Corners->ContainerPtrToValuePtr<TArray<FVector>>(Tool); }
 	};
+
+	// Sees the mouse wheel before the game does, whatever the player bound to it
+	class FWheelProcessor final : public IInputProcessor
+	{
+	public:
+		explicit FWheelProcessor(AAreaActionsEquipment* InTool) : Tool(InTool) {}
+		virtual void Tick(const float DeltaTime, FSlateApplication& SlateApp, TSharedRef<ICursor> Cursor) override {}
+		virtual bool HandleMouseWheelOrGestureEvent(FSlateApplication& SlateApp, const FPointerEvent& WheelEvent, const FPointerEvent* GestureEvent) override
+		{
+			AAreaActionsEquipment* Live = Tool.Get();
+			return Live && !GestureEvent && Live->WheelOnWall(WheelEvent.GetWheelDelta());
+		}
+		virtual const TCHAR* GetDebugName() const override { return TEXT("AreaActionsWheel"); }
+
+	private:
+		TWeakObjectPtr<AAreaActionsEquipment> Tool;
+	};
+
+	UObject* ReadObject(const UObject* Object, const TCHAR* Name)
+	{
+		const FObjectPropertyBase* Property = FindFProperty<FObjectPropertyBase>(Object->GetClass(), Name);
+		return Property ? Property->GetObjectPropertyValue_InContainer(Object) : nullptr;
+	}
+}
+
+void AAreaActionsEquipment::EndPlay(const EEndPlayReason::Type Reason)
+{
+	WatchWheel(false);
+	Super::EndPlay(Reason);
 }
 
 int32 AAreaActionsEquipment::GetFunctionCallspace(UFunction* Function, FFrame* Stack)
@@ -164,7 +215,7 @@ void AAreaActionsEquipment::WasEquipped_Implementation()
 void AAreaActionsEquipment::ProcessEvent(UFunction* Function, void* Parameters)
 {
 	FAreaActionsModTime ModTime;
-	static const FName UnEquippedName(TEXT("WasUnEquipped")), TickName(TEXT("ReceiveTick")), DoActionName(TEXT("DoAction"));
+	static const FName UnEquippedName(TEXT("WasUnEquipped")), TickName(TEXT("ReceiveTick")), DoActionName(TEXT("DoAction")), SelectStatusName(TEXT("SelectBuildStatus"));
 	const FName Name = Function ? Function->GetFName() : NAME_None;
 	// Only for the log lines
 	auto NetMode = [this]() { return GetWorld() ? static_cast<int32>(GetWorld()->GetNetMode()) : -1; };
@@ -195,11 +246,26 @@ void AAreaActionsEquipment::ProcessEvent(UFunction* Function, void* Parameters)
 	// order: corners placed out of order around the area crossed into an X. Crossing walls are untangled.
 	if (Text.StartsWith(TEXT("InpActEvt_LeftMouseButton")))
 	{
-		Super::ProcessEvent(Function, Parameters);
-		if (bEquippedLocally)
+		if (!bEquippedLocally || !PressWall(Function))
 		{
-			OrderCorners();
+			Click(Function, Parameters);
 		}
+		return;
+	}
+	// The menu's selection modes: a cleared area and the whole map have no height limits, neither read nor moved
+	if (Name == SelectStatusName && Parameters && bEquippedLocally)
+	{
+		const FByteProperty* Param = CastField<FByteProperty>(Function->ChildProperties);
+		const FString Mode = Param && Param->Enum ? Param->Enum->GetNameStringByValue(Param->GetPropertyValue_InContainer(Parameters)) : FString();
+		const FToolFields Fields(GetClass());
+		if ((Mode.EndsWith(TEXT("NewEnumerator10")) || Mode.EndsWith(TEXT("NewEnumerator12"))) && Fields.HasArea())
+		{
+			Heights.Reset();
+			ForgetMoved();
+			Fields.MinZ->SetPropertyValue_InContainer(this, Fields.NoMin);
+			Fields.MaxZ->SetPropertyValue_InContainer(this, Fields.NoMax);
+		}
+		Super::ProcessEvent(Function, Parameters);
 		return;
 	}
 	// The menu's choice, bound to the menu's dispatcher: the graph starts no action with fewer than 3 corners, but Undo has no area. The
@@ -207,7 +273,13 @@ void AAreaActionsEquipment::ProcessEvent(UFunction* Function, void* Parameters)
 	if (Name == DoActionName && Parameters)
 	{
 		const FClassProperty* Param = CastField<FClassProperty>(Function->ChildProperties);
-		const UClass* Class = Param ? Cast<UClass>(Param->GetObjectPropertyValue_InContainer(Parameters)) : nullptr;
+		UClass* Class = Param ? Cast<UClass>(Param->GetObjectPropertyValue_InContainer(Parameters)) : nullptr;
+		if (Heights && Class)
+		{
+			// The action takes the area with its height
+			WaitingAction = Class;
+			return;
+		}
 		const AAreaActionBase* Action = Class && Class->IsChildOf<AAreaActionBase>() ? Class->GetDefaultObject<AAreaActionBase>() : nullptr;
 		FArrayProperty* Property = FindFProperty<FArrayProperty>(GetClass(), TEXT("CornerLocations"));
 		TArray<FVector>* Corners = Property ? Property->ContainerPtrToValuePtr<TArray<FVector>>(this) : nullptr;
@@ -230,6 +302,7 @@ void AAreaActionsEquipment::ProcessEvent(UFunction* Function, void* Parameters)
 			// WasUnEquipped after it: a tool put away must not open its windows again.
 			bEquippedLocally = true;
 			bEquipPending = false;
+			WatchWheel(true);
 			UE_LOG(LogAreaActionsCpp, Log, TEXT("Tool WasEquipped: this player's, late, net mode %d"), NetMode());
 			if (UFunction* Graph = FindFunction(WasEquippedName))
 			{
@@ -242,6 +315,22 @@ void AAreaActionsEquipment::ProcessEvent(UFunction* Function, void* Parameters)
 		if (bEquippedLocally)
 		{
 			Super::ProcessEvent(Function, Parameters);
+			UpdatePress();
+			StepHeights();
+			if (WaitingAction && !Heights)
+			{
+				UClass* Action = WaitingAction;
+				WaitingAction = nullptr;
+				UFunction* Start = FindFunction(DoActionName);
+				const FClassProperty* Param = Start ? CastField<FClassProperty>(Start->ChildProperties) : nullptr;
+				// Not when the player closed the menu meanwhile
+				if (Param && IsValid(ReadObject(this, TEXT("PopupWidget"))))
+				{
+					FStructOnScope Chosen(Start);
+					Param->SetObjectPropertyValue_InContainer(Chosen.GetStructMemory(), Action);
+					ProcessEvent(Start, Chosen.GetStructMemory());
+				}
+			}
 		}
 		return;
 	}
@@ -251,6 +340,16 @@ void AAreaActionsEquipment::ProcessEvent(UFunction* Function, void* Parameters)
 		return;
 	}
 	bool bLocal = Name == WasEquippedName ? IsLocalInstigator() : bEquippedLocally;
+	if (Name == UnEquippedName && bEquippedLocally)
+	{
+		Press = FWallPress();
+		WaitingAction = nullptr;
+		if (UAreaActionsRCO* Rco = GetPlayerRco())
+		{
+			Rco->bHeightsUnread = Heights.IsValid();
+		}
+		Heights.Reset();
+	}
 #if AA_WITH_TESTS
 	// The test mode's stand-in for a WasEquipped that comes before the character is the local one
 	static const bool bLateEquip = FParse::Param(FCommandLine::Get(), TEXT("AATestLateEquip")) && FCString::Stristr(FCommandLine::Get(), TEXT("-AATest=")) != nullptr;
@@ -260,10 +359,17 @@ void AAreaActionsEquipment::ProcessEvent(UFunction* Function, void* Parameters)
 	bEquippedLocally = Name == WasEquippedName && bLocal;
 	// A WasEquipped for a character not yet the local one may turn out to be this player's on a later tick
 	bEquipPending = Name == WasEquippedName && !bLocal;
+	WatchWheel(bEquippedLocally);
 	UE_LOG(LogAreaActionsCpp, Log, TEXT("Tool %s: %s player's, net mode %d"), *Name.ToString(), bLocal ? TEXT("this") : TEXT("another"), NetMode());
 	if (bLocal)
 	{
 		Super::ProcessEvent(Function, Parameters);
+		if (UAreaActionsRCO* Rco = bEquippedLocally ? GetPlayerRco() : nullptr; Rco && Rco->bHeightsUnread)
+		{
+			// The Blueprint's part brought the selection back
+			Rco->bHeightsUnread = false;
+			StartHeights();
+		}
 	}
 	else if (Name == WasEquippedName)
 	{
@@ -356,7 +462,7 @@ bool AAreaActionsEquipment::GetArea(FAreaActionsArea& Out) const
 	return true;
 }
 
-bool AAreaActionsEquipment::RaycastMouse(FHitResult& Out)
+bool AAreaActionsEquipment::RaycastMouse(FHitResult& Out, bool bCorners)
 {
 	UFunction* Raycast = FindFunction(TEXT("RaycastMouseWithRange"));
 	const FStructProperty* Hit = Raycast ? FindFProperty<FStructProperty>(Raycast, TEXT("Hit")) : nullptr;
@@ -374,7 +480,7 @@ bool AAreaActionsEquipment::RaycastMouse(FHitResult& Out)
 		It->InitializeValue_InContainer(Params);
 		if (FBoolProperty* Flag = CastField<FBoolProperty>(*It); Flag && Flag != Success && Flag->GetName().StartsWith(TEXT("Ignore")))
 		{
-			Flag->SetPropertyValue_InContainer(Params, true);
+			Flag->SetPropertyValue_InContainer(Params, !bCorners || Flag->GetName() != TEXT("IgnoreCorners"));
 		}
 	}
 	ProcessEvent(Raycast, Params);
@@ -422,7 +528,311 @@ void AAreaActionsEquipment::SelectBuilding()
 	Fields.MinZ->SetPropertyValue_InContainer(this, Low);
 	Fields.MaxZ->SetPropertyValue_InContainer(this, High);
 	ProcessEvent(Fields.UpdateIndicators, nullptr);
+	bBuildingSelected = true;
+	Heights.Reset();
+	ForgetMoved();
 	UE_LOG(LogAreaActionsCpp, Display, TEXT("SelectBuilding: %s, %d corners, Z %.0f..%.0f"), *GetNameSafe(Building.Class), Flat.Num(), Low, High);
+}
+
+APlayerController* AAreaActionsEquipment::GetPlayer() const
+{
+	const APawn* Holder = Cast<APawn>(GetInstigator());
+	return Holder ? Cast<APlayerController>(Holder->GetController()) : nullptr;
+}
+
+UAreaActionsRCO* AAreaActionsEquipment::GetPlayerRco() const
+{
+	return UAreaActionsRCO::Of(GetPlayer());
+}
+
+bool AAreaActionsEquipment::CanMoveLimits() const
+{
+	const AFGPlayerController* Player = Cast<AFGPlayerController>(GetPlayer());
+	const FToolFields Fields(GetClass());
+	const FArrayProperty* Windows = FindFProperty<FArrayProperty>(GetClass(), TEXT("Widgets"));
+	// The Blueprint's tick keeps the game's photo mode there
+	const FBoolProperty* PhotoMode = FindFProperty<FBoolProperty>(GetClass(), TEXT("LastIsPhotoMode"));
+	return bEquippedLocally && Player && Player->PlayerCameraManager && Fields.CanRedraw() && Fields.GetCorners(this).Num() >= 3
+		&& (!Windows || FScriptArrayHelper(Windows, Windows->ContainerPtrToValuePtr<void>(this)).Num() == 0)
+		&& !IsValid(ReadObject(this, TEXT("ActiveAction"))) && !IsValid(ReadObject(this, TEXT("PopupWidget")))
+		&& !Player->ShouldShowMouseCursor() && (!PhotoMode || !PhotoMode->GetPropertyValue_InContainer(this)) && !UFGBlueprintFunctionLibrary::HasActivePopup(const_cast<AFGPlayerController*>(Player));
+}
+
+bool AAreaActionsEquipment::AimAtWall(FVector& Out, double Range)
+{
+	const FToolFields Fields(GetClass());
+	const TArray<FVector>& Corners = Fields.GetCorners(this);
+	const double Low = Fields.MinZ->GetPropertyValue_InContainer(this), High = Fields.MaxZ->GetPropertyValue_InContainer(this);
+	const APlayerCameraManager* Camera = GetPlayer()->PlayerCameraManager;
+	const FVector From = Camera->GetCameraLocation(), Along = Camera->GetCameraRotation().Vector();
+	FHitResult Hit;
+	double Nearest = RaycastMouse(Hit, true) ? FMath::Min(Range, FVector::Dist(From, Hit.Location)) : Range;
+	bool bFound = false;
+	for (int32 I = 0, J = Corners.Num() - 1; I < Corners.Num(); J = I++)
+	{
+		// From + Distance * Along = Corners[J] + Part * Wall, along the ground
+		const FVector2D Wall(Corners[I] - Corners[J]), To(Corners[J] - From), Flat(Along);
+		const double Cross = FVector2D::CrossProduct(Flat, Wall);
+		if (FMath::IsNearlyZero(Cross))
+		{
+			continue;
+		}
+		const double Distance = FVector2D::CrossProduct(To, Wall) / Cross, Part = FVector2D::CrossProduct(To, Flat) / Cross;
+		const FVector Point = From + Along * Distance;
+		if (Distance > 0.0 && Distance < Nearest && Part >= 0.0 && Part <= 1.0 && Point.Z >= Low && Point.Z <= High)
+		{
+			Nearest = Distance;
+			Out = Point;
+			bFound = true;
+		}
+	}
+	return bFound;
+}
+
+bool AAreaActionsEquipment::IsNearTop(double Z, double& Limit) const
+{
+	const FToolFields Fields(GetClass());
+	const double Low = Fields.MinZ->GetPropertyValue_InContainer(this), High = Fields.MaxZ->GetPropertyValue_InContainer(this);
+	const bool bNoLow = Low <= Fields.NoMin, bNoHigh = High >= Fields.NoMax;
+	// A wall without a limit reaches kilometres up or down: that end counts as 100 m past the player's eyes
+	const double Eyes = GetPlayer()->PlayerCameraManager->GetCameraLocation().Z;
+	const double From = bNoLow ? FMath::Min(Eyes, bNoHigh ? Eyes : High) - 10000.0 : Low;
+	const double To = bNoHigh ? FMath::Max(Eyes, bNoLow ? Eyes : Low) + 10000.0 : High;
+	const bool bTop = Z >= (From + To) / 2.0;
+	Limit = bTop ? (bNoHigh ? Z : High) : (bNoLow ? Z : Low);
+	return bTop;
+}
+
+double AAreaActionsEquipment::AimHeight(double Distance) const
+{
+	const APlayerCameraManager* Camera = GetPlayer()->PlayerCameraManager;
+	const double Pitch = FMath::Clamp(FRotator::NormalizeAxis(Camera->GetCameraRotation().Pitch), -85.0, 85.0);
+	return Camera->GetCameraLocation().Z + Distance * FMath::Tan(FMath::DegreesToRadians(Pitch));
+}
+
+void AAreaActionsEquipment::MoveLimit(bool bTop, double Z)
+{
+	const FToolFields Fields(GetClass());
+	const double Low = Fields.MinZ->GetPropertyValue_InContainer(this), High = Fields.MaxZ->GetPropertyValue_InContainer(this);
+	// At least 1 m stays between them; an area flatter than that (a single thin building) gets no flatter
+	const double To = bTop ? FMath::Clamp(Z, FMath::Min(High, Low + LimitStep), Fields.NoMax) : FMath::Clamp(Z, Fields.NoMin, FMath::Max(Low, High - LimitStep));
+	if (To == (bTop ? High : Low))
+	{
+		return;
+	}
+	if (UAreaActionsRCO* Rco = GetPlayerRco())
+	{
+		(bTop ? Rco->bTopMoved : Rco->bBottomMoved) = true;
+	}
+	SetLimits(bTop ? Low : To, bTop ? To : High);
+}
+
+void AAreaActionsEquipment::SetLimits(double Low, double High)
+{
+	const FToolFields Fields(GetClass());
+	Fields.MinZ->SetPropertyValue_InContainer(this, Low);
+	Fields.MaxZ->SetPropertyValue_InContainer(this, High);
+	ProcessEvent(Fields.UpdateIndicators, nullptr);
+	RemovePlanes();
+}
+
+void AAreaActionsEquipment::RemovePlanes()
+{
+	for (const TCHAR* Name : { TEXT("MinZIndicator"), TEXT("MaxZIndicator") })
+	{
+		if (AActor* Plane = Cast<AActor>(ReadObject(this, Name)); IsValid(Plane))
+		{
+			Plane->Destroy();
+			FindFProperty<FObjectPropertyBase>(GetClass(), Name)->SetObjectPropertyValue_InContainer(this, nullptr);
+		}
+	}
+}
+
+void AAreaActionsEquipment::ForgetMoved()
+{
+	if (UAreaActionsRCO* Rco = GetPlayerRco())
+	{
+		Rco->bBottomMoved = Rco->bTopMoved = false;
+	}
+}
+
+bool AAreaActionsEquipment::WheelOnWall(float Delta)
+{
+	FAreaActionsModTime ModTime;
+	if (Delta == 0.0f || !CanMoveLimits())
+	{
+		return false;
+	}
+	const double Now = FPlatformTime::Seconds();
+	const FVector Direction = GetPlayer()->PlayerCameraManager->GetCameraRotation().Vector();
+	FVector Point;
+	double Limit = 0.0;
+	if (Now - Turn.At <= WheelGoesOnSec && FVector::DotProduct(Direction, Turn.Direction) >= 0.9998)
+	{
+		// Still aiming at the same place (within 1 degree): the same limit goes on, also when its edge of the wall has passed the mouse. The
+		// game must not take the next notch and swap the tool in hand
+		const FToolFields Fields(GetClass());
+		Limit = (Turn.bTop ? Fields.MaxZ : Fields.MinZ)->GetPropertyValue_InContainer(this);
+	}
+	else if (AimAtWall(Point, WheelRange))
+	{
+		Turn = FWheelTurn();
+		Turn.bTop = IsNearTop(Point.Z, Limit);
+	}
+	else
+	{
+		return false;
+	}
+	Turn.At = Now;
+	Turn.Direction = Direction;
+	// Finer wheels send parts of a notch, a quick turn several at once
+	Turn.Rest += Delta;
+	const double Notches = FMath::TruncToDouble(Turn.Rest);
+	Turn.Rest -= Notches;
+	if (Notches != 0.0)
+	{
+		MoveLimit(Turn.bTop, Limit + Notches * LimitStep);
+	}
+	return true;
+}
+
+bool AAreaActionsEquipment::PressWall(UFunction* Function)
+{
+	FVector Point;
+	if (!CanMoveLimits() || !AimAtWall(Point))
+	{
+		return false;
+	}
+	Press = FWallPress();
+	Press.Click = Function;
+	Press.Since = FPlatformTime::Seconds();
+	Press.Pitch = GetPlayer()->PlayerCameraManager->GetCameraRotation().Pitch;
+	Press.bTop = IsNearTop(Point.Z, Press.Limit);
+	// With the player's nose on the wall a limit would hardly move
+	Press.Distance = FMath::Max(200.0, FVector::Dist2D(Point, GetPlayer()->PlayerCameraManager->GetCameraLocation()));
+	Press.Height = AimHeight(Press.Distance);
+	return true;
+}
+
+void AAreaActionsEquipment::UpdatePress()
+{
+	if (!Press.Click)
+	{
+		return;
+	}
+	if (!CanMoveLimits())
+	{
+		Press = FWallPress();
+		return;
+	}
+	const double Held = FPlatformTime::Seconds() - Press.Since;
+	if (GetPlayer()->IsInputKeyDown(EKeys::LeftMouseButton))
+	{
+		// A click's own twitch of the hand is no drag
+		const double Turned = FMath::Abs(FRotator::NormalizeAxis(GetPlayer()->PlayerCameraManager->GetCameraRotation().Pitch - Press.Pitch));
+		const double Steps = FMath::RoundToDouble((AimHeight(Press.Distance) - Press.Height) / LimitStep);
+		if (Press.bMoved || (Steps != 0.0 && (Held >= 0.25 || Turned >= 2.0)))
+		{
+			Press.bMoved = true;
+			MoveLimit(Press.bTop, Press.Limit + Steps * LimitStep);
+		}
+		return;
+	}
+	const FWallPress Done = Press;
+	Press = FWallPress();
+	if (Done.bMoved)
+	{
+		FAreaActionsArea Area;
+		GetArea(Area);
+		UE_LOG(LogAreaActionsCpp, Display, TEXT("Area %s dragged from %.0f: Z %.0f..%.0f"), Done.bTop ? TEXT("top") : TEXT("bottom"), Done.Limit, Area.MinZ, Area.MaxZ);
+	}
+	else if (Held < 0.5)
+	{
+		// The event's only parameter is the key, which the graph does not read
+		FStructOnScope Parameters(Done.Click);
+		Click(Done.Click, Parameters.GetStructMemory());
+	}
+}
+
+void AAreaActionsEquipment::Click(UFunction* Function, void* Parameters)
+{
+	const FToolFields Fields(GetClass());
+	const TArray<FVector> Before = Fields.HasArea() ? Fields.GetCorners(this) : TArray<FVector>();
+	bBuildingSelected = false;
+	if (Before.IsEmpty())
+	{
+		// A new area
+		ForgetMoved();
+	}
+	Super::ProcessEvent(Function, Parameters);
+	if (bEquippedLocally)
+	{
+		OrderCorners();
+		if (!bBuildingSelected && Fields.CanRedraw() && Fields.GetCorners(this) != Before)
+		{
+			StartHeights();
+		}
+		RemovePlanes();
+	}
+}
+
+void AAreaActionsEquipment::StartHeights()
+{
+	const FToolFields Fields(GetClass());
+	Heights = MakeShared<AreaActionsBuildings::FHeights>();
+	GetArea(Heights->Area);
+	Heights->Area.MinZ = -UE_BIG_NUMBER;
+	Heights->Area.MaxZ = UE_BIG_NUMBER;
+	StepHeights();
+}
+
+void AAreaActionsEquipment::StepHeights()
+{
+	const UAreaActionsRCO* Rco = Heights ? GetPlayerRco() : nullptr;
+	if (!Rco || !GetWorld() || (Heights->Area.Polygon.Num() >= 3 && !Heights->Step(GetWorld(), FPlatformTime::Seconds() + HeightsBudgetSec)))
+	{
+		return;
+	}
+	const FToolFields Fields(GetClass());
+	const TSharedPtr<AreaActionsBuildings::FHeights> Done = MoveTemp(Heights);
+	const bool bEmpty = Done->Area.Polygon.IsEmpty();
+	const bool bKeepLow = Rco->bBottomMoved && !bEmpty, bKeepHigh = Rco->bTopMoved && !bEmpty;
+	const double OldLow = Fields.MinZ->GetPropertyValue_InContainer(this), OldHigh = Fields.MaxZ->GetPropertyValue_InContainer(this);
+	double Low = bKeepLow ? OldLow : Done->Buildings ? Done->Low - LimitMargin : Fields.NoMin;
+	double High = bKeepHigh ? OldHigh : Done->Buildings ? Done->High + LimitMargin : Fields.NoMax;
+	// All buildings above a top moved by hand, or below such a bottom: the limit that was read gives way
+	if (bKeepHigh && !bKeepLow)
+	{
+		Low = FMath::Min(Low, High - LimitStep);
+	}
+	else if (bKeepLow && !bKeepHigh)
+	{
+		High = FMath::Max(High, Low + LimitStep);
+	}
+	UE_LOG(LogAreaActionsCpp, Display, TEXT("Area height: %d corners, %d buildings, Z %.1f..%.1f%s%s"), Done->Area.Polygon.Num(), Done->Buildings, Low, High,
+		bKeepLow ? TEXT(", bottom moved by hand") : TEXT(""), bKeepHigh ? TEXT(", top moved by hand") : TEXT(""));
+	if (Low != OldLow || High != OldHigh)
+	{
+		SetLimits(Low, High);
+	}
+}
+
+void AAreaActionsEquipment::WatchWheel(bool bWatch)
+{
+	if (bWatch == Wheel.IsValid() || !FSlateApplication::IsInitialized())
+	{
+		return;
+	}
+	if (bWatch)
+	{
+		Wheel = MakeShared<FWheelProcessor>(this);
+		FSlateApplication::Get().RegisterInputPreProcessor(Wheel);
+	}
+	else
+	{
+		FSlateApplication::Get().UnregisterInputPreProcessor(Wheel);
+		Wheel.Reset();
+	}
 }
 
 bool AAreaActionsEquipment::OrderCorners()

@@ -328,6 +328,68 @@ namespace AreaActionsBuildings
 		}
 	}
 
+	void GetHeights(UWorld* World, const FSnapshot& Building, double& Low, double& High)
+	{
+		Low = High = Building.Transform.GetLocation().Z;
+		auto Add = [&Low, &High](double Z)
+		{
+			Low = FMath::Min(Low, Z);
+			High = FMath::Max(High, Z);
+		};
+		TArray<FVector> Corners;
+		GetCorners(Building, Corners);
+		for (const FVector& Corner : Corners)
+		{
+			Add(Corner.Z);
+		}
+		if (Corners.IsEmpty())
+		{
+			TArray<TPair<UStaticMesh*, FTransform>> Meshes;
+			GetMeshes(World, Building, Meshes);
+			for (const TPair<UStaticMesh*, FTransform>& Mesh : Meshes)
+			{
+				const FBox Box = Mesh.Key->GetBoundingBox().TransformBy(Mesh.Value * Building.Transform);
+				Add(Box.Min.Z);
+				Add(Box.Max.Z);
+			}
+		}
+	}
+
+	bool FHeights::Step(UWorld* World, double EndTime)
+	{
+		while (true)
+		{
+			while (Cursor < Found.Num())
+			{
+				const FSnapshot& Building = Found[Cursor++];
+				// Not an actor dismantled since it was found
+				if (Building.LightweightIndex != INDEX_NONE || Building.Actor.IsValid())
+				{
+					double Bottom, Top;
+					GetHeights(World, Building, Bottom, Top);
+					Low = FMath::Min(Low, Bottom);
+					High = FMath::Max(High, Top);
+					++Buildings;
+				}
+				if ((Cursor & 15) == 0 && FPlatformTime::Seconds() > EndTime)
+				{
+					return false;
+				}
+			}
+			if (bCollected)
+			{
+				return true;
+			}
+			Found.Reset();
+			Cursor = 0;
+			bCollected = Collector.Step(World, Area, Found, EndTime);
+			if (!bCollected)
+			{
+				return false;
+			}
+		}
+	}
+
 	bool FFrameBuilder::Step(const TArray<FSnapshot>& Buildings, double EndTime)
 	{
 		int32 Seen = 0;

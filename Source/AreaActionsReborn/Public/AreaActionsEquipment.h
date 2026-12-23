@@ -8,7 +8,9 @@
 class AAreaActionBase;
 class AFGBuildable;
 class UFGRecipe;
-namespace AreaActionsBuildings { struct FSnapshot; }
+class IInputProcessor;
+class UAreaActionsRCO;
+namespace AreaActionsBuildings { struct FSnapshot; struct FHeights; }
 
 // Parent of the tool Blueprint Equip_AreaActions. Functions here keep the name and the pins of the Blueprint functions they replace, so
 // the Blueprint's call nodes bind to them once the Blueprint's own version is removed.
@@ -18,6 +20,8 @@ class AREAACTIONSREBORN_API AAreaActionsEquipment : public AFGEquipment
 	GENERATED_BODY()
 
 public:
+	virtual void EndPlay(const EEndPlayReason::Type Reason) override;
+
 	// The Blueprint's WasEquipped and WasUnEquipped make and remove the tool's windows, indicators and input mode. The game calls both for
 	// every player's tool, also on the server and on the other clients: there only the game's own part runs, the Blueprint's is skipped.
 	// Their Tick runs only for a tool this game's own player holds. A WasEquipped that came before the character was the local one is
@@ -46,8 +50,13 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Area Actions")
 	void SelectBuilding();
 
-	// The Blueprint's RaycastMouseWithRange past the tool's own indicators; false when nothing is in range
-	bool RaycastMouse(FHitResult& Out);
+	// The Blueprint's RaycastMouseWithRange past the tool's own indicators, or with bCorners only past its walls; false when nothing is
+	// in range
+	bool RaycastMouse(FHitResult& Out, bool bCorners = false);
+
+	// The mouse wheel turned by Delta notches: with a wall of the area under the mouse the nearer height limit moves by 1 m a notch, up or
+	// down with the wheel, and goes on moving when it has passed the mouse. False when the wheel is not the tool's (no wall there, a window open, an action running): then the game gets it
+	bool WheelOnWall(float Delta);
 
 	// The selection as a request carries it, read from the Blueprint's CornerLocations, MinZ and MaxZ; false when they are missing
 	bool GetArea(FAreaActionsArea& Out) const;
@@ -77,4 +86,68 @@ private:
 	// The Blueprint's WasEquipped runs late: the game's own part of it has run already
 	bool bSkipNativeEquip = false;
 	bool bRejectLogged = false;
+
+	// --- The area's height ---
+	// Three corners give the area a bottom and a top: the lowest and highest point of the buildings in it. The player moves either by
+	// dragging a wall or with the wheel over it; a limit moved by hand stays when the corners change, the other is read again.
+
+	// The left mouse button went down on a wall. Moving the mouse now drags a height limit; a short click goes on to the Blueprint when
+	// the button comes up
+	struct FWallPress
+	{
+		UFunction* Click = nullptr;
+		double Since = 0.0;
+		double Pitch = 0.0;
+		// The distance along the ground from the camera to the wall, and the height the mouse pointed at there
+		double Distance = 0.0;
+		double Height = 0.0;
+		// The limit it moves and where that was
+		double Limit = 0.0;
+		bool bTop = false;
+		bool bMoved = false;
+	};
+	FWallPress Press;
+	// The wheel's last turn over a wall: its time, the camera's direction, the limit it moved, the part of a notch left over
+	struct FWheelTurn
+	{
+		double At = 0.0;
+		FVector Direction = FVector::ZeroVector;
+		double Rest = 0.0;
+		bool bTop = false;
+	};
+	FWheelTurn Turn;
+	// The menu's action, chosen while the heights were being read: it starts when they are known
+	UPROPERTY(Transient)
+	TObjectPtr<UClass> WaitingAction;
+	// The heights being read, over several frames
+	TSharedPtr<AreaActionsBuildings::FHeights> Heights;
+	// SelectBuilding ran in this click: the area has the building's own height
+	bool bBuildingSelected = false;
+	// The wheel comes here before the game sees it
+	TSharedPtr<IInputProcessor> Wheel;
+
+	APlayerController* GetPlayer() const;
+	UAreaActionsRCO* GetPlayerRco() const;
+	// The area has walls to move, and no window, action or photo mode has the mouse
+	bool CanMoveLimits() const;
+	// The point of the area's wall under the mouse, at most this far away; false when there is none or something else (a corner, a building) is before it
+	bool AimAtWall(FVector& Out, double Range = TNumericLimits<double>::Max());
+	// Whether a point of a wall is nearer the top limit than the bottom one; Limit is that limit's height (the point's own when there is
+	// no limit yet)
+	bool IsNearTop(double Z, double& Limit) const;
+	// The height the camera points at, at this distance along the ground
+	double AimHeight(double Distance) const;
+	void MoveLimit(bool bTop, double Z);
+	// The Blueprint's left click, then what follows from changed corners
+	void Click(UFunction* Function, void* Parameters);
+	bool PressWall(UFunction* Function);
+	void UpdatePress();
+	// Reads the heights for the corners as they are now, a part per frame
+	void StartHeights();
+	void StepHeights();
+	void SetLimits(double Low, double High);
+	// The Blueprint draws each limit as a plane over the whole map, solid to other tools' traces; the walls show the height already
+	void RemovePlanes();
+	void ForgetMoved();
+	void WatchWheel(bool bWatch);
 };

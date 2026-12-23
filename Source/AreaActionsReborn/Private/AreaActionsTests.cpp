@@ -111,8 +111,10 @@
 #include "AreaActionsWindows.h"
 #include "Buildables/FGBuildable.h"
 #include "Components/ListView.h"
+#include "Framework/Application/SlateApplication.h"
 #include "Components/TextBlock.h"
 #include "Engine/GameViewportClient.h"
+#include "Widgets/SViewport.h"
 #include "Widgets/SWindow.h"
 #include "GenericPlatform/GenericWindow.h"
 #include "FGBuildableSubsystem.h"
@@ -1020,6 +1022,22 @@ namespace
 			Self.Check(!Version.IsEmpty() && Title.Contains(Version), FString::Printf(TEXT("title '%s' has the version '%s'"), *Title, *Version));
 			const int32 Actions = NamedButtons(Popup, TEXT("Action_")).Num();
 			Self.Check(Actions == 7, FString::Printf(TEXT("action list items: %d"), Actions));
+			// AA-131 (6): no modes for the area's top and bottom, its walls are dragged; the help says so
+			const UEnum* Enum = LoadObject<UEnum>(nullptr, StateEnum);
+			int32 Wanted = 0;
+			for (const TCHAR* Mode : { TEXT("NewEnumerator1"), TEXT("NewEnumerator10"), TEXT("NewEnumerator12"), TEXT("NewEnumerator14") })
+			{
+				Wanted += NamedButtons(Popup, FString::Printf(TEXT("State_%lld"), Enum->GetValueByNameString(Mode))).Num() == 1 ? 1 : 0;
+			}
+			const int32 Modes = NamedButtons(Popup, TEXT("State_")).Num();
+			Self.Check(Modes == 4 && Wanted == 4, FString::Printf(TEXT("selection modes: %d, corners, Clear, whole map and building among them: %d (want 4 and 4)"), Modes, Wanted));
+			const FArrayProperty* Help = FindFProperty<FArrayProperty>(Popup->GetClass(), TEXT("HelpMessages"));
+			FString HeightHelp;
+			for (const FText& Message : *Help->ContainerPtrToValuePtr<TArray<FText>>(Popup))
+			{
+				HeightHelp = Message.ToString().Contains(TEXT("bottom")) ? Message.ToString() : HeightHelp;
+			}
+			Self.Check(HeightHelp.Contains(TEXT("drag")) && HeightHelp.Contains(TEXT("mouse wheel")), FString::Printf(TEXT("the help about the height: '%s'"), *HeightHelp));
 			return EStep::Next;
 		});
 	}
@@ -9222,6 +9240,687 @@ namespace
 		});
 	}
 
+	// --- The area's height (AA-131): read from the buildings, dragged on its walls, moved with the wheel over them ---
+
+	struct FHeightState
+	{
+		// The middle of the test place on the ground, and the axes seen from the player
+		FVector Center = FVector::ZeroVector, Ahead = FVector::ForwardVector, Right = FVector::RightVector;
+		TArray<FVector> Points;
+		FCopyState Pieces;
+		FScene Scene;
+		double Low = 0.0, High = 0.0;
+		int32 Arms = INDEX_NONE, Hotbar = INDEX_NONE;
+		uint64 Frame = 0;
+
+		FVector At(double X, double Y, double Z = 0.0) const { return Center + Ahead * X + Right * Y + FVector(0, 0, Z); }
+	};
+	using FHeightRef = TSharedRef<FHeightState>;
+
+	constexpr double NoBottom = -350000.0, NoTop = 450000.0;
+
+	double AreaBottom(const FRun& R) { return DoubleValue(GetTool(R), TEXT("MinZ")); }
+	double AreaTop(const FRun& R) { return DoubleValue(GetTool(R), TEXT("MaxZ")); }
+	int32 AreaCorners(const FRun& R) { return ArrayNum(GetTool(R), TEXT("CornerLocations")); }
+
+	void CheckLimits(FRun& R, double Low, double High, int32 Corners, const FString& What, double Within = 0.1)
+	{
+		const double Bottom = AreaBottom(R), Top = AreaTop(R);
+		R.Check(FMath::Abs(Bottom - Low) <= Within && FMath::Abs(Top - High) <= Within && AreaCorners(R) == Corners,
+			FString::Printf(TEXT("%s: bottom %.1f (want %.1f), top %.1f (want %.1f), corners %d (want %d)"), *What, Bottom, Low, Top, High, AreaCorners(R), Corners));
+	}
+
+	void MouseButton(const FRun& R, EInputEvent Event)
+	{
+		R.GetPlayer()->InputKey(FInputKeyEventArgs(GEngine->GameViewport->Viewport, FInputDeviceId::CreateFromInternalId(0), EKeys::LeftMouseButton, Event));
+	}
+
+	// The wheel as Windows sends it, before anything in the game sees it
+	void TurnWheel(float Delta)
+	{
+		const TSharedPtr<SViewport> View = GEngine->GameViewport->GetGameViewportWidget();
+		FSlateApplication::Get().OnMouseWheel(Delta, View ? FVector2D(View->GetCachedGeometry().GetAbsolutePositionAtCoordinates(FVector2f(0.5f, 0.5f))) : FVector2D::ZeroVector);
+	}
+
+	// The camera looks at a point (it gets there some frames after LookAt, more under load)
+	void AddLook(FRun& R, TFunction<FVector(FRun&)> Target)
+	{
+		R.Steps.Add([Target](FRun& Self)
+		{
+			LookAt(Self, Target(Self));
+			return EStep::Next;
+		});
+		R.Steps.Add([Target, Since = MakeShared<double>(0.0)](FRun& Self)
+		{
+			*Since = *Since > 0.0 ? *Since : Self.Now();
+			const APlayerCameraManager* Camera = Self.GetPlayer()->PlayerCameraManager;
+			const double Dot = FVector::DotProduct(Camera->GetCameraRotation().Vector(), (Target(Self) - Camera->GetCameraLocation()).GetSafeNormal());
+			if (Dot < 0.999999)
+			{
+				if (Self.Now() - *Since < 2.0)
+				{
+					LookAt(Self, Target(Self));
+					return EStep::Wait;
+				}
+				Self.Check(false, FString::Printf(TEXT("the camera looks at %s"), *Target(Self).ToCompactString()));
+			}
+			*Since = 0.0;
+			return EStep::Next;
+		});
+	}
+
+	// A short left click at a point, as a player's mouse gives it
+	void AddClickAt(FRun& R, TFunction<FVector(FRun&)> Target)
+	{
+		AddLook(R, Target);
+		R.Steps.Add([Target](FRun& Self)
+		{
+			FHitResult Hit;
+			const bool bHit = AimHit(Self, Hit);
+			Self.Step(FString::Printf(TEXT("left click at %s, the aim hits %s at %s"), *Target(Self).ToCompactString(), bHit ? *GetNameSafe(Hit.GetActor()) : TEXT("nothing"), *Hit.Location.ToCompactString()));
+			PressKey(Self, EKeys::LeftMouseButton);
+			return EStep::Next;
+		});
+		R.Steps.Add(WaitFrames(30));
+	}
+
+	// The left button held from one point to another
+	void AddDrag(FRun& R, TFunction<FVector(FRun&)> From, TFunction<FVector(FRun&)> To, bool bRelease = true)
+	{
+		AddLook(R, From);
+		R.Steps.Add([](FRun& Self)
+		{
+			MouseButton(Self, IE_Pressed);
+			return EStep::Next;
+		});
+		R.Steps.Add(WaitSeconds(0.1));
+		AddLook(R, To);
+		R.Steps.Add(WaitSeconds(0.4));
+		if (bRelease)
+		{
+			R.Steps.Add([](FRun& Self)
+			{
+				MouseButton(Self, IE_Released);
+				return EStep::Next;
+			});
+			R.Steps.Add(WaitFrames(30));
+		}
+	}
+
+	void AddHeightPlace(FRun& R, const FHeightRef& H, double Ahead)
+	{
+		AddEquipTool(R);
+		R.Steps.Add([H, Ahead](FRun& Self)
+		{
+			const APawn* Pawn = Self.GetPlayer()->GetPawn();
+			H->Ahead = Pawn->GetActorForwardVector().GetSafeNormal2D();
+			H->Right = FVector(-H->Ahead.Y, H->Ahead.X, 0.0);
+			Self.Check(GroundBelow(Self.GetWorld(), Pawn->GetActorLocation() + H->Ahead * Ahead, H->Center) && SelectState(GetTool(Self), TEXT("NewEnumerator1")), TEXT("ground ahead, corner mode"));
+			return EStep::Next;
+		});
+	}
+
+	// A square area of SetToolArea, 10 m wide and Height high, its near wall 10 m before the player
+	void AddHeightSquare(FRun& R, const FHeightRef& H, double Height)
+	{
+		AddHeightPlace(R, H, 1500.0);
+		R.Steps.Add([H, Height](FRun& Self)
+		{
+			H->Low = Self.GetPlayer()->PlayerCameraManager->GetCameraLocation().Z - 300.0;
+			H->High = H->Low + Height;
+			H->Scene.Corners = { H->At(-500, -500), H->At(-500, 500), H->At(500, 500), H->At(500, -500) };
+			H->Scene.Area.MinZ = H->Low;
+			H->Scene.Area.MaxZ = H->High;
+			Self.Check(SetToolArea(Self, H->Scene), TEXT("tool area set"));
+			return EStep::Next;
+		});
+		R.Steps.Add(WaitFrames(5));
+	}
+
+	// A point of the near wall this far above the area's first bottom
+	TFunction<FVector(FRun&)> OnWall(const FHeightRef& H, double Up)
+	{
+		return [H, Up](FRun&) { FVector At = H->At(-500, 60); At.Z = H->Low + Up; return At; };
+	}
+
+	// AA-131 (1), (4): the third corner gives the area the buildings' lowest and highest point; a limit moved by hand stays when corners
+	// come and go, the other is read again; the whole map and an area without buildings have no limits
+	void AddAreaBox(FRun& R)
+	{
+		const FHeightRef H = MakeShared<FHeightState>();
+		AddHeightPlace(R, H, 2000.0);
+		auto Point = [H](double X, double Y)
+		{
+			// The test place is flat; a trace here would find a corner's pillar or a building
+			return [H, X, Y](FRun&) { return H->At(X, Y); };
+		};
+		// The box of a building in the world, straight from the game's clearance box
+		auto Heights = [](const AFGBuildable* Like, const FTransform& At, double& Low, double& High)
+		{
+			const FBox Box = Like->GetCombinedClearanceBox().TransformBy(At);
+			Low = FMath::Min3(Low, Box.Min.Z, At.GetLocation().Z);
+			High = FMath::Max3(High, Box.Max.Z, At.GetLocation().Z);
+		};
+		AddClickAt(R, Point(-1000, -1000));
+		AddClickAt(R, Point(-1000, 1000));
+		AddClickAt(R, Point(1000, 1000));
+		R.Steps.Add([](FRun& Self)
+		{
+			CheckLimits(Self, NoBottom, NoTop, 3, TEXT("three corners, no building"));
+			return EStep::Next;
+		});
+		// The pillar of the last corner clicked: the corner goes
+		AddClickAt(R, Point(1000, 1000));
+		R.Steps.Add([H, Heights](FRun& Self)
+		{
+			CheckLimits(Self, NoBottom, NoTop, 2, TEXT("the third corner deleted"));
+			UClass* Foundation = GameClass(TEXT("Build_Foundation_8x1_01"));
+			const FRotator Turned(0, 20, 0);
+			double Low = UE_BIG_NUMBER, High = -UE_BIG_NUMBER;
+			// In the triangle of the three corners: Y above X. The lowest is a lightweight, the highest an actor
+			const FTransform Lowest(Turned, H->At(-500, 300, -900)), Highest(Turned, H->At(-500, 400, 1200)), Wall(H->At(-600, 300, 500));
+			AddLightweight(Self, H->Pieces, TEXT("Build_Foundation_8x1_01"), TEXT("Recipe_Foundation_8x1_01"), Lowest);
+			AddLightweight(Self, H->Pieces, TEXT("Build_Wall_8x4_01"), TEXT("Recipe_Wall_8x4_01"), Wall);
+			AFGBuildable* Machine = AddActor(Self, H->Scene, H->Pieces, TEXT("Build_ConstructorMk1"), TEXT("Recipe_ConstructorMk1"), Highest);
+			Heights(Foundation->GetDefaultObject<AFGBuildable>(), Lowest, Low, High);
+			Heights(Machine, Highest, Low, High);
+			H->Low = Low;
+			H->High = High;
+			// Higher and lower ones outside: beside the area, and in its rectangle but past the triangle's long side
+			AddLightweight(Self, H->Pieces, TEXT("Build_Foundation_8x1_01"), TEXT("Recipe_Foundation_8x1_01"), FTransform(H->At(0, 2500, -2500)));
+			AddLightweight(Self, H->Pieces, TEXT("Build_Foundation_8x1_01"), TEXT("Recipe_Foundation_8x1_01"), FTransform(H->At(600, -600, -1500)));
+			AddLightweight(Self, H->Pieces, TEXT("Build_Foundation_8x1_01"), TEXT("Recipe_Foundation_8x1_01"), FTransform(H->At(600, -600, 3000)));
+			return EStep::Next;
+		});
+		AddClickAt(R, Point(1000, 1000));
+		R.Steps.Add([H](FRun& Self)
+		{
+			CheckLimits(Self, H->Low, H->High, 3, TEXT("the third corner again, with buildings"), 1.0);
+			FAreaActionsArea Area;
+			GetTool(Self)->GetArea(Area);
+			TArray<AreaActionsBuildings::FSnapshot> With, Without;
+			AreaActionsBuildings::CollectAll(Self.GetWorld(), Area, With);
+			Area.MinZ = -UE_BIG_NUMBER;
+			Area.MaxZ = UE_BIG_NUMBER;
+			AreaActionsBuildings::CollectAll(Self.GetWorld(), Area, Without);
+			Self.Check(With.Num() == 3 && Without.Num() == 3, FString::Printf(TEXT("buildings in the area %d, without its limits %d (want 3, 3)"), With.Num(), Without.Num()));
+			Self.Check(!ObjectValue(GetTool(Self), TEXT("MinZIndicator")) && !ObjectValue(GetTool(Self), TEXT("MaxZIndicator")), TEXT("no planes over the whole map"));
+			return EStep::Next;
+		});
+		// The fourth corner takes the outer two in: both limits are read again
+		AddClickAt(R, Point(1000, -1000));
+		R.Steps.Add([H, Heights](FRun& Self)
+		{
+			double Low = H->Low, High = H->High;
+			const AFGBuildable* Foundation = GameClass(TEXT("Build_Foundation_8x1_01"))->GetDefaultObject<AFGBuildable>();
+			Heights(Foundation, FTransform(H->At(600, -600, -1500)), Low, High);
+			Heights(Foundation, FTransform(H->At(600, -600, 3000)), Low, High);
+			CheckLimits(Self, Low, High, 4, TEXT("the fourth corner"), 1.0);
+			return EStep::Next;
+		});
+		AddClickAt(R, Point(1000, -1000));
+		R.Steps.Add([H](FRun& Self)
+		{
+			CheckLimits(Self, H->Low, H->High, 3, TEXT("the fourth corner deleted"), 1.0);
+			return EStep::Next;
+		});
+		// The top out of the box by 4 m with the wheel; it stays when corners come and go, with the tool put away in between
+		AddLook(R, [H](FRun&) { FVector At = H->At(-1000, 0); At.Z = H->High - 200.0; return At; });
+		R.Steps.Add([H](FRun& Self)
+		{
+			H->High = AreaTop(Self) + 400.0;
+			// A quick turn of three notches in one event, a fine wheel's two halves
+			for (const float Delta : { 3.0f, 0.5f, 0.5f })
+			{
+				TurnWheel(Delta);
+			}
+			CheckLimits(Self, H->Low, H->High, 3, TEXT("the top moved 4 m out of the box"), 1.0);
+			return EStep::Next;
+		});
+		AddClickAt(R, Point(1000, -1000));
+		auto Moved = [H, Heights](FRun& Self, const TCHAR* What)
+		{
+			double Low = H->Low, Any = H->High;
+			Heights(GameClass(TEXT("Build_Foundation_8x1_01"))->GetDefaultObject<AFGBuildable>(), FTransform(H->At(600, -600, -1500)), Low, Any);
+			CheckLimits(Self, Low, H->High, 4, What, 1.0);
+		};
+		R.Steps.Add([Moved](FRun& Self)
+		{
+			Moved(Self, TEXT("a corner added after the top was moved by hand: the top stays, the bottom is read again"));
+			return EStep::Next;
+		});
+		AddPutToolAway(R);
+		AddEquipTool(R);
+		R.Steps.Add([Moved](FRun& Self)
+		{
+			Moved(Self, TEXT("the tool taken again"));
+			return EStep::Next;
+		});
+		AddClickAt(R, Point(1000, -1000));
+		R.Steps.Add([H](FRun& Self)
+		{
+			CheckLimits(Self, H->Low, H->High, 3, TEXT("the corner deleted: the top stays, the bottom is read again"), 1.0);
+			Self.Check(SelectState(GetTool(Self), TEXT("NewEnumerator12")), TEXT("the whole map"));
+			CheckLimits(Self, NoBottom, NoTop, 4, TEXT("the whole map"));
+			Self.Check(SelectState(GetTool(Self), TEXT("NewEnumerator10")), TEXT("Clear"));
+			CheckLimits(Self, NoBottom, NoTop, 0, TEXT("Clear"));
+			// A belt has no box: the meshes along its course count
+			AddActor(Self, H->Scene, H->Pieces, TEXT("Build_ConveyorBeltMk1"), TEXT("Recipe_ConveyorBeltMk1"), FTransform(H->At(-500, 300, 2500)), [H](AFGBuildable* Actor)
+			{
+				if (TArray<FSplinePointData>* Spline = Cast<AFGBuildableConveyorBelt>(Actor)->GetMutableSplinePointData())
+				{
+					Spline->Reset();
+					Spline->Emplace(FVector::ZeroVector, FVector(800, 0, 400));
+					Spline->Emplace(FVector(800, 0, 400), FVector(800, 0, 400));
+				}
+			});
+			return EStep::Next;
+		});
+		AddClickAt(R, Point(-1000, -1000));
+		AddClickAt(R, Point(-1000, 1000));
+		AddClickAt(R, Point(1000, 1000));
+		R.Steps.Add([H](FRun& Self)
+		{
+			const double End = H->At(0, 0, 2900).Z, Top = AreaTop(Self);
+			Self.Check(AreaCorners(Self) == 3 && FMath::Abs(AreaBottom(Self) - H->Low) <= 1.0 && Top >= End && Top <= End + 100.0,
+				FString::Printf(TEXT("after Clear a new area with a rising belt: bottom %.1f (want %.1f), top %.1f (the belt ends at %.1f)"), AreaBottom(Self), H->Low, Top, End));
+			return EStep::Next;
+		});
+	}
+
+	// AA-131 (2), (4): the wall dragged moves the nearer limit by whole metres and places no corner; a short click through it places one
+	void AddAreaDrag(FRun& R)
+	{
+		const FHeightRef H = MakeShared<FHeightState>();
+		AddHeightSquare(R, H, 1000.0);
+		AddDrag(R, OnWall(H, 900.0), OnWall(H, 1220.0), false);
+		R.Steps.Add([H](FRun& Self)
+		{
+			CheckLimits(Self, H->Low, H->High + 300.0, 4, TEXT("the button still down, 3.2 m up"));
+			return EStep::Next;
+		});
+		AddLook(R, OnWall(H, 700.0));
+		R.Steps.Add(WaitFrames(5));
+		R.Steps.Add([H](FRun& Self)
+		{
+			MouseButton(Self, IE_Released);
+			return EStep::Next;
+		});
+		R.Steps.Add(WaitFrames(30));
+		R.Steps.Add([H](FRun& Self)
+		{
+			CheckLimits(Self, H->Low, H->High - 200.0, 4, TEXT("back to 2 m under the start and released"));
+			return EStep::Next;
+		});
+		AddDrag(R, OnWall(H, 200.0), OnWall(H, -200.0));
+		R.Steps.Add([H](FRun& Self)
+		{
+			CheckLimits(Self, H->Low - 400.0, H->High - 200.0, 4, TEXT("the lower part 4 m down"));
+			return EStep::Next;
+		});
+		AddDrag(R, OnWall(H, 700.0), OnWall(H, -900.0));
+		R.Steps.Add([H](FRun& Self)
+		{
+			CheckLimits(Self, H->Low - 400.0, H->Low - 300.0, 4, TEXT("the top dragged under the bottom: 1 m stays between them"));
+			H->Scene.Area.MinZ = H->Low;
+			H->Scene.Area.MaxZ = H->High;
+			SetToolArea(Self, H->Scene);
+			return EStep::Next;
+		});
+		R.Steps.Add(WaitFrames(5));
+		// A press without a move, held long: neither a corner nor a new height
+		AddDrag(R, OnWall(H, 700.0), OnWall(H, 700.0));
+		R.Steps.Add([H](FRun& Self)
+		{
+			CheckLimits(Self, H->Low, H->High, 4, TEXT("held for half a second without a move"));
+			return EStep::Next;
+		});
+		// The ground behind the near wall, seen through it
+		AddClickAt(R, [H](FRun&) { return H->At(-200, 100); });
+		R.Steps.Add([](FRun& Self)
+		{
+			Self.Check(AreaCorners(Self) == 5, FString::Printf(TEXT("a short click through the wall: corners %d (want 5)"), AreaCorners(Self)));
+			return EStep::Next;
+		});
+	}
+
+	// AA-131 (3): the wheel over a wall moves the nearer limit and neither the hotbar nor the equipment in hand; elsewhere it is the game's
+	void AddAreaWheel(FRun& R)
+	{
+		const FHeightRef H = MakeShared<FHeightState>();
+		AddHeightSquare(R, H, 1000.0);
+		R.Steps.Add([H](FRun& Self)
+		{
+			// The game's wheel takes the next equipment of the arms slots: there has to be one
+			UFGInventoryComponentEquipment* Arms = GetCharacter(Self)->GetEquipmentSlot(EEquipmentSlot::ES_ARMS);
+			H->Arms = Arms->GetActiveIndex();
+			H->Hotbar = Cast<AFGPlayerController>(Self.GetPlayer())->GetCurrentHotbarIndex();
+			if (Arms->GetSizeLinear() < 2)
+			{
+				Arms->Resize(2);
+			}
+			const int32 Other = H->Arms == 0 ? 1 : 0;
+			const int32 Added = Arms->AddStackToIndex(Other, FInventoryStack(1, TSubclassOf<UFGItemDescriptor>(GameClass(TEXT("BP_EquipmentDescriptorShockShank")))));
+			Self.Check(Added == 1 && GetTool(Self), FString::Printf(TEXT("a Xeno-Zapper in arms slot %d of %d: %d, the tool in slot %d"), Other, Arms->GetSizeLinear(), Added, H->Arms));
+			return EStep::Next;
+		});
+		auto Same = [H](FRun& Self, const TCHAR* What)
+		{
+			const int32 Arms = GetCharacter(Self)->GetEquipmentSlot(EEquipmentSlot::ES_ARMS)->GetActiveIndex(), Hotbar = Cast<AFGPlayerController>(Self.GetPlayer())->GetCurrentHotbarIndex();
+			Self.Check(Arms == H->Arms && Hotbar == H->Hotbar && GetTool(Self), FString::Printf(TEXT("%s: arms slot %d (want %d), hotbar %d (want %d)"), What, Arms, H->Arms, Hotbar, H->Hotbar));
+		};
+		auto Notches = [&R](float Delta, int32 Count)
+		{
+			for (int32 Notch = 0; Notch < Count; ++Notch)
+			{
+				R.Steps.Add([Delta](FRun&)
+				{
+					TurnWheel(Delta);
+					return EStep::Next;
+				});
+				R.Steps.Add(WaitFrames(5));
+			}
+			R.Steps.Add(WaitFrames(30));
+		};
+		AddLook(R, OnWall(H, 800.0));
+		Notches(1.0f, 1);
+		R.Steps.Add([H, Same](FRun& Self)
+		{
+			CheckLimits(Self, H->Low, H->High + 100.0, 4, TEXT("one notch up over the upper part"));
+			Same(Self, TEXT("after it"));
+			return EStep::Next;
+		});
+		// The third puts the wall's edge at the mouse, the fourth and fifth go on under it
+		Notches(-1.0f, 5);
+		R.Steps.Add([H, Same](FRun& Self)
+		{
+			CheckLimits(Self, H->Low, H->High - 400.0, 4, TEXT("five notches down over the upper part"));
+			Same(Self, TEXT("after them"));
+			return EStep::Next;
+		});
+		Notches(1.0f, 2);
+		R.Steps.Add([H, Same](FRun& Self)
+		{
+			CheckLimits(Self, H->Low, H->High - 200.0, 4, TEXT("two notches up again"));
+			Same(Self, TEXT("after them"));
+			return EStep::Next;
+		});
+		AddLook(R, OnWall(H, 200.0));
+		Notches(-1.0f, 2);
+		R.Steps.Add([H, Same](FRun& Self)
+		{
+			CheckLimits(Self, H->Low - 200.0, H->High - 200.0, 4, TEXT("two notches down over the lower part"));
+			Same(Self, TEXT("after them"));
+			return EStep::Next;
+		});
+		AddLook(R, OnWall(H, 3000.0));
+		Notches(1.0f, 1);
+		R.Steps.Add([H](FRun& Self)
+		{
+			const int32 Arms = GetCharacter(Self)->GetEquipmentSlot(EEquipmentSlot::ES_ARMS)->GetActiveIndex();
+			Self.Check(Arms != H->Arms && !GetTool(Self), FString::Printf(TEXT("a notch past the wall is the game's: arms slot %d (was %d), the tool in hand %d"), Arms, H->Arms, GetTool(Self) != nullptr));
+			return EStep::Next;
+		});
+		Notches(-1.0f, 1);
+		R.Steps.Add([H](FRun& Self)
+		{
+			if (!GetTool(Self))
+			{
+				return EStep::Wait;
+			}
+			CheckLimits(Self, H->Low - 200.0, H->High - 200.0, 4, TEXT("and back: the area as it was"));
+			return EStep::Next;
+		});
+	}
+
+	// AA-131 (7): with a window open or an action running neither the wheel nor a drag moves the limits
+	void AddAreaLocked(FRun& R)
+	{
+		const FHeightRef H = MakeShared<FHeightState>();
+		AddHeightSquare(R, H, 1000.0);
+		R.Steps.Add([H](FRun& Self)
+		{
+			H->Scene.Inside.Add(SpawnMachine(Self, Asset::Constructor, H->At(0, 0, 50), Asset::IronPlate, 0, 0));
+			return EStep::Next;
+		});
+		auto Try = [&R, H](const TCHAR* What, double Moved = 0.0)
+		{
+			AddLook(R, OnWall(H, 900.0));
+			R.Steps.Add([](FRun&)
+			{
+				TurnWheel(1.0f);
+				return EStep::Next;
+			});
+			AddDrag(R, OnWall(H, 900.0), OnWall(H, 1200.0));
+			R.Steps.Add([H, What, Moved](FRun& Self)
+			{
+				CheckLimits(Self, H->Low, H->High + Moved, 4, What);
+				return EStep::Next;
+			});
+		};
+		AddOpenMenu(R);
+		Try(TEXT("the tool's menu open"));
+		AddCloseMenu(R);
+		R.Steps.Add([H](FRun& Self)
+		{
+			AFGBuildable* Building = H->Scene.Inside[0].Get();
+			AFGHUD* HUD = Cast<AFGHUD>(Self.GetPlayer()->GetHUD());
+			const FSoftClassProperty* Soft = Building ? FindFProperty<FSoftClassProperty>(Building->GetClass(), TEXT("mInteractWidgetSoftClass")) : nullptr;
+			const TSubclassOf<UFGInteractWidget> Class = Soft ? Cast<UClass>(Soft->GetPropertyValue_InContainer(Building).LoadSynchronous()) : nullptr;
+			Self.Check(HUD && Class, TEXT("the Constructor's window"));
+			if (HUD && Class)
+			{
+				HUD->OpenInteractUI(Class, Building);
+			}
+			return EStep::Next;
+		});
+		R.Steps.Add(WaitFrames(20));
+		Try(TEXT("a window of the game open"));
+		R.Steps.Add([](FRun& Self)
+		{
+			Cast<AFGHUD>(Self.GetPlayer()->GetHUD())->GetGameUI()->PopAllWidgets();
+			return EStep::Next;
+		});
+		R.Steps.Add(WaitFrames(20));
+		AddOpenAction(R, TEXT("Copy"));
+		R.Steps.Add(WaitFrames(20));
+		Try(TEXT("Copy's window open"));
+		AddCopyWindow(R, FVector(0, 20, 0), 0.0, false, TEXT("PreviewButton"));
+		R.Steps.Add(WaitFrames(20));
+		R.Steps.Add([](FRun& Self)
+		{
+			Self.Check(PreviewHolograms(Self) == 1, FString::Printf(TEXT("preview holograms %d (want 1)"), PreviewHolograms(Self)));
+			return EStep::Next;
+		});
+		Try(TEXT("Copy's preview shown"));
+		AddCloseWithX(R, TEXT("Widget_Copy"));
+		R.Steps.Add(WaitFrames(20));
+		Try(TEXT("all closed: a notch and 3 m by hand"), 400.0);
+	}
+
+	// AA-131 (5): two buildings one above the other, the top dragged between them: MassDismantle takes the lower one only
+	void AddAreaHeightCut(FRun& R)
+	{
+		FSceneRef S = MakeShared<FScene>();
+		TSharedRef<FCopyState> Pieces = MakeShared<FCopyState>();
+		AddScene(R, S, 4000.0, [Pieces](FRun& Self, FScene& Scene)
+		{
+			Pieces->Base = Ground(Self, Scene.Center);
+			// The old one below, the new one on its foundation above
+			AddActor(Self, Scene, *Pieces, TEXT("Build_ConstructorMk1"), TEXT("Recipe_ConstructorMk1"), FTransform(Pieces->Base));
+			AddActor(Self, Scene, *Pieces, TEXT("Build_ConstructorMk1"), TEXT("Recipe_ConstructorMk1"), FTransform(Pieces->Base + FVector(0, 0, 1300)));
+			AddLightweight(Self, *Pieces, TEXT("Build_Foundation_8x1_01"), TEXT("Recipe_Foundation_8x1_01"), FTransform(Pieces->Base + FVector(0, 0, 1250)));
+			for (const FVector& Place : Scene.ControlPlaces())
+			{
+				Scene.Controls.Add(SpawnStorage(Self, Place, 15, 0));
+			}
+		});
+		auto Wall = [S](double Z)
+		{
+			return [S, Z](FRun& Self)
+			{
+				const FVector Camera = Self.GetPlayer()->PlayerCameraManager->GetCameraLocation();
+				const FVector Near = S->Center + (Camera - S->Center).GetSafeNormal2D() * S->HalfSize;
+				return FVector(Near.X, Near.Y, S->Area.MaxZ + Z);
+			};
+		};
+		// The top stands 30 m above the player: 23 m down is above the lower machine and under the upper foundation
+		AddDrag(R, Wall(-1500.0), Wall(-3800.0));
+		R.Steps.Add([S, Pieces](FRun& Self)
+		{
+			CheckLimits(Self, S->Area.MinZ, S->Area.MaxZ - 2300.0, 4, TEXT("the top dragged 23 m down"));
+			Self.Check(AreaTop(Self) > Pieces->Base.Z + 400.0 && AreaTop(Self) < Pieces->Base.Z + 1200.0, FString::Printf(TEXT("the top %.0f cm above the lower machine's foot, the upper one's foundation 1250"), AreaTop(Self) - Pieces->Base.Z));
+			return EStep::Next;
+		});
+		AddDismantle(R, S, TEXT("YesButton"), TEXT("Refund to crate"));
+		AddChecks(R, [S, Pieces](FRun& Self)
+		{
+			Self.Check(!S->Inside[0].IsValid() || S->Inside[0]->GetIsDismantled(), TEXT("the lower machine is gone"));
+			Self.Check(S->Inside[1].IsValid() && !S->Inside[1]->GetIsDismantled(), TEXT("the upper machine stands"));
+			Self.Check(FindLightweight(Self.GetWorld(), GameClass(TEXT("Build_Foundation_8x1_01")), Pieces->Base + FVector(0, 0, 1250)) != nullptr, TEXT("the upper foundation stands"));
+			Self.Check(AllValid(S->Controls), TEXT("the three containers outside stand"));
+			return EStep::Next;
+		});
+		R.Steps.Add([S](FRun& Self)
+		{
+			Self.Check(S->Message.Contains(TEXT("Dismantled 1 building")), FString::Printf(TEXT("result '%s'"), *S->Message));
+			return EStep::Next;
+		});
+	}
+
+	void AddWholeMap(FRun& R, const FSceneRef& S);
+
+	// AA-131 (8): the heights of an area over the whole big save, and its limits moved
+	void AddBigSaveHeight(FRun& R)
+	{
+		FSceneRef S = MakeShared<FScene>();
+		const FHeightRef H = MakeShared<FHeightState>();
+		AddWholeMap(R, S);
+		AddLook(R, [](FRun& Self) { return Self.GetPlayer()->GetPawn()->GetActorLocation() + Self.GetPlayer()->GetPawn()->GetActorForwardVector() * 500.0 - FVector(0, 0, 200); });
+		R.Steps.Add([H](FRun& Self)
+		{
+			Self.Check(SelectState(GetTool(Self), TEXT("NewEnumerator1")), TEXT("corner mode"));
+			Self.MaxFrameMs = Self.MaxModMs = 0.0;
+			Self.bMeasureFrames = true;
+			H->Frame = GFrameCounter;
+			PressKey(Self, EKeys::LeftMouseButton);
+			return EStep::Next;
+		});
+		R.Steps.Add([H](FRun& Self)
+		{
+			if (AreaTop(Self) == NoTop)
+			{
+				return EStep::Wait;
+			}
+			Self.bMeasureFrames = false;
+			Self.Check(AreaCorners(Self) == 5 && AreaBottom(Self) > NoBottom, FString::Printf(TEXT("the whole save's height read in %llu frames: %d corners, Z %.0f..%.0f"), GFrameCounter - H->Frame,
+				AreaCorners(Self), AreaBottom(Self), AreaTop(Self)));
+			Self.Check(Self.MaxModMs <= 50.0, FString::Printf(TEXT("longest frame of the mod's part while the height was read: %.1f ms (at most 50); whole game frame %.1f ms (information)"), Self.MaxModMs, Self.MaxFrameMs));
+			return EStep::Next;
+		});
+		// The whole save again without limits, and a corner more: the height is being read
+		auto Again = [&R, S]()
+		{
+			R.Steps.Add([S](FRun& Self)
+			{
+				SetToolArea(Self, *S);
+				return EStep::Next;
+			});
+			R.Steps.Add(WaitFrames(5));
+			R.Steps.Add([](FRun& Self)
+			{
+				PressKey(Self, EKeys::LeftMouseButton);
+				return EStep::Next;
+			});
+			R.Steps.Add(WaitFrames(2));
+		};
+		Again();
+		R.Steps.Add([](FRun& Self)
+		{
+			Self.Check(AreaCorners(Self) == 5 && AreaTop(Self) == NoTop, TEXT("the height is being read as the tool is put away"));
+			return EStep::Next;
+		});
+		AddPutToolAway(R);
+		AddEquipTool(R);
+		R.Steps.Add([](FRun& Self)
+		{
+			if (AreaTop(Self) == NoTop)
+			{
+				return EStep::Wait;
+			}
+			Self.Check(AreaCorners(Self) == 5 && AreaBottom(Self) > NoBottom, FString::Printf(TEXT("the tool taken again: %d corners, Z %.0f..%.0f"), AreaCorners(Self), AreaBottom(Self), AreaTop(Self)));
+			return EStep::Next;
+		});
+		Again();
+		R.Steps.Add([](FRun& Self)
+		{
+			PressKey(Self, EKeys::RightMouseButton);
+			return EStep::Next;
+		});
+		R.Steps.Add([](FRun& Self)
+		{
+			const TArray<UUserWidget*> Entries = NamedButtons(Cast<UAreaActionsPopupBase>(ObjectValue(GetTool(Self), TEXT("PopupWidget"))), TEXT("Action_MassDismantle"));
+			if (Entries.IsEmpty())
+			{
+				return EStep::Wait;
+			}
+			AreaActionsUI::Click(Entries[0]);
+			Self.Check(AreaTop(Self) == NoTop && !ActiveAction(Self), TEXT("MassDismantle chosen while the height is being read: it waits"));
+			return EStep::Next;
+		});
+		R.Steps.Add([](FRun& Self)
+		{
+			if (!ActiveAction(Self))
+			{
+				return EStep::Wait;
+			}
+			Self.Check(AreaTop(Self) < NoTop && AreaBottom(Self) > NoBottom, FString::Printf(TEXT("it starts with the height known: Z %.0f..%.0f"), AreaBottom(Self), AreaTop(Self)));
+			return EStep::Next;
+		});
+		AddCloseWithX(R, TEXT("Widget_MessageYesNo"));
+		R.Steps.Add([H](FRun& Self)
+		{
+			if (ActiveAction(Self) || TopWindow(Self))
+			{
+				return EStep::Wait;
+			}
+			// An area of 100 m around the player, its walls 40 m high
+			const FVector At = Self.GetPlayer()->PlayerCameraManager->GetCameraLocation();
+			H->Center = At;
+			H->Low = At.Z - 1000.0;
+			H->High = At.Z + 3000.0;
+			H->Scene.Corners = { H->At(1000, -5000), H->At(1000, 5000), H->At(10000, 5000), H->At(10000, -5000) };
+			H->Scene.Area.MinZ = H->Low;
+			H->Scene.Area.MaxZ = H->High;
+			SetToolArea(Self, H->Scene);
+			return EStep::Next;
+		});
+		// The window's own frames are over
+		R.Steps.Add(WaitCalm(30));
+		R.Steps.Add([](FRun& Self)
+		{
+			Self.MaxFrameMs = Self.MaxModMs = 0.0;
+			Self.bMeasureFrames = true;
+			return EStep::Next;
+		});
+		// High on the near wall, 10 m ahead: nothing stands before it
+		AddDrag(R, [H](FRun&) { return H->At(1000, 0, 2500); }, [H](FRun&) { return H->At(1000, 0, 2900); });
+		AddLook(R, [H](FRun&) { return H->At(1000, 0, 2500); });
+		R.Steps.Add([](FRun&)
+		{
+			TurnWheel(1.0f);
+			return EStep::Next;
+		});
+		R.Steps.Add(WaitFrames(5));
+		R.Steps.Add(StopMeasuring());
+		R.Steps.Add([H](FRun& Self)
+		{
+			CheckLimits(Self, H->Low, H->High + 500.0, 4, TEXT("4 m by hand and a notch"));
+			Self.Check(Self.MaxModMs <= 50.0, FString::Printf(TEXT("longest frame of the mod's part while the limit moved: %.1f ms (at most 50); whole game frame %.1f ms (information)"), Self.MaxModMs, Self.MaxFrameMs));
+			return EStep::Next;
+		});
+	}
+
 	// AA-084: every window of the tool and the game's popups it uses, as the player sees them, for the comparison with the game's own
 	// windows (screenshots with the UI, <Saved>/Screenshots/AAWindow_<width>x<height>_<name>.png); at a question, with no window of the
 	// tool open, the mouse cursor shows
@@ -11516,6 +12215,37 @@ namespace
 		if (R.Scenario == TEXT("Corners"))
 		{
 			AddCorners(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("AreaBox"))
+		{
+			AddAreaBox(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("AreaDrag"))
+		{
+			AddAreaDrag(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("AreaWheel"))
+		{
+			AddAreaWheel(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("AreaLocked"))
+		{
+			AddAreaLocked(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("AreaHeightCut"))
+		{
+			AddAreaHeightCut(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("BigSaveHeight"))
+		{
+			R.StepTimeoutSec = 120.0;
+			AddBigSaveHeight(R);
 			return true;
 		}
 		if (R.Scenario == TEXT("CornersOrder"))
