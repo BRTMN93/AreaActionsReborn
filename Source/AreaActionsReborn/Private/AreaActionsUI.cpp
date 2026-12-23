@@ -536,17 +536,9 @@ TSharedRef<SWidget> UAreaActionsChoiceContent::RebuildWidget()
 				Buttons.Add(nullptr);
 				continue;
 			}
-			// The game's button keeps room for an icon, a key hint and spacers beside its text: they push the text of the orange one off its
-			// middle. An answer has none of them, only the text stays
-			UPanelWidget* Line = Cast<UPanelWidget>(Button->GetWidgetFromName(TEXT("mAlignmentBox")));
-			UWidget* Text = Button->GetWidgetFromName(TEXT("mTextObject"));
-			for (int32 Child = Line && Text && Text->GetParent() == Line ? Line->GetChildrenCount() - 1 : INDEX_NONE; Child >= 0; --Child)
-			{
-				if (Line->GetChildAt(Child) != Text)
-				{
-					Line->RemoveChildAt(Child);
-				}
-			}
+			// The game's button keeps free room on both sides of its text. "Refund to crate" with it is wider than its share of the row, and a
+			// line too wide starts at the left edge of that room instead of standing in the middle
+			AreaActionsUI::SetBool(Button, TEXT("mDisableSpacers"), true);
 			AreaActionsUI::Bind(Button, TEXT("OnClickedIncludeSelf"), this, GET_FUNCTION_NAME_CHECKED(UAreaActionsChoiceContent, AnswerClicked));
 			UHorizontalBoxSlot* ButtonSlot = Row->AddChildToHorizontalBox(Button);
 			ButtonSlot->SetSize(FSlateChildSize(ESlateSizeRule::Fill));

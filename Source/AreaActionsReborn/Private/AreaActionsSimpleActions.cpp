@@ -510,24 +510,25 @@ bool UAreaActionSelectDismantle::Mark(FMarking& Marking)
 		Pending.Reset();
 		if (MarkNext(Held))
 		{
-			All.Add(Pending.Last());
-			Held.Add(Pending.Last().Get());
+			All.Append(Pending);
+			for (const TObjectPtr<AActor>& Each : Pending)
+			{
+				Held.Add(Each.Get());
+			}
 		}
 	}
 	State->mDisablePeekDismantleRefundsBroadcast = bNoBroadcast;
 	Pending = MoveTemp(All);
 	const double WholeStart = FPlatformTime::Seconds();
-	const bool bLast = Marking.Next + 1 >= Marking.Buildings.Num();
-	if (bLast || WholeStart - Marking.Whole > 10.0 * Marking.WholeTook)
+	// A client's game sends the whole selection to the server with it: twice a second at most
+	const double Between = FMath::Max(10.0 * Marking.WholeTook, Player->IsNetMode(NM_Client) ? 0.5 : 0.0);
+	if (Marking.Next + 1 >= Marking.Buildings.Num() || WholeStart - Marking.Whole > Between)
 	{
-		bool bWhole = false;
-		while (!bWhole && Marking.Next < Marking.Buildings.Num())
-		{
-			bWhole = MarkNext(Held);
-		}
-		if (!bWhole)
+		const bool bWhole = Marking.Next < Marking.Buildings.Num() && MarkNext(Held);
+		if (!bWhole && Marking.Next >= Marking.Buildings.Num())
 		{
 			State->UpdatePeekDismantleRefunds(Player->GetInventory() && Player->GetInventory()->GetNoBuildCost());
+			State->OnPendingDismantleActorsChanged.Broadcast();
 		}
 		Marking.Whole = FPlatformTime::Seconds();
 		Marking.WholeTook = Marking.Whole - WholeStart;

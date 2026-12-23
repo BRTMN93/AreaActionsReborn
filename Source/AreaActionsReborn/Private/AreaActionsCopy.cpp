@@ -346,7 +346,7 @@ void UAreaActionPlaceCopies::ShowPreview(const FAreaActionsPlacement& Placement,
 	}
 	bPreviewPressed = bPressed;
 	const UAreaActionsRCO* Rco = Shell->GetRco();
-	const int32 Limit = Rco && Rco->MaxSpawn > 0 ? Rco->MaxSpawn : AreaActionsJobs::GetMaxSpawn();
+	const int32 Limit = Shell->IsNetMode(NM_Client) && Rco && Rco->MaxSpawn > 0 ? Rco->MaxSpawn : AreaActionsJobs::GetMaxSpawn();
 	AreaActionsBuildings::Plan(Buildings, Frame, Placement, Limit, Planned);
 	// Over the limit the server refuses the request: the plan as it is says so, without reading the standing buildings
 	if (Planned.Num() > Limit)
@@ -781,6 +781,7 @@ void UAreaActionFill::PreviewClicked(FVector Border, FIntVector Amount, FVector 
 {
 	// The fields' own change (the click took the focus from one) is shown with it
 	bFieldsChanged = false;
+	ShownFields = MakeTuple(Border, Amount, Ramp);
 	ShowPreview(MakePlacement(Border, Amount, Ramp));
 }
 
