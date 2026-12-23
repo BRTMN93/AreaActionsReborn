@@ -134,6 +134,7 @@
 #include "Equipment/FGBuildGunBuild.h"
 #include "FGSchematic.h"
 #include "FGSchematicManager.h"
+#include "FGUnlockSubsystem.h"
 #include "Resources/FGBuildingDescriptor.h"
 #include "Containers/Ticker.h"
 #include "Misc/CoreDelegates.h"
@@ -4446,6 +4447,73 @@ namespace
 		AFGBuildable* Outside = AddActor(R, AsideScene, Aside, TEXT("Build_PowerPoleMk2"), TEXT("Recipe_PowerPoleMk2"), FTransform(C.Base + FVector(0, 4600, 50)));
 		AddWire(R, AsideScene, Aside, Outside, Pole);
 		AddControlStorages(R, S);
+	}
+
+	AFGUnlockSubsystem* AllowDaisyChains(FRun& R)
+	{
+		AFGUnlockSubsystem* Unlocks = AFGUnlockSubsystem::Get(R.GetWorld());
+		if (Unlocks && !R.bClient && !Unlocks->IsCircuitDaisyChainingUnlocked())
+		{
+			Unlocks->UnlockCircuitDaisyChaining();
+		}
+		R.Check(Unlocks && Unlocks->IsCircuitDaisyChainingUnlocked(), TEXT("daisy chains unlocked (Upgraded Power Connectors)"));
+		return Unlocks;
+	}
+
+	// The wires at a building's plugs
+	int32 CountWires(const AFGBuildable* Building)
+	{
+		int32 Wires = 0;
+		TInlineComponentArray<UFGCircuitConnectionComponent*> Plugs(Building);
+		for (const UFGCircuitConnectionComponent* Plug : Plugs)
+		{
+			Wires += Plug->GetNumConnections();
+		}
+		return Wires;
+	}
+
+	// The game's daisy chain: a pole, then four machines wired one to the next, so all but the last have two wires at one plug
+	void BuildDaisyChain(FRun& R, FScene& S, FCopyState& C)
+	{
+		AllowDaisyChains(R);
+		C.Base = Ground(R, S.Center);
+		AFGBuildable* Last = AddActor(R, S, C, TEXT("Build_PowerPoleMk1"), TEXT("Recipe_PowerPoleMk1"), FTransform(C.Base + FVector(-3000, 0, 50)));
+		for (int32 Each = 0; Each < 4; ++Each)
+		{
+			const bool bSmelter = Each % 2 == 1;
+			AFGBuildable* Next = AddActor(R, S, C, bSmelter ? TEXT("Build_SmelterMk1") : TEXT("Build_ConstructorMk1"), bSmelter ? TEXT("Recipe_SmelterMk1") : TEXT("Recipe_ConstructorMk1"),
+				FTransform(C.Base + FVector(-1800 + Each * 1200, 0, 50)));
+			AddWire(R, S, C, Last, Next);
+			C.Pattern.Last().bIgnored = true;
+			Last = Next;
+		}
+		AddControlStorages(R, S);
+	}
+
+	// A copy of a daisy chain has the same wires, two at one plug
+	void AddCopyDaisyChain(FRun& R)
+	{
+		FSceneRef S = MakeShared<FScene>();
+		FCopyRef C = MakeShared<FCopyState>();
+		AddCopyScene(R, S, C, BuildDaisyChain);
+		AddCopy(R, S, C, FVector(0, 90, 0), 0.0, false);
+		AddCheckMessage(R, S, TEXT("Copied 9 buildings."));
+		R.Steps.Add(WaitSeconds(2.0));
+		AddChecks(R, [S, C](FRun& Self)
+		{
+			CheckPattern(Self, *S, *C, TEXT("copied"));
+			CheckJoints(Self, *C, 4, TEXT("copied"));
+			TMap<const AActor*, AFGBuildable*> Pairs;
+			TArray<AFGBuildable*> Pattern;
+			PairCopies(Self, *C, Pairs, Pattern);
+			int32 Different = 0;
+			for (const AFGBuildable* Source : Pattern)
+			{
+				Different += Pairs.Contains(Source) && CountWires(Pairs[Source]) == CountWires(Source) ? 0 : 1;
+			}
+			Self.Check(Pattern.Num() > 0 && Different == 0, FString::Printf(TEXT("wires at the copies as at the pattern: %d of %d buildings differ"), Different, Pattern.Num()));
+			return EStep::Next;
+		});
 	}
 
 	void AddCopyPower(FRun& R)
@@ -10154,6 +10222,98 @@ namespace
 
 	// AA-080 (7): ClearInventories into crates, then MassDismantle with the refund in crates, over every building of a big save: each
 	// ends with its result and keeps W5
+	// The wires of a real save's machines around its HUB before a MassDismantle and after its undo (AA_Manual_BigSave_520140): plug by plug
+	// the same count, and the same number of wires a plug may take
+	void AddUndoWiresOfSave(FRun& R)
+	{
+		struct FPlugs
+		{
+			TMap<FString, FIntPoint> At;
+			int32 Wires = 0;
+		};
+		FSceneRef S = MakeShared<FScene>();
+		TSharedRef<FPlugs> Before = MakeShared<FPlugs>();
+		const auto Read = [S](FRun& Self, FPlugs& Out, const TCHAR* When)
+		{
+			TMap<FString, int32> Kinds;
+			int32 Over = 0;
+			for (TActorIterator<AFGBuildable> It(Self.GetWorld()); It; ++It)
+			{
+				if (It->GetIsDismantled() || !S->Area.Contains(It->GetActorLocation()))
+				{
+					continue;
+				}
+				Out.Wires += It->IsA<AFGBuildableWire>() ? 1 : 0;
+				TInlineComponentArray<UFGCircuitConnectionComponent*> Plugs(*It);
+				for (const UFGCircuitConnectionComponent* Plug : Plugs)
+				{
+					const FIntPoint Now(Plug->GetNumConnections(), Plug->GetMaxNumConnections());
+					Out.At.Add(FString::Printf(TEXT("%s %s %s"), *It->GetClass()->GetName(), *It->GetActorLocation().ToCompactString(), *Plug->GetName()), Now);
+					Over += Now.X > Now.Y ? 1 : 0;
+					if (It->IsA<AFGBuildableFactory>())
+					{
+						++Kinds.FindOrAdd(FString::Printf(TEXT("%s: %d wires of %d"), *It->GetClass()->GetName(), Now.X, Now.Y));
+					}
+				}
+			}
+			const AFGUnlockSubsystem* Unlocks = AFGUnlockSubsystem::Get(Self.GetWorld());
+			Self.Step(FString::Printf(TEXT("%s: %d wires, %d plugs, %d with more wires than they may take, daisy chains unlocked %d"), When, Out.Wires, Out.At.Num(), Over,
+				Unlocks && Unlocks->IsCircuitDaisyChainingUnlocked()));
+			for (const TPair<FString, int32>& Entry : Kinds)
+			{
+				Self.Step(FString::Printf(TEXT("%s: %d x %s"), When, Entry.Value, *Entry.Key));
+			}
+		};
+		R.StepTimeoutSec = 120.0;
+		AddEquipTool(R);
+		R.Steps.Add(WaitCalm(60));
+		R.Steps.Add([S, Before, Read](FRun& Self)
+		{
+			for (TActorIterator<AFGBuildableTradingPost> It(Self.GetWorld()); It; ++It)
+			{
+				const FVector At = It->GetActorLocation();
+				S->Corners = { At + FVector(-6000, -9000, 0), At + FVector(9000, -9000, 0), At + FVector(9000, 6000, 0), At + FVector(-6000, 6000, 0) };
+				S->Area.MinZ = At.Z - 5000.0;
+				S->Area.MaxZ = At.Z + 10000.0;
+			}
+			for (const FVector& Corner : S->Corners)
+			{
+				S->Area.Polygon.Add(FVector2D(Corner));
+			}
+			SnapshotCrates(Self, *S);
+			Self.Check(S->Corners.Num() == 4 && SetToolArea(Self, *S), TEXT("tool area set: around the HUB"));
+			ListenResults(Self, S);
+			Read(Self, *Before, TEXT("before"));
+			return EStep::Next;
+		});
+		R.Steps.Add(WaitFrames(30));
+		AddDismantle(R, S, TEXT("YesButton"), TEXT("Refund to crate"));
+		R.Steps.Add(WaitSeconds(4.0));
+		AddUndo(R, S);
+		R.Steps.Add(WaitSeconds(4.0));
+		R.Steps.Add([S, Before, Read](FRun& Self)
+		{
+			FPlugs After;
+			Read(Self, After, TEXT("after"));
+			int32 Different = 0;
+			for (const TPair<FString, FIntPoint>& Entry : Before->At)
+			{
+				const FIntPoint* Now = After.At.Find(Entry.Key);
+				if (!Now || *Now != Entry.Value)
+				{
+					if (++Different <= 40)
+					{
+						Self.Step(FString::Printf(TEXT("plug %s: %d wires of %d before, %s after"), *Entry.Key, Entry.Value.X, Entry.Value.Y,
+							Now ? *FString::Printf(TEXT("%d of %d"), Now->X, Now->Y) : TEXT("none")));
+					}
+				}
+			}
+			Self.Check(Before->Wires > 0 && After.Wires == Before->Wires && Different == 0, FString::Printf(TEXT("wires %d before, %d after the undo; %d of %d plugs differ; '%s'"), Before->Wires,
+				After.Wires, Different, Before->At.Num(), *S->Message));
+			return EStep::Next;
+		});
+	}
+
 	void AddBigSave(FRun& R)
 	{
 		struct FState { double Pressed = 0.0, Seconds = 0.0; };
@@ -10801,6 +10961,11 @@ namespace
 			AddBigSave(R);
 			return true;
 		}
+		if (R.Name == TEXT("UndoWiresOfSave"))
+		{
+			AddUndoWiresOfSave(R);
+			return true;
+		}
 		if (R.Name == TEXT("BigSaveCopyOpen"))
 		{
 			AddBigSaveCopyOpen(R);
@@ -11009,6 +11174,7 @@ namespace
 			}
 			static const TMap<FString, TFunction<void(FRun&, FScene&, FCopyState&)>> Scenes = {
 				{ TEXT("UndoDismantle"), BuildUndoBasic }, { TEXT("UndoDismantleConnections"), BuildBelts }, { TEXT("UndoDismantlePipes"), BuildPipes }, { TEXT("UndoDismantlePower"), BuildPower },
+				{ TEXT("UndoDismantleDaisyChain"), BuildDaisyChain },
 				{ TEXT("UndoDismantleContents"), BuildUndoContents }, { TEXT("UndoDismantleRail"), BuildRail }, { TEXT("UndoDismantleSupports"), BuildSupports },
 				{ TEXT("UndoDismantleHypertubes"), BuildHypertubes }, { TEXT("UndoDismantleSpecial"), BuildUndoSpecial }, { TEXT("UndoDismantleWater"), BuildUndoWater }, { TEXT("UndoDismantleFluids"), BuildUndoFluids }, { TEXT("UndoDismantleElevator"), BuildElevator }, { TEXT("UndoDismantleSettings"), BuildUndoSettings },
 				{ TEXT("UndoDismantleLinked"), BuildUndoLinked } };
@@ -11093,6 +11259,11 @@ namespace
 		if (R.Scenario == TEXT("CopyPower"))
 		{
 			AddCopyPower(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("CopyDaisyChain"))
+		{
+			AddCopyDaisyChain(R);
 			return true;
 		}
 		if (R.Scenario == TEXT("CopySupports"))
