@@ -10847,15 +10847,6 @@ namespace
 				const FGeometry Whole = Button ? Button->GetCachedGeometry() : FGeometry(), Part = Text ? Text->GetCachedGeometry() : FGeometry();
 				const double Left = Part.GetAbsolutePosition().X - Whole.GetAbsolutePosition().X;
 				const double Right = Whole.GetAbsoluteSize().X - Part.GetAbsoluteSize().X - Left;
-				for (const UWidget* Each = Text; Each && Each->Slot; Each = Each->GetParent())
-				{
-					FString Slot;
-					if (const FProperty* Padding = Each->Slot->GetClass()->FindPropertyByName(TEXT("Padding")))
-					{
-						Padding->ExportTextItem_InContainer(Slot, Each->Slot, nullptr, nullptr, PPF_None);
-					}
-					Self.Step(FString::Printf(TEXT("%s: %s in %s, desired %.0f, shown %.0f, padding %s"), Name, *Each->GetName(), *Each->Slot->GetClass()->GetName(), Each->GetDesiredSize().X, Each->GetCachedGeometry().GetLocalSize().X, *Slot));
-				}
 				Self.Check(Text && Left > 0.0 && FMath::Abs(Left - Right) <= 2.0, FString::Printf(TEXT("%s: %.1f px left of the text, %.1f right"), Name, Left, Right));
 			}
 		});

@@ -536,9 +536,6 @@ TSharedRef<SWidget> UAreaActionsChoiceContent::RebuildWidget()
 				Buttons.Add(nullptr);
 				continue;
 			}
-			// The game's button keeps free room on both sides of its text. "Refund to crate" with it is wider than its share of the row, and a
-			// line too wide starts at the left edge of that room instead of standing in the middle
-			AreaActionsUI::SetBool(Button, TEXT("mDisableSpacers"), true);
 			AreaActionsUI::Bind(Button, TEXT("OnClickedIncludeSelf"), this, GET_FUNCTION_NAME_CHECKED(UAreaActionsChoiceContent, AnswerClicked));
 			UHorizontalBoxSlot* ButtonSlot = Row->AddChildToHorizontalBox(Button);
 			ButtonSlot->SetSize(FSlateChildSize(ESlateSizeRule::Fill));
@@ -548,7 +545,18 @@ TSharedRef<SWidget> UAreaActionsChoiceContent::RebuildWidget()
 		Root->AddChildToVerticalBox(Row);
 		WidgetTree->RootWidget = Root;
 	}
-	return Super::RebuildWidget();
+	const TSharedRef<SWidget> Built = Super::RebuildWidget();
+	// The game's button sets 30 free on both sides of its text while it is built. "Refund to crate" with them is wider than its share of the
+	// row, and a line too wide starts at the left 30 instead of standing in the middle
+	for (UUserWidget* Button : Buttons)
+	{
+		const UWidget* Line = Button ? Button->GetWidgetFromName(TEXT("mAlignmentBox")) : nullptr;
+		if (UOverlaySlot* Middle = Line ? Cast<UOverlaySlot>(Line->Slot) : nullptr)
+		{
+			Middle->SetPadding(FMargin(5.0f));
+		}
+	}
+	return Built;
 }
 
 void UAreaActionsChoiceContent::AnswerClicked(UUserWidget* Button)
