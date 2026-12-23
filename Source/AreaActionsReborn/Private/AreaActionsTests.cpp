@@ -6967,6 +6967,7 @@ namespace
 		}
 		R.Step(FString::Printf(TEXT("the game's elevator: height %.0f, %s, cabin %s at %s"), Elevator->GetElevatorHeight(), *StopsText(Elevator), *GetNameSafe(Elevator->GetElevatorCabin()),
 			*GetNameSafe(Elevator->GetCurrentFloorStop())));
+		SetFromText(R, Elevator, TEXT("mHeight"), TEXT("1400"));
 		for (AFGBuildableElevatorFloorStop* Stop : Elevator->GetElevatorFloorStops())
 		{
 			S.Inside.Add(Stop);
@@ -7037,7 +7038,7 @@ namespace
 				Heights.Add(It->GetElevatorHeight());
 				Self.Check(It->GetElevatorCabin() && It->GetCurrentFloorStop(), FString::Printf(TEXT("%s: cabin %s at %s"), *It->GetName(), *GetNameSafe(It->GetElevatorCabin()), *GetNameSafe(It->GetCurrentFloorStop())));
 			}
-			Self.Check(Texts.Num() == 2 && Texts[0] == Texts[1] && Heights[0] == Heights[1] && Texts[0].Contains(TEXT("'Roof'")) && !Texts[0].Contains(TEXT("own 0")) && !Texts[0].Contains(TEXT("power 0")),
+			Self.Check(Texts.Num() == 2 && Texts[0] == Texts[1] && Heights[0] == 1400.0f && Heights[1] == 1400.0f && Texts[0].Contains(TEXT("'Roof'")) && !Texts[0].Contains(TEXT("own 0")) && !Texts[0].Contains(TEXT("power 0")),
 				TEXT("both elevators have the same stops: ") + FString::Join(Texts, TEXT(" | ")));
 			return EStep::Next;
 		});
