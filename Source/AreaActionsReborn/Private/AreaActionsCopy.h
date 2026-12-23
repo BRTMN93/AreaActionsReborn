@@ -107,8 +107,11 @@ protected:
 private:
 	// The next slice of the preview asked for last
 	void StepPreview();
-	// A popup over the window, which stays open
-	void ShowNote(const FText& Title, const FText& Text) const;
+	// A popup in place of the window, which comes back when it is closed
+	void ShowNote(const FText& Title, const FText& Text);
+	UFUNCTION()
+	void NoteClosed(bool bConfirmed);
+	bool bNoteOpen = false;
 	// Why a placement whose copies all fall onto equal buildings builds nothing
 	FText AlreadyThereText() const;
 

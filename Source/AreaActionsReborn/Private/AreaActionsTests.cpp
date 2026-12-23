@@ -3971,7 +3971,7 @@ namespace
 		R.Steps.Add(WaitFrames(5));
 		AddOnWindow(R, Window, [](FRun& Self, UUserWidget* Open)
 		{
-			Self.Check(IsShown(Open) && AAreaActionsPreview::LiveGhosts == 0 && PreviewHolograms(Self) == 0,
+			Self.Check(IsShown(Open) && Open->IsVisible() && AAreaActionsPreview::LiveGhosts == 0 && PreviewHolograms(Self) == 0,
 				FString::Printf(TEXT("the window stays open, ghosts %d"), AAreaActionsPreview::LiveGhosts));
 		});
 	}
@@ -9673,18 +9673,56 @@ namespace
 				return EStep::Next;
 			});
 		};
-		// The first menu shows the help by itself; Done hides it
+		// The first menu shows the help by itself; Done hides it. The window is as high at every step of the help, lower without it, and
+		// then the longer list ends right above the links
 		AddLayout(true);
-		R.Steps.Add([](FRun& Self)
+		TSharedRef<TArray<double>> Heights = MakeShared<TArray<double>>();
+		TSharedRef<double> LeastGap = MakeShared<double>(1000.0);
+		const auto Height = [](const FRun& Self)
+		{
+			const UAreaActionsPopupBase* Popup = GetPopup(Self);
+			const UWidget* Frame = Popup ? Popup->GetFrame() : nullptr;
+			return Frame ? static_cast<double>(Frame->GetCachedGeometry().GetLocalSize().Y) : 0.0;
+		};
+		// From the last action to the widget under the lists, in layout units: below 0 the list has to scroll
+		const auto Gap = [](const FRun& Self, const TCHAR* Under)
 		{
 			UAreaActionsPopupBase* Popup = GetPopup(Self);
-			for (int32 Step = 0; Step < 20 && TutorialShown(Self); ++Step)
+			double End = 0.0;
+			for (const UUserWidget* Button : NamedButtons(Popup, TEXT("Action_")))
 			{
-				PressButton(Popup, TEXT("TutorialNext"));
+				const FGeometry& Place = Button->GetCachedGeometry();
+				End = FMath::Max(End, static_cast<double>(Place.GetAbsolutePosition().Y + Place.GetAbsoluteSize().Y));
 			}
+			const UWidget* Below = Popup ? Popup->GetWidgetFromName(Under) : nullptr;
+			return Below ? (Below->GetCachedGeometry().GetAbsolutePosition().Y - End) / FMath::Max(0.01f, Below->GetCachedGeometry().Scale) : -1000.0;
+		};
+		for (int32 Step = 0; Step < 20; ++Step)
+		{
+			R.Steps.Add([Heights, Height, Gap, LeastGap](FRun& Self)
+			{
+				if (TutorialShown(Self))
+				{
+					*LeastGap = FMath::Min(*LeastGap, Gap(Self, TEXT("TutorialWidget")));
+					Heights->Add(Height(Self));
+					Self.Step(FString::Printf(TEXT("help step %d: the window %.1f high, from the last action to the help %.1f"), Heights->Num(), Heights->Last(), Gap(Self, TEXT("TutorialWidget"))));
+					PressButton(GetPopup(Self), TEXT("TutorialNext"));
+				}
+				return EStep::Next;
+			});
+			R.Steps.Add(WaitFrames(5));
+		}
+		R.Steps.Add([Heights, Height, Gap, LeastGap](FRun& Self)
+		{
+			const double Least = Heights->IsEmpty() ? 0.0 : FMath::Min(*Heights), Most = Heights->IsEmpty() ? 0.0 : FMath::Max(*Heights), Without = Height(Self);
+			Self.Check(Heights->Num() > 1 && Most - Least < 1.0 && Most <= 881.0, FString::Printf(TEXT("the window at the %d steps of the help: %.1f to %.1f high (at most 880)"), Heights->Num(), Least, Most));
+			Self.Check(!TutorialShown(Self) && Without > 300.0 && Without < Least - 50.0, FString::Printf(TEXT("without the help %.1f high"), Without));
+			// 17 is a list that does not scroll
+			Self.Check(*LeastGap >= 15.0, FString::Printf(TEXT("all actions show with the help, from the last one to the help at least %.1f"), *LeastGap));
+			const double Free = Gap(Self, TEXT("Links"));
+			Self.Check(Free >= 0.0 && Free <= 40.0, FString::Printf(TEXT("from the last action to the links %.1f (0 to 40)"), Free));
 			return EStep::Next;
 		});
-		R.Steps.Add(WaitFrames(10));
 		AddLayout(false);
 		R.Steps.Add([](FRun& Self)
 		{
@@ -10022,6 +10060,162 @@ namespace
 		FVector At(double X, double Y, double Z = 0.0) const { return Center + Ahead * X + Right * Y + FVector(0, 0, Z); }
 	};
 	using FHeightRef = TSharedRef<FHeightState>;
+
+	// The mouse as Slate gets it: pressed and released in the middle of Target. Whatever lies on top there takes it, as for the player
+	bool MouseOn(const UWidget* Target)
+	{
+		const TSharedPtr<SWidget> Slate = Target ? Target->GetCachedWidget() : nullptr;
+		FSlateApplication& App = FSlateApplication::Get();
+		const TSharedPtr<SWindow> Host = Slate ? App.FindWidgetWindow(Slate.ToSharedRef()) : nullptr;
+		if (!Host)
+		{
+			return false;
+		}
+		const FVector2D At(Slate->GetCachedGeometry().GetAbsolutePositionAtCoordinates(FVector2f(0.5f, 0.5f)));
+		const TSet<FKey> None, Left{ EKeys::LeftMouseButton };
+		const FModifierKeysState NoKeys;
+		App.ProcessMouseMoveEvent(FPointerEvent(0, FSlateApplication::CursorPointerIndex, At, At, None, EKeys::Invalid, 0.0f, NoKeys));
+		App.ProcessMouseButtonDownEvent(Host->GetNativeWindow(), FPointerEvent(0, FSlateApplication::CursorPointerIndex, At, At, Left, EKeys::LeftMouseButton, 0.0f, NoKeys));
+		App.ProcessMouseButtonUpEvent(FPointerEvent(0, FSlateApplication::CursorPointerIndex, At, At, None, EKeys::LeftMouseButton, 0.0f, NoKeys));
+		return true;
+	}
+
+	// What the mouse would meet in the middle of Target, and what has the keyboard
+	FString MouseReport(FRun& R, const UWidget* Target)
+	{
+		FSlateApplication& App = FSlateApplication::Get();
+		const TSharedPtr<SWidget> Slate = Target ? Target->GetCachedWidget() : nullptr;
+		if (!Slate)
+		{
+			return TEXT("no widget");
+		}
+		const FGeometry& Place = Slate->GetCachedGeometry();
+		const FVector2D At(Place.GetAbsolutePositionAtCoordinates(FVector2f(0.5f, 0.5f)));
+		const FWidgetPath Path = App.LocateWindowUnderMouse(At, App.GetInteractiveTopLevelWindows(), false, 0);
+		const UAreaActionPlaceCopies* Action = PlaceAction(R);
+		const TSharedPtr<SWidget> Window = Action && Action->GetWindow() ? Action->GetWindow()->GetCachedWidget() : nullptr;
+		const UFGPopupWidget* Popup = ShownPopup(R);
+		const TSharedPtr<SWidget> Note = Popup ? Popup->GetCachedWidget() : nullptr;
+		const TSharedPtr<SWidget> Focus = App.GetUserFocusedWidget(0);
+		auto Holds = [&App](const TSharedPtr<SWidget>& Outer, const TSharedPtr<SWidget>& Inner)
+		{
+			for (TSharedPtr<SWidget> Each = Inner; Each; Each = Each->GetParentWidget())
+			{
+				if (Each == Outer)
+				{
+					return true;
+				}
+			}
+			return false;
+		};
+		FString Text = FString::Printf(TEXT("at %s, size %s, enabled %d; under it: target %d, note %d, window %d, last %s of %d; focus %s: note %d, window %d; app active %d; popup in the viewport %d; path"), *At.ToString(),
+			*FVector2D(Place.GetAbsoluteSize()).ToString(), Slate->IsEnabled(), Path.ContainsWidget(Slate.Get()), Path.ContainsWidget(Note.Get()), Path.ContainsWidget(Window.Get()),
+			Path.IsValid() ? *Path.GetLastWidget()->GetTypeAsString() : TEXT("none"), Path.Widgets.Num(), Focus ? *Focus->GetTypeAsString() : TEXT("none"), Note && Holds(Note, Focus), Window && Holds(Window, Focus),
+			App.IsActive(), Popup && Popup->IsInViewport());
+		for (int32 Index = 0; Index < Path.Widgets.Num(); ++Index)
+		{
+			Text += TEXT(" ") + Path.Widgets[Index].Widget->GetTypeAsString();
+		}
+		return Text;
+	}
+
+	// A key as Slate gets it: it goes to whatever has the focus
+	void KeyDown(const FKey& Key)
+	{
+		FSlateApplication::Get().ProcessKeyDownEvent(FKeyEvent(Key, FModifierKeysState(), 0, false, 0, 0));
+		FSlateApplication::Get().ProcessKeyUpEvent(FKeyEvent(Key, FModifierKeysState(), 0, false, 0, 0));
+	}
+
+	// The note over a Copy or Fill window (too many copies, nothing to preview) closed with the player's own mouse and Escape; the window
+	// is back afterwards and takes the mouse again. With the pick in the world the note comes while the window is hidden
+	void AddPreviewNoteInput(FRun& R)
+	{
+		FSceneRef S = MakeShared<FScene>();
+		FCopyRef C = MakeShared<FCopyState>();
+		AddCopyScene(R, S, C, BuildSingle);
+		const auto Note = [&R](const TCHAR* How, TFunction<bool(UFGPopupWidget*)> Close)
+		{
+			R.Steps.Add(WaitPreview());
+			R.Steps.Add(WaitSeconds(1.5));
+			R.Steps.Add([How, Close](FRun& Self)
+			{
+				UFGPopupWidget* Popup = ShownPopup(Self);
+				Self.Step(TEXT("note: ") + MouseReport(Self, Cast<UWidget>(ObjectValue(Popup, TEXT("mConfirmButton")))));
+				Self.Check(PopupTitle(Popup) == TEXT("Too many to preview"), FString::Printf(TEXT("the note '%s': '%s'"), *PopupTitle(Popup), *PopupBody(Popup)));
+				Self.Check(Self.GetPlayer()->ShouldShowMouseCursor(), TEXT("the mouse cursor shows with the note"));
+				Self.Check(Popup && Close(Popup), FString::Printf(TEXT("the note is closed with %s"), How));
+				return EStep::Next;
+			});
+			R.Steps.Add(WaitSeconds(1.0));
+			R.Steps.Add([How](FRun& Self)
+			{
+				const UAreaActionPlaceCopies* Place = PlaceAction(Self);
+				const UUserWidget* Window = Place ? Place->GetWindow() : nullptr;
+				Self.Check(!ShownPopup(Self), FString::Printf(TEXT("no note after %s"), How));
+				Self.Check(IsShown(Window) && Window->IsVisible(), FString::Printf(TEXT("the window is back after %s (action %s)"), How, *GetNameSafe(Place)));
+				Self.Check(Self.GetPlayer()->ShouldShowMouseCursor(), TEXT("the mouse cursor shows with the window"));
+				return EStep::Next;
+			});
+		};
+		const auto WithMouse = [](UFGPopupWidget* Popup) { return MouseOn(Cast<UUserWidget>(ObjectValue(Popup, TEXT("mConfirmButton")))); };
+		// First the message at the end of an action, which has no window under it: Escape (does the game's popup take it at all), then the mouse
+		TSharedRef<bool> bEscape = MakeShared<bool>(false);
+		const auto WithEscape = [bEscape, WithMouse](UFGPopupWidget* Popup) { KeyDown(EKeys::Escape); return *bEscape || WithMouse(Popup); };
+		AddOpenAction(R, TEXT("Fill"));
+		AddFillWindow(R, FVector(1, 1, 0), FIntVector(200, 101, 1), FVector2D(0, 0), false);
+		AddOnWindow(R, TEXT("Widget_MessageOk"), [](FRun& Self, UUserWidget* Window) {});
+		R.Steps.Add(WaitSeconds(1.5));
+		R.Steps.Add([](FRun& Self)
+		{
+			UWidget* Confirm = Cast<UWidget>(ObjectValue(ShownPopup(Self), TEXT("mConfirmButton")));
+			Self.Step(TEXT("message: ") + MouseReport(Self, Confirm));
+			KeyDown(EKeys::Escape);
+			return EStep::Next;
+		});
+		R.Steps.Add(WaitSeconds(1.0));
+		R.Steps.Add([bEscape](FRun& Self)
+		{
+			UFGPopupWidget* Popup = ShownPopup(Self);
+			*bEscape = !Popup;
+			Self.Step(FString::Printf(TEXT("the game's popup closes with Escape: %d"), *bEscape));
+			Self.Check(!Popup || MouseOn(Cast<UWidget>(ObjectValue(Popup, TEXT("mConfirmButton")))), TEXT("the message is closed with Escape or the mouse"));
+			return EStep::Next;
+		});
+		R.Steps.Add(WaitSeconds(1.0));
+		R.Steps.Add([](FRun& Self)
+		{
+			Self.Check(!ShownPopup(Self) && !ActiveAction(Self), FString::Printf(TEXT("the message is gone: %s, action %s"), *GetNameSafe(ShownPopup(Self)), *GetNameSafe(ActiveAction(Self))));
+			return EStep::Next;
+		});
+		AddOpenAction(R, TEXT("Fill"));
+		AddFillWindow(R, FVector(1, 1, 0), FIntVector(200, 101, 1), FVector2D(0, 0), false, TEXT("PreviewButton"));
+		Note(TEXT("the mouse on Confirm"), WithMouse);
+		AddOnWindow(R, TEXT("Widget_Fill"), [](FRun& Self, UUserWidget* Window)
+		{
+			Self.Check(MouseOn(Window->GetWidgetFromName(TEXT("PreviewButton"))), TEXT("the mouse on the window's Preview"));
+		});
+		Note(TEXT("Escape or the mouse"), WithEscape);
+		// "Fill to location": the click in the pattern's own cell keeps the height typed in, 20 000 copies high
+		AddOnWindow(R, TEXT("Widget_Fill"), [](FRun& Self, UUserWidget* Window)
+		{
+			SetBox(Window, TEXT("ZAmount"), 20000.0);
+			Self.Check(PressButton(Window, TEXT("FillTo")), TEXT("Fill to location pressed"));
+		});
+		R.Steps.Add([C](FRun& Self) { LookAt(Self, C->Base + FVector(0, 0, 50)); return EStep::Next; });
+		R.Steps.Add(WaitFrames(10));
+		R.Steps.Add([](FRun& Self) { PressKey(Self, EKeys::LeftMouseButton); return EStep::Next; });
+		Note(TEXT("the mouse on Confirm, after a pick in the world"), WithMouse);
+		// The window has the keyboard again: Escape ends the action, nothing stays on the screen
+		R.Steps.Add([](FRun& Self) { KeyDown(EKeys::Escape); return EStep::Next; });
+		R.Steps.Add(WaitFrames(20));
+		R.Steps.Add([C](FRun& Self)
+		{
+			Self.Check(!ActiveAction(Self) && !ShownPopup(Self) && !Self.GetPlayer()->ShouldShowMouseCursor(), FString::Printf(TEXT("after Escape in the window: action %s, note %s, cursor %d"),
+				*GetNameSafe(ActiveAction(Self)), *GetNameSafe(ShownPopup(Self)), Self.GetPlayer()->ShouldShowMouseCursor()));
+			CheckNothingBuilt(Self, *C, TEXT("notes only"));
+			return EStep::Next;
+		});
+	}
 
 	constexpr double NoBottom = -350000.0, NoTop = 450000.0;
 
@@ -12868,6 +13062,11 @@ namespace
 		if (R.Scenario == TEXT("CopyWindowOffset"))
 		{
 			AddCopyWindowOffset(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("PreviewNoteInput"))
+		{
+			AddPreviewNoteInput(R);
 			return true;
 		}
 		if (R.Scenario == TEXT("FillLivePreview"))

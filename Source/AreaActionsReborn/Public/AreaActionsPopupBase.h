@@ -53,6 +53,7 @@ protected:
 	virtual UWidget* BuildContent() override;
 	virtual FText GetWindowTitle() const override { return GetTitle(); }
 	virtual FVector2D GetWindowSize() const override { return FVector2D(960.0, 880.0); }
+	virtual bool IsHeightOfContent() const override { return true; }
 
 private:
 	void UpdateTutorial();

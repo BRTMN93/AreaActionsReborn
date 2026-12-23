@@ -10,6 +10,8 @@
 #include "Components/HorizontalBox.h"
 #include "Components/HorizontalBoxSlot.h"
 #include "Components/Image.h"
+#include "Components/Overlay.h"
+#include "Components/OverlaySlot.h"
 #include "Components/Spacer.h"
 #include "Components/TextBlock.h"
 #include "Components/VerticalBox.h"
@@ -275,13 +277,25 @@ UWidget* UAreaActionsPopupBase::BuildContent()
 		}
 	}
 
-	// The help: one step at a time under the lists, with the part it is about outlined
+	// The help: one step at a time under the lists, with the part it is about outlined. The size of the game's popup text: the longest step
+	// and all of the mod's own actions fit into the window without scrolling
+	constexpr float HelpFont = 12.0f;
 	TutorialBox = Tree->ConstructWidget<UBorder>(UBorder::StaticClass(), TEXT("TutorialWidget"));
 	TutorialBox->SetBrush(FSlateRoundedBoxBrush(AreaActionsUI::Darker, 0.0f, AreaActionsUI::Orange, 2.0f));
-	TutorialBox->SetPadding(FMargin(14.0f, 10.0f));
+	TutorialBox->SetPadding(FMargin(14.0f, 6.0f));
 	UVerticalBox* Steps = Tree->ConstructWidget<UVerticalBox>();
-	TutorialTextBlock = AreaActionsUI::MakeText(Tree, FText::GetEmpty(), 14.0f, TEXT("Default"), FLinearColor::White, TEXT("TutorialText"));
-	Steps->AddChildToVerticalBox(TutorialTextBlock)->SetPadding(FMargin(0.0f, 0.0f, 0.0f, 8.0f));
+	TutorialTextBlock = AreaActionsUI::MakeText(Tree, FText::GetEmpty(), HelpFont, TEXT("Default"), FLinearColor::White, TEXT("TutorialText"));
+	// Every step's text lies unseen under the shown one: the window keeps the height of the longest, the buttons stay under the mouse.
+	// Transparent, not hidden: a hidden text is not laid out, so it never wraps
+	UOverlay* Texts = Tree->ConstructWidget<UOverlay>();
+	for (const FText& Message : ReadArray<FText, FTextProperty>(this, TEXT("HelpMessages"), [](const FTextProperty* Inner, const void* Value) { return Inner->GetPropertyValue(Value); }))
+	{
+		UTextBlock* Room = AreaActionsUI::MakeText(Tree, Message, HelpFont, TEXT("Default"), FLinearColor::Transparent);
+		Room->SetVisibility(ESlateVisibility::HitTestInvisible);
+		Texts->AddChildToOverlay(Room)->SetHorizontalAlignment(HAlign_Fill);
+	}
+	Texts->AddChildToOverlay(TutorialTextBlock)->SetHorizontalAlignment(HAlign_Fill);
+	Steps->AddChildToVerticalBox(Texts)->SetPadding(FMargin(0.0f, 0.0f, 0.0f, 6.0f));
 	UHorizontalBox* StepButtons = Tree->ConstructWidget<UHorizontalBox>();
 	StepButtons->AddChildToHorizontalBox(Tree->ConstructWidget<USpacer>())->SetSize(FSlateChildSize(ESlateSizeRule::Fill));
 	PrevWidget = AreaActionsUI::MakeButton(Tree, TEXT("TutorialPrev"), LOCTEXT("HelpPrevious", "Previous"), this, GET_FUNCTION_NAME_CHECKED(UAreaActionsPopupBase, PrevClicked));
@@ -291,7 +305,7 @@ UWidget* UAreaActionsPopupBase::BuildContent()
 	Steps->AddChildToVerticalBox(StepButtons);
 	TutorialBox->SetContent(Steps);
 	TutorialBox->SetVisibility(ESlateVisibility::Collapsed);
-	Root->AddChildToVerticalBox(TutorialBox)->SetPadding(FMargin(0.0f, 10.0f, 0.0f, 0.0f));
+	Root->AddChildToVerticalBox(TutorialBox)->SetPadding(FMargin(0.0f, 6.0f, 0.0f, 0.0f));
 
 	// Bottom right, under the lists and the help
 	UVerticalBox* Footer = Tree->ConstructWidget<UVerticalBox>(UVerticalBox::StaticClass(), TEXT("Links"));

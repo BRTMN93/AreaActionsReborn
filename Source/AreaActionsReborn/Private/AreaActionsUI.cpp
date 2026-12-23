@@ -317,7 +317,14 @@ TSharedRef<SWidget> UAreaActionsWindow::RebuildWidget()
 		USizeBox* Size = WidgetTree->ConstructWidget<USizeBox>(USizeBox::StaticClass(), TEXT("WindowSize"));
 		const FVector2D Wanted = GetWindowSize();
 		Size->SetWidthOverride(Wanted.X);
-		Size->SetHeightOverride(Wanted.Y);
+		if (IsHeightOfContent())
+		{
+			Size->SetMaxDesiredHeight(Wanted.Y);
+		}
+		else
+		{
+			Size->SetHeightOverride(Wanted.Y);
+		}
 		UOverlaySlot* SizeSlot = Root->AddChildToOverlay(Size);
 		SizeSlot->SetHorizontalAlignment(HAlign_Center);
 		SizeSlot->SetVerticalAlignment(VAlign_Center);

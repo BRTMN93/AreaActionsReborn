@@ -97,6 +97,8 @@ protected:
 	virtual UWidget* BuildContent() { return nullptr; }
 	virtual FText GetWindowTitle() const { return FText::GetEmpty(); }
 	virtual FVector2D GetWindowSize() const { return FVector2D(900.0, 600.0); }
+	// The window is as high as its content, at most GetWindowSize().Y (then its lists scroll)
+	virtual bool IsHeightOfContent() const { return false; }
 	// Closed without an answer (X, Escape, the tool put away)
 	virtual void Canceled() {}
 

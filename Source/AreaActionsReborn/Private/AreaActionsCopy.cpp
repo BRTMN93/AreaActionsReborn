@@ -319,14 +319,38 @@ void UAreaActionPlaceCopies::Open()
 	Opened();
 }
 
-void UAreaActionPlaceCopies::ShowNote(const FText& Title, const FText& Text) const
+void UAreaActionPlaceCopies::ShowNote(const FText& Title, const FText& Text)
 {
-	// The game's popup without ending the action: the window stays for other numbers
+	// The game's popup without ending the action. The window keeps the mouse and the keyboard, also under a popup, whose Confirm and Escape
+	// then do nothing: it hides until the popup is closed and comes back for other numbers
 	const AAreaActionBase* Shell = GetShell();
 	if (APlayerController* Player = Shell ? Cast<APlayerController>(Shell->GetOwner()) : nullptr)
 	{
 		UE_LOG(LogAreaActionsCpp, Display, TEXT("%s note '%s': %s"), *GetClass()->GetName(), *Title.ToString(), *Text.ToString());
-		UFGBlueprintFunctionLibrary::AddPopupWithCloseDelegate(Player, Title, Text, FPopupClosed(), PID_OK);
+		bNoteOpen = true;
+		if (UAreaActionsPlaceWindow* Place = Cast<UAreaActionsPlaceWindow>(Window))
+		{
+			Place->HideForPick();
+		}
+		FPopupClosed Closed;
+		Closed.BindUFunction(this, GET_FUNCTION_NAME_CHECKED(UAreaActionPlaceCopies, NoteClosed));
+		UFGBlueprintFunctionLibrary::AddPopupWithCloseDelegate(Player, Title, Text, Closed, PID_OK);
+	}
+}
+
+void UAreaActionPlaceCopies::NoteClosed(bool bConfirmed)
+{
+	// The game gives the mouse back to the world after this call: the window takes it a frame later
+	if (AAreaActionBase* Shell = GetActiveShell())
+	{
+		Shell->GetWorldTimerManager().SetTimerForNextTick(FTimerDelegate::CreateWeakLambda(this, [this]()
+		{
+			bNoteOpen = false;
+			if (GetActiveShell())
+			{
+				ShowWindow();
+			}
+		}));
 	}
 }
 
@@ -543,7 +567,8 @@ void UAreaActionPlaceCopies::OnResult(const FAreaActionsResult& Result)
 void UAreaActionPlaceCopies::ShowWindow()
 {
 	APlayerController* Player = Cast<APlayerController>(GetShell()->GetOwner());
-	if (!Window || !Player)
+	// A pick in the world can end with a note: the window comes back when that is closed
+	if (!Window || !Player || bNoteOpen)
 	{
 		return;
 	}
