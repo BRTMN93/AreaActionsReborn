@@ -261,6 +261,7 @@ void AAreaActionsEquipment::ProcessEvent(UFunction* Function, void* Parameters)
 		if ((Mode.EndsWith(TEXT("NewEnumerator10")) || Mode.EndsWith(TEXT("NewEnumerator12"))) && Fields.HasArea())
 		{
 			Heights.Reset();
+			Turn = FWheelTurn();
 			ForgetMoved();
 			Fields.MinZ->SetPropertyValue_InContainer(this, Fields.NoMin);
 			Fields.MaxZ->SetPropertyValue_InContainer(this, Fields.NoMax);
