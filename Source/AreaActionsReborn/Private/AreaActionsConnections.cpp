@@ -142,6 +142,17 @@ namespace AreaActionsBuildings
 			return Actor ? FindObjectFast<T>(const_cast<AActor*>(Actor), Name) : nullptr;
 		}
 
+		const FIntProperty* MaxWiresProperty()
+		{
+			static const FIntProperty* Property = FindFProperty<FIntProperty>(UFGCircuitConnectionComponent::StaticClass(), TEXT("mMaxNumConnectionLinks"));
+			return Property;
+		}
+
+		int32 GetMaxWires(const UFGCircuitConnectionComponent* Plug)
+		{
+			return Plug && MaxWiresProperty() ? MaxWiresProperty()->GetPropertyValue_InContainer(Plug) : 0;
+		}
+
 		void AddLink(TArray<FLink>& Out, ELink Kind, FName Own, const UActorComponent* Other)
 		{
 			if (Other && Other->GetOwner())
@@ -407,6 +418,14 @@ namespace AreaActionsBuildings
 			return Out;
 		}
 		ReadComponentLinks(Actor, Out->Links);
+		TInlineComponentArray<UFGCircuitConnectionComponent*> Plugs(Actor);
+		for (const UFGCircuitConnectionComponent* Plug : Plugs)
+		{
+			if (const int32 Most = GetMaxWires(Plug); Most > GetMaxWires(Cast<UFGCircuitConnectionComponent>(Plug->GetArchetype())))
+			{
+				Out->MaxWires.Add(Plug->GetFName(), Most);
+			}
+		}
 		const UFGConnectionComponent* Ends[2] = { nullptr, nullptr };
 		if (const IFGSplineBuildableInterface* Spline = Out->bConnector ? Cast<IFGSplineBuildableInterface>(Actor) : nullptr)
 		{
@@ -823,6 +842,13 @@ namespace AreaActionsBuildings
 			Algo::ForEach(Before, Connect);
 			Actor->PostActorConstruction();
 			Actor->GetWorld()->OnActorFinishedSpawning(Actor);
+		}
+		for (const TPair<FName, int32>& Entry : Source.Wiring->MaxWires)
+		{
+			if (UFGCircuitConnectionComponent* Plug = FindNamed<UFGCircuitConnectionComponent>(Actor, Entry.Key); Plug && GetMaxWires(Plug) < Entry.Value)
+			{
+				MaxWiresProperty()->SetPropertyValue_InContainer(Plug, Entry.Value);
+			}
 		}
 		if (AFGBuildableElevatorFloorStop* Stop = Cast<AFGBuildableElevatorFloorStop>(Actor); IsValid(Stop) && Stop->GetOwningElevator() && Source.Wiring->FloorStop)
 		{

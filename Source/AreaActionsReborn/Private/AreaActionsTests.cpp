@@ -10252,7 +10252,7 @@ namespace
 					const auto IsIn = [S, Wire, &Offset](int32 End)
 					{
 						const UFGCircuitConnectionComponent* Plug = Wire->GetConnection(End);
-						return Plug && Plug->GetOwner() && S->Area.Contains(Plug->GetOwner()->GetActorLocation() - Offset);
+						return Plug && Plug->GetOwner() && !Plug->GetOwner()->IsA<AFGBuildableResourceExtractorBase>() && S->Area.Contains(Plug->GetOwner()->GetActorLocation() - Offset);
 					};
 					Out.Inner += IsIn(0) && IsIn(1) ? 1 : 0;
 				}
@@ -10296,12 +10296,6 @@ namespace
 			Self.Check(S->Corners.Num() == 4 && SetToolArea(Self, *S), TEXT("tool area set: around the HUB"));
 			ListenResults(Self, S);
 			Read(Self, *Before, TEXT("before"), FVector(0, 0, 0));
-			TArray<FString> Listeners;
-			for (const UObject* Each : AFGBuildableSubsystem::Get(Self.GetWorld())->BuildableConstructedGlobalDelegate.GetAllObjects())
-			{
-				Listeners.Add(GetNameSafe(Each));
-			}
-			Self.Step(FString::Printf(TEXT("told of every building constructed: %s"), *FString::Join(Listeners, TEXT(", "))));
 			return EStep::Next;
 		});
 		R.Steps.Add(WaitFrames(30));

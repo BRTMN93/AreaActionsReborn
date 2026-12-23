@@ -82,6 +82,8 @@ namespace AreaActionsBuildings
 		FName EndNames[2];
 		TArray<FSavedProperty> Properties;
 		TArray<FLink> Links;
+		// The power connections that take more wires than the class's do: another mod raised it on this building
+		TMap<FName, int32> MaxWires;
 		// A floor stop's name and icon, which its elevator keeps
 		TSharedPtr<FElevatorFloorStopInfo> FloorStop;
 		// What one like it costs, by its length or thickness: read with the shape, the actor may be gone when it is asked for
