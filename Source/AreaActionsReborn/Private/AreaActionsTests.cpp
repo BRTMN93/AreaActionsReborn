@@ -9474,6 +9474,11 @@ namespace
 			{
 				TurnWheel(Delta);
 			}
+			return EStep::Next;
+		});
+		R.Steps.Add(WaitFrames(5));
+		R.Steps.Add([H](FRun& Self)
+		{
 			CheckLimits(Self, H->Low, H->High, 3, TEXT("the top moved 4 m out of the box"), 1.0);
 			return EStep::Next;
 		});
