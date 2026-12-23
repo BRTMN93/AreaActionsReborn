@@ -10,6 +10,8 @@ A mod for Satisfactory 1.x. Mark an area with the Area Actions tool and run one 
 - **Copy**: build a copy of the area's buildings somewhere else, with a preview.
 - **Fill**: repeat the area's buildings in a grid, with a preview.
 - **Mass Dismantle**: take down everything in the area, with the refund in crates.
+- **Select for Dismantle**: mark the area's buildings in the Build Gun's own dismantle mode, as many as there are; you take them down
+  with the game's own refund.
 
 Foundations, walls and the other lightweight buildings count like every other building. The mod works in single player, on a host with
 clients and on a dedicated server; every player and the server need the same version.

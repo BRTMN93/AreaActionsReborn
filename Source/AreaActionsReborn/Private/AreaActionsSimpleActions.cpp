@@ -368,6 +368,8 @@ struct UAreaActionSelectDismantle::FMarking
 	int32 Next = 0;
 	int32 Marked = 0;
 	int32 Refused = 0;
+	// In the game's selection at the end of the last slice
+	int32 Selected = 0;
 	double Started = 0.0;
 	double MaxMs = 0.0;
 	bool bOut = false;
@@ -455,9 +457,16 @@ bool UAreaActionSelectDismantle::Mark(FMarking& Marking)
 	{
 		Marking.bOut = true;
 		UE_LOG(LogAreaActionsCpp, Display, TEXT("Select for Dismantle: the Build Gun is out after %.2f s, its limit %d, %d buildings to mark"), Start - Marking.Started, GetLimit(State), Marking.Buildings.Num());
+		// The whole area, and by hand as many more as the game allows. The game sets its own limit again when the mode begins
+		State->mCurrentMultiDismantleLimit += Marking.Buildings.Num();
+	}
+	else if (Marking.Selected > 0 && GetSelected(State) == 0)
+	{
+		UE_LOG(LogAreaActionsCpp, Display, TEXT("Select for Dismantle: the selection was dismantled or cleared, %d of %d marked"), Marking.Marked, Marking.Buildings.Num());
+		return false;
 	}
 	AFGLightweightBuildableSubsystem* Lightweights = AFGLightweightBuildableSubsystem::Get(Player->GetWorld());
-	while (Marking.Next < Marking.Buildings.Num() && FPlatformTime::Seconds() < Start + SelectSliceMs / 1000.0)
+	const auto MarkNext = [&Marking, State, Lightweights](const TSet<const AActor*>& Held)
 	{
 		const AreaActionsBuildings::FSnapshot& Building = Marking.Buildings[Marking.Next++];
 		AFGBuildable* Actor = Building.Actor.Get();
@@ -471,12 +480,46 @@ bool UAreaActionSelectDismantle::Mark(FMarking& Marking)
 			Actor = StandIn ? StandIn->Buildable.Get() : nullptr;
 		}
 		const int32 Before = GetSelected(State);
-		if (IsValid(Actor) && !Actor->GetIsDismantled() && State->CanDismantleActor(Actor))
+		if (IsValid(Actor) && !Held.Contains(Actor) && !Actor->GetIsDismantled() && State->CanDismantleActor(Actor))
 		{
 			State->AddPendingDismantleActor(Actor);
 		}
-		(GetSelected(State) > Before ? Marking.Marked : Marking.Refused)++;
+		const bool bMarked = GetSelected(State) > Before;
+		(bMarked ? Marking.Marked : Marking.Refused)++;
+		return bMarked;
+	};
+	// The game counts the refund of its whole selection again with every building added: thousands would take minutes. So a slice adds its
+	// buildings to a list of their own, and the last one to the whole. A client's game asks the server each time: 200 a second at most, far
+	// from the connection's limit of calls not confirmed yet
+	const int32 Most = Player->IsNetMode(NM_Client) ? FMath::Max(1, FMath::RoundToInt32(200.0 * FMath::Min(0.1f, Player->GetWorld()->GetDeltaSeconds()))) : MAX_int32;
+	TArray<TObjectPtr<AActor>>& Pending = State->mPendingDismantleActors;
+	TArray<TObjectPtr<AActor>> All = MoveTemp(Pending);
+	TSet<const AActor*> Held;
+	Held.Reserve(All.Num());
+	for (const TObjectPtr<AActor>& Each : All)
+	{
+		Held.Add(Each.Get());
 	}
+	for (int32 Count = 1; Count < Most && Marking.Next + 1 < Marking.Buildings.Num() && FPlatformTime::Seconds() < Start + SelectSliceMs / 1000.0; ++Count)
+	{
+		Pending.Reset();
+		if (MarkNext(Held))
+		{
+			All.Add(Pending.Last());
+			Held.Add(Pending.Last().Get());
+		}
+	}
+	Pending = MoveTemp(All);
+	bool bWhole = false;
+	while (!bWhole && Marking.Next < Marking.Buildings.Num())
+	{
+		bWhole = MarkNext(Held);
+	}
+	if (!bWhole)
+	{
+		State->UpdatePeekDismantleRefunds(Player->GetInventory() && Player->GetInventory()->GetNoBuildCost());
+	}
+	Marking.Selected = GetSelected(State);
 	Marking.MaxMs = FMath::Max(Marking.MaxMs, (FPlatformTime::Seconds() - Start) * 1000.0);
 	if (Marking.Next < Marking.Buildings.Num())
 	{

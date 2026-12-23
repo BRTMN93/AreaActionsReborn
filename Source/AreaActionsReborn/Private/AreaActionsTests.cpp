@@ -6778,7 +6778,7 @@ namespace
 			*Since = *Since > 0.0 ? *Since : Self.Now();
 			const int32 Want = S->Inside.Num() + Algo::CountIf(D->Pieces.Pattern, [](const FPiece& Piece) { return Piece.bLightweight; });
 			UFGBuildGunStateDismantle* State = UAreaActionSelectDismantle::GetState(GetCharacter(Self));
-			if (UAreaActionSelectDismantle::GetSelected(State) < Want && Self.Now() - *Since < 20.0)
+			if (UAreaActionSelectDismantle::GetSelected(State) < Want && Self.Now() - *Since < 60.0)
 			{
 				return EStep::Wait;
 			}
@@ -6824,6 +6824,30 @@ namespace
 				}
 				Self.Check(SameCounts(Got, D->Expected), FString::Printf(TEXT("refund in the player's inventory and the game's crate: %s (want %s)"), *ItemsText(Got), *ItemsText(D->Expected)));
 			}
+			return EStep::Next;
+		});
+		// The dismantle mode left and begun again: the game's own limit counts, nothing is selected
+		if (R.bMp)
+		{
+			return;
+		}
+		for (int32 Press = 0; Press < 2; ++Press)
+		{
+			R.Steps.Add([](FRun& Self)
+			{
+				if (AFGCharacterPlayer* Character = GetCharacter(Self))
+				{
+					Character->HotKeyDismantle();
+				}
+				return EStep::Next;
+			});
+			R.Steps.Add(WaitSeconds(2.0));
+		}
+		R.Steps.Add([](FRun& Self)
+		{
+			const UFGBuildGunStateDismantle* State = UAreaActionSelectDismantle::GetState(GetCharacter(Self));
+			Self.Check(State && UAreaActionSelectDismantle::GetLimit(State) == 50 && UAreaActionSelectDismantle::GetSelected(State) == 0, FString::Printf(
+				TEXT("the dismantle mode begun again: limit %d (want 50), selected %d"), UAreaActionSelectDismantle::GetLimit(State), UAreaActionSelectDismantle::GetSelected(State)));
 			return EStep::Next;
 		});
 	}
@@ -12813,7 +12837,7 @@ namespace
 			AddCopyRotate(R);
 			return true;
 		}
-		if (R.Scenario == TEXT("SelectDismantle") || R.Scenario == TEXT("SelectDismantle300") || R.Scenario == TEXT("SelectDismantle3000"))
+		if (R.Scenario.StartsWith(TEXT("SelectDismantle")))
 		{
 			AddSelectDismantle(R, FCString::Atoi(*R.Scenario.RightChop(15)));
 			return true;

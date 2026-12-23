@@ -520,8 +520,8 @@ TSharedRef<SWidget> UAreaActionsChoiceContent::RebuildWidget()
 		// As the game's default popup text (Widget_PopupDefaultText: 420 wide, font 12 centred), with the answers under it
 		UVerticalBox* Root = WidgetTree->ConstructWidget<UVerticalBox>(UVerticalBox::StaticClass(), TEXT("ChoiceRoot"));
 		USizeBox* TextSize = WidgetTree->ConstructWidget<USizeBox>();
-		// The buttons share the width: "Refund to crate" needs 150 with the button's own margins, or it stands off its middle
-		TextSize->SetWidthOverride(FMath::Max(480.0f, 150.0f * Answers.Num()));
+		// The buttons share the width: "Refund to crate" needs 185 with the button's own margins, or it stands off its middle
+		TextSize->SetWidthOverride(FMath::Max(480.0f, 185.0f * Answers.Num()));
 		TextSize->SetMinDesiredHeight(120.0f);
 		UTextBlock* Body = AreaActionsUI::MakeText(WidgetTree, FText::FromString(Message), 12.0f, TEXT("Default"), FLinearColor::White, TEXT("MessageText"));
 		Body->SetJustification(ETextJustify::Center);
