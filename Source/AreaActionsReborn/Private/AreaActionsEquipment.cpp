@@ -278,6 +278,7 @@ void AAreaActionsEquipment::ProcessEvent(UFunction* Function, void* Parameters)
 		{
 			// The action takes the area with its height
 			WaitingAction = Class;
+			WaitingMenu = ReadObject(this, TEXT("PopupWidget"));
 			return;
 		}
 		const AAreaActionBase* Action = Class && Class->IsChildOf<AAreaActionBase>() ? Class->GetDefaultObject<AAreaActionBase>() : nullptr;
@@ -309,6 +310,7 @@ void AAreaActionsEquipment::ProcessEvent(UFunction* Function, void* Parameters)
 				TGuardValue<bool> Guard(bSkipNativeEquip, true);
 				Super::ProcessEvent(Graph, nullptr);
 			}
+			ReadUnreadHeights();
 		}
 		// The Blueprint's Tick shows the mouse cursor for the tool's windows and switches the tool's input with photo mode, all for this
 		// game's own player: it must not run for a tool another player holds
@@ -316,21 +318,9 @@ void AAreaActionsEquipment::ProcessEvent(UFunction* Function, void* Parameters)
 		{
 			Super::ProcessEvent(Function, Parameters);
 			UpdatePress();
+			UpdateTurn();
 			StepHeights();
-			if (WaitingAction && !Heights)
-			{
-				UClass* Action = WaitingAction;
-				WaitingAction = nullptr;
-				UFunction* Start = FindFunction(DoActionName);
-				const FClassProperty* Param = Start ? CastField<FClassProperty>(Start->ChildProperties) : nullptr;
-				// Not when the player closed the menu meanwhile
-				if (Param && IsValid(ReadObject(this, TEXT("PopupWidget"))))
-				{
-					FStructOnScope Chosen(Start);
-					Param->SetObjectPropertyValue_InContainer(Chosen.GetStructMemory(), Action);
-					ProcessEvent(Start, Chosen.GetStructMemory());
-				}
-			}
+			StartWaitingAction();
 		}
 		return;
 	}
@@ -343,6 +333,7 @@ void AAreaActionsEquipment::ProcessEvent(UFunction* Function, void* Parameters)
 	if (Name == UnEquippedName && bEquippedLocally)
 	{
 		Press = FWallPress();
+		Turn = FWheelTurn();
 		WaitingAction = nullptr;
 		if (UAreaActionsRCO* Rco = GetPlayerRco())
 		{
@@ -364,11 +355,9 @@ void AAreaActionsEquipment::ProcessEvent(UFunction* Function, void* Parameters)
 	if (bLocal)
 	{
 		Super::ProcessEvent(Function, Parameters);
-		if (UAreaActionsRCO* Rco = bEquippedLocally ? GetPlayerRco() : nullptr; Rco && Rco->bHeightsUnread)
+		if (bEquippedLocally)
 		{
-			// The Blueprint's part brought the selection back
-			Rco->bHeightsUnread = false;
-			StartHeights();
+			ReadUnreadHeights();
 		}
 	}
 	else if (Name == WasEquippedName)
@@ -664,36 +653,72 @@ bool AAreaActionsEquipment::WheelOnWall(float Delta)
 		return false;
 	}
 	const double Now = FPlatformTime::Seconds();
-	const FVector Direction = GetPlayer()->PlayerCameraManager->GetCameraRotation().Vector();
-	FVector Point;
-	double Limit = 0.0;
-	if (Now - Turn.At <= WheelGoesOnSec && FVector::DotProduct(Direction, Turn.Direction) >= 0.9998)
+	const APlayerCameraManager* Camera = GetPlayer()->PlayerCameraManager;
+	const FVector From = Camera->GetCameraLocation(), Direction = Camera->GetCameraRotation().Vector();
+	// Still aiming at the same place (within 1 degree and half a metre): the same limit goes on, also when its edge of the wall has passed
+	// the mouse. The game must not take the next notch and swap the tool in hand
+	if (Now - Turn.At > WheelGoesOnSec || FVector::DotProduct(Direction, Turn.Direction) < 0.9998 || FVector::Dist(From, Turn.From) > 50.0)
 	{
-		// Still aiming at the same place (within 1 degree): the same limit goes on, also when its edge of the wall has passed the mouse. The
-		// game must not take the next notch and swap the tool in hand
-		const FToolFields Fields(GetClass());
-		Limit = (Turn.bTop ? Fields.MaxZ : Fields.MinZ)->GetPropertyValue_InContainer(this);
-	}
-	else if (AimAtWall(Point, WheelRange))
-	{
+		FVector Point;
+		if (!AimAtWall(Point, WheelRange))
+		{
+			return false;
+		}
+		// The notches of this frame that the last place has not used yet
+		UpdateTurn();
 		Turn = FWheelTurn();
-		Turn.bTop = IsNearTop(Point.Z, Limit);
-	}
-	else
-	{
-		return false;
+		Turn.bTop = IsNearTop(Point.Z, Turn.Limit);
+		Turn.From = From;
+		Turn.Direction = Direction;
 	}
 	Turn.At = Now;
-	Turn.Direction = Direction;
-	// Finer wheels send parts of a notch, a quick turn several at once
 	Turn.Rest += Delta;
-	const double Notches = FMath::TruncToDouble(Turn.Rest);
-	Turn.Rest -= Notches;
-	if (Notches != 0.0)
-	{
-		MoveLimit(Turn.bTop, Limit + Notches * LimitStep);
-	}
 	return true;
+}
+
+void AAreaActionsEquipment::UpdateTurn()
+{
+	// Finer wheels send parts of a notch, a quick turn several in one frame: the walls are drawn again once
+	const double Notches = FMath::TruncToDouble(Turn.Rest);
+	if (Notches == 0.0)
+	{
+		return;
+	}
+	Turn.Rest -= Notches;
+	if (!CanMoveLimits())
+	{
+		Turn = FWheelTurn();
+		return;
+	}
+	const FToolFields Fields(GetClass());
+	const double Now = (Turn.bTop ? Fields.MaxZ : Fields.MinZ)->GetPropertyValue_InContainer(this);
+	MoveLimit(Turn.bTop, ((Turn.bTop ? Now >= Fields.NoMax : Now <= Fields.NoMin) ? Turn.Limit : Now) + Notches * LimitStep);
+}
+
+void AAreaActionsEquipment::StartWaitingAction()
+{
+	if (!WaitingAction)
+	{
+		return;
+	}
+	UObject* Menu = ReadObject(this, TEXT("PopupWidget"));
+	if (!IsValid(Menu) || Menu != WaitingMenu.Get())
+	{
+		// The player closed the menu meanwhile
+		WaitingAction = nullptr;
+	}
+	else if (!Heights)
+	{
+		UClass* Action = WaitingAction;
+		WaitingAction = nullptr;
+		UFunction* Start = FindFunction(TEXT("DoAction"));
+		if (const FClassProperty* Param = Start ? CastField<FClassProperty>(Start->ChildProperties) : nullptr)
+		{
+			FStructOnScope Chosen(Start);
+			Param->SetObjectPropertyValue_InContainer(Chosen.GetStructMemory(), Action);
+			ProcessEvent(Start, Chosen.GetStructMemory());
+		}
+	}
 }
 
 bool AAreaActionsEquipment::PressWall(UFunction* Function)
@@ -759,6 +784,7 @@ void AAreaActionsEquipment::Click(UFunction* Function, void* Parameters)
 	const FToolFields Fields(GetClass());
 	const TArray<FVector> Before = Fields.HasArea() ? Fields.GetCorners(this) : TArray<FVector>();
 	bBuildingSelected = false;
+	Turn = FWheelTurn();
 	if (Before.IsEmpty())
 	{
 		// A new area
@@ -784,6 +810,16 @@ void AAreaActionsEquipment::StartHeights()
 	Heights->Area.MinZ = -UE_BIG_NUMBER;
 	Heights->Area.MaxZ = UE_BIG_NUMBER;
 	StepHeights();
+}
+
+void AAreaActionsEquipment::ReadUnreadHeights()
+{
+	if (UAreaActionsRCO* Rco = GetPlayerRco(); Rco && Rco->bHeightsUnread)
+	{
+		// The Blueprint's part of WasEquipped brought the selection back
+		Rco->bHeightsUnread = false;
+		StartHeights();
+	}
 }
 
 void AAreaActionsEquipment::StepHeights()

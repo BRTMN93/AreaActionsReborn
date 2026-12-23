@@ -107,18 +107,23 @@ private:
 		bool bMoved = false;
 	};
 	FWallPress Press;
-	// The wheel's last turn over a wall: its time, the camera's direction, the limit it moved, the part of a notch left over
+	// The wheel's last turn over a wall: its time, the camera's place and direction, the notches not used yet, the limit it moves and where
+	// that starts when the area has none there
 	struct FWheelTurn
 	{
 		double At = 0.0;
+		FVector From = FVector::ZeroVector;
 		FVector Direction = FVector::ZeroVector;
 		double Rest = 0.0;
+		double Limit = 0.0;
 		bool bTop = false;
 	};
 	FWheelTurn Turn;
 	// The menu's action, chosen while the heights were being read: it starts when they are known
 	UPROPERTY(Transient)
 	TObjectPtr<UClass> WaitingAction;
+	// The menu it was chosen in: closed, it takes the choice with it
+	TWeakObjectPtr<UObject> WaitingMenu;
 	// The heights being read, over several frames
 	TSharedPtr<AreaActionsBuildings::FHeights> Heights;
 	// SelectBuilding ran in this click: the area has the building's own height
@@ -142,9 +147,13 @@ private:
 	void Click(UFunction* Function, void* Parameters);
 	bool PressWall(UFunction* Function);
 	void UpdatePress();
+	void UpdateTurn();
+	void StartWaitingAction();
 	// Reads the heights for the corners as they are now, a part per frame
 	void StartHeights();
 	void StepHeights();
+	// After the tool was put away in the middle of it
+	void ReadUnreadHeights();
 	void SetLimits(double Low, double High);
 	// The Blueprint draws each limit as a plane over the whole map, solid to other tools' traces; the walls show the height already
 	void RemovePlanes();

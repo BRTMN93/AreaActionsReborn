@@ -9669,6 +9669,40 @@ namespace
 				return EStep::Wait;
 			}
 			CheckLimits(Self, H->Low - 200.0, H->High - 200.0, 4, TEXT("and back: the area as it was"));
+			H->Scene.Area.MinZ = NoBottom;
+			H->Scene.Area.MaxZ = NoTop;
+			SetToolArea(Self, H->Scene);
+			return EStep::Next;
+		});
+		R.Steps.Add(WaitFrames(5));
+		// A finer wheel on a wall without limits: the top comes from the place aimed at, above the eyes (3 m)
+		AddLook(R, OnWall(H, 500.0));
+		Notches(-0.5f, 2);
+		R.Steps.Add([H, Same](FRun& Self)
+		{
+			CheckLimits(Self, NoBottom, H->Low + 400.0, 4, TEXT("two half notches down, no limits before"), 5.0);
+			Same(Self, TEXT("after them"));
+			for (int32 Notch = 0; Notch < 5; ++Notch)
+			{
+				TurnWheel(1.0f);
+			}
+			return EStep::Next;
+		});
+		R.Steps.Add(WaitFrames(5));
+		R.Steps.Add([H, Same](FRun& Self)
+		{
+			CheckLimits(Self, NoBottom, H->Low + 900.0, 4, TEXT("five notches up in one frame"), 5.0);
+			Same(Self, TEXT("after them"));
+			// The same look, 30 m beside the wall
+			APawn* Pawn = Self.GetPlayer()->GetPawn();
+			Pawn->TeleportTo(Pawn->GetActorLocation() + H->Right * 3000.0 + FVector(0, 0, 100), Pawn->GetActorRotation());
+			return EStep::Next;
+		});
+		R.Steps.Add(WaitFrames(10));
+		Notches(1.0f, 1);
+		R.Steps.Add([H](FRun& Self)
+		{
+			Self.Check(GetCharacter(Self)->GetEquipmentSlot(EEquipmentSlot::ES_ARMS)->GetActiveIndex() != H->Arms && !GetTool(Self), TEXT("walked past the wall with the same look: the notch is the game's"));
 			return EStep::Next;
 		});
 	}
@@ -9908,14 +9942,17 @@ namespace
 		AddLook(R, [H](FRun&) { return H->At(1000, 0, 2500); });
 		R.Steps.Add([](FRun&)
 		{
-			TurnWheel(1.0f);
+			for (int32 Notch = 0; Notch < 5; ++Notch)
+			{
+				TurnWheel(1.0f);
+			}
 			return EStep::Next;
 		});
 		R.Steps.Add(WaitFrames(5));
 		R.Steps.Add(StopMeasuring());
 		R.Steps.Add([H](FRun& Self)
 		{
-			CheckLimits(Self, H->Low, H->High + 500.0, 4, TEXT("4 m by hand and a notch"));
+			CheckLimits(Self, H->Low, H->High + 900.0, 4, TEXT("4 m by hand and five notches in one frame"));
 			Self.Check(Self.MaxModMs <= 50.0, FString::Printf(TEXT("longest frame of the mod's part while the limit moved: %.1f ms (at most 50); whole game frame %.1f ms (information)"), Self.MaxModMs, Self.MaxFrameMs));
 			return EStep::Next;
 		});
