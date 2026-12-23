@@ -17,6 +17,15 @@ class AREAACTIONSREBORN_API UAreaActionsRCO : public UFGRemoteCallObject
 
 public:
 	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
+	virtual void PostInitProperties() override;
+
+	// Server: the limits the players' games need to know
+	void TakeLimits();
+
+	// The server's MaxSpawnPerRequest, for the preview in a client's game; 0 before it arrives. (An RCO needs one replicated property to
+	// replicate at all)
+	UPROPERTY(Replicated)
+	int32 MaxSpawn = 0;
 
 	// The player's own, or null
 	static UAreaActionsRCO* Of(APlayerController* Controller);
@@ -96,8 +105,4 @@ private:
 
 	// Client: the number of the newest fly request sent
 	int32 FlyRequest = 0;
-
-	// An RCO needs one replicated property to replicate at all
-	UPROPERTY(Replicated)
-	bool bDummy = true;
 };

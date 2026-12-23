@@ -6,6 +6,7 @@
 #include "AreaActionsUpdateCheck.h"
 #include "Configuration/Properties/ConfigPropertyBool.h"
 #include "Configuration/Properties/ConfigPropertySection.h"
+#include "UObject/UObjectIterator.h"
 
 uint8 UAreaActionsInstanceModule::PhasesSeen = 0;
 
@@ -67,6 +68,10 @@ void UAreaActionsInstanceModule::DispatchLifecycleEvent(ELifecyclePhase Phase)
 void UAreaActionsInstanceModule::OnLimitsChanged()
 {
 	UAreaActionsConfig::ApplyLimits(GetGameInstance());
+	for (TObjectIterator<UAreaActionsRCO> It; It; ++It)
+	{
+		It->TakeLimits();
+	}
 	UE_LOG(LogAreaActionsCpp, Display, TEXT("Limits changed: %s"), *UAreaActionsConfig::DescribeLimits());
 }
 

@@ -46,6 +46,8 @@ namespace AreaActionsBuildings
 		FVector Position = FVector::ZeroVector;
 		double Yaw = 0.0;
 		FVector PatternSize = FVector::ZeroVector;
+		// Along the area's X axis, not rounded
+		double Width = 0.0;
 		double MaxZ = 0.0;
 	};
 

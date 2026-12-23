@@ -380,12 +380,17 @@ void UAreaActionSelectDismantle::Start()
 
 void UAreaActionSelectDismantle::Gather()
 {
-	FAreaActionsModTime ModTime;
+	TOptional<FAreaActionsModTime> ModTime(InPlace);
 	AAreaActionBase* Shell = GetActiveShell();
-	const APlayerController* Owner = Shell ? Cast<APlayerController>(Shell->GetOwner()) : nullptr;
-	AFGCharacterPlayer* Player = Owner ? Cast<AFGCharacterPlayer>(Owner->GetPawn()) : nullptr;
-	if (!Player)
+	if (!Shell)
 	{
+		return;
+	}
+	const APlayerController* Owner = Cast<APlayerController>(Shell->GetOwner());
+	AFGCharacterPlayer* Player = Owner ? Cast<AFGCharacterPlayer>(Owner->GetPawn()) : nullptr;
+	if (!Player || !Player->CanEquipBuildGunForDismantle())
+	{
+		Shell->ShowMessage(LOCTEXT("SelectNoneTitle", "Couldn't select"), LOCTEXT("SelectNoGun", "The Build Gun cannot be taken out now."));
 		return;
 	}
 	if (!Collector.Step(Shell->GetWorld(), Shell->GetArea(), Buildings, FPlatformTime::Seconds() + SelectSliceMs / 1000.0))
@@ -413,7 +418,10 @@ void UAreaActionSelectDismantle::Gather()
 	};
 	World->GetTimerManager().SetTimerForNextTick([Step]() { (*Step)(); });
 	// The game's own key for the dismantle mode: it puts the tool away, which ends this action
+	ModTime.Reset();
+	const double Start = FPlatformTime::Seconds();
 	Player->HotKeyDismantle();
+	UE_LOG(LogAreaActionsCpp, Display, TEXT("Select for Dismantle: the game's key for the dismantle mode took %.1f ms"), (FPlatformTime::Seconds() - Start) * 1000.0);
 }
 
 UFGBuildGunStateDismantle* UAreaActionSelectDismantle::GetState(const AFGCharacterPlayer* Player)

@@ -3971,7 +3971,7 @@ namespace
 		R.Steps.Add(WaitFrames(5));
 		AddOnWindow(R, Window, [](FRun& Self, UUserWidget* Open)
 		{
-			Self.Check(Open->GetVisibility() == ESlateVisibility::Visible && AAreaActionsPreview::LiveGhosts == 0 && PreviewHolograms(Self) == 0,
+			Self.Check(IsShown(Open) && AAreaActionsPreview::LiveGhosts == 0 && PreviewHolograms(Self) == 0,
 				FString::Printf(TEXT("the window stays open, ghosts %d"), AAreaActionsPreview::LiveGhosts));
 		});
 	}
@@ -4111,7 +4111,7 @@ namespace
 			Self.bMeasureFrames = true;
 			return EStep::Next;
 		});
-		const auto AddField = [&R, C, Grid](const TCHAR* Field, double Value, TFunction<void(FGrid&)> Change)
+		const auto AddField = [&R, S, C, Grid](const TCHAR* Field, double Value, TFunction<void(FGrid&)> Change)
 		{
 			AddOnWindow(R, TEXT("Widget_Fill"), [Field, Value, Grid, Change](FRun& Self, UUserWidget* Window)
 			{
@@ -4119,7 +4119,7 @@ namespace
 				SetBox(Window, Field, Value);
 			});
 			R.Steps.Add(WaitPreview());
-			R.Steps.Add([C, Grid, Field, Value](FRun& Self)
+			R.Steps.Add([S, C, Grid, Field, Value](FRun& Self)
 			{
 				// The foundation is 8 x 8 x 1 m; every ghost is a hologram or an instance of the foundation's own mesh at its place
 				TArray<FVector> Shown;
@@ -4131,6 +4131,15 @@ namespace
 					}
 				}
 				const int32 Holograms = Shown.Num();
+				// Where the foundation's mesh lies in the foundation
+				TArray<AreaActionsBuildings::FSnapshot> Source;
+				AreaActionsBuildings::CollectAll(Self.GetWorld(), S->Area, Source);
+				TArray<TPair<UStaticMesh*, FTransform>> Parts;
+				if (const AreaActionsBuildings::FSnapshot* Foundation = Source.FindByPredicate([](const AreaActionsBuildings::FSnapshot& Each) { return Each.LightweightIndex != INDEX_NONE; }))
+				{
+					AreaActionsBuildings::GetMeshes(Self.GetWorld(), *Foundation, Parts);
+				}
+				const FTransform Part = Parts.Num() == 1 ? Parts[0].Value : FTransform::Identity;
 				for (TActorIterator<AAreaActionsPreview> It(Self.GetWorld()); It; ++It)
 				{
 					TInlineComponentArray<UInstancedStaticMeshComponent*> Meshes(*It);
@@ -4140,7 +4149,7 @@ namespace
 						{
 							FTransform At;
 							Mesh->GetInstanceTransform(Each, At, true);
-							Shown.Add(At.GetLocation());
+							Shown.Add((Part.Inverse() * At).GetLocation());
 						}
 					}
 				}
@@ -6733,9 +6742,9 @@ namespace
 			BuildDismantleBasic(Self, Scene, *D);
 			for (int32 Index = 0; Index < Foundations; ++Index)
 			{
-				// Layers of 10 x 10, 1 m apart, above the scene
+				// Layers of 10 x 10, above the scene and below the area's top
 				AddLightweight(Self, D->Pieces, TEXT("Build_Foundation_8x1_01"), TEXT("Recipe_Foundation_8x1_01"),
-					FTransform(Ground(Self, Scene.Center) + FVector((Index % 10) * 800.0 - 3600.0, (Index / 10 % 10) * 800.0 - 3600.0, 1500.0 + Index / 100 * 100.0)));
+					FTransform(D->Pieces.Base + FVector((Index % 10) * 800.0 - 3600.0, (Index / 10 % 10) * 800.0 - 3600.0, 1500.0 + Index / 100 * 40.0)));
 			}
 		});
 		R.Steps.Add(WaitCalm(60));
@@ -9610,16 +9619,18 @@ namespace
 			R.Steps.Add([bHelp](FRun& Self)
 			{
 				const UAreaActionsPopupBase* Popup = GetPopup(Self);
-				const auto Box = [Popup](const TCHAR* Name)
+				// In the window's own units: the same in every resolution
+				const auto BoxOf = [Popup](const UWidget* Widget)
 				{
-					const UWidget* Widget = Popup ? Popup->GetWidgetFromName(Name) : nullptr;
-					const FGeometry Geometry = Widget ? Widget->GetCachedGeometry() : FGeometry();
-					return FBox2D(FVector2D(Geometry.GetAbsolutePosition()), FVector2D(Geometry.GetAbsolutePosition() + Geometry.GetAbsoluteSize()));
+					const UWidget* Whole = Popup ? Popup->GetWidgetFromName(TEXT("MenuRoot")) : nullptr;
+					const FGeometry Geometry = Widget ? Widget->GetCachedGeometry() : FGeometry(), Frame = Whole ? Whole->GetCachedGeometry() : FGeometry();
+					return FBox2D(FVector2D(Frame.AbsoluteToLocal(Geometry.GetAbsolutePosition())), FVector2D(Frame.AbsoluteToLocal(Geometry.GetAbsolutePosition() + Geometry.GetAbsoluteSize())));
 				};
+				const auto Box = [Popup, BoxOf](const TCHAR* Name) { return BoxOf(Popup ? Popup->GetWidgetFromName(Name) : nullptr); };
 				const FBox2D Root = Box(TEXT("MenuRoot")), Links = Box(TEXT("Links")), Help = Box(TEXT("TutorialWidget")), Discord = Box(TEXT("DiscordLink")), Trello = Box(TEXT("TrelloLink"));
 				const FBox2D DiscordIcon = Box(TEXT("DiscordLinkIcon")), TrelloIcon = Box(TEXT("TrelloLinkIcon"));
 				// The lists end where the help or, without it, the links begin
-				const FBox2D Lists = [Popup]
+				const FBox2D Lists = [Popup, BoxOf]
 				{
 					const UWidget* List = NamedButtons(const_cast<UAreaActionsPopupBase*>(Popup), TEXT("Action_")).IsEmpty() ? nullptr : NamedButtons(const_cast<UAreaActionsPopupBase*>(Popup), TEXT("Action_"))[0];
 					// Out of the list, its scroll box and the column, to the row of the two columns
@@ -9627,8 +9638,7 @@ namespace
 					{
 						List = List->GetParent();
 					}
-					const FGeometry Geometry = List ? List->GetCachedGeometry() : FGeometry();
-					return FBox2D(FVector2D(Geometry.GetAbsolutePosition()), FVector2D(Geometry.GetAbsolutePosition() + Geometry.GetAbsoluteSize()));
+					return BoxOf(List);
 				}();
 				Self.Check(TutorialShown(Self) == bHelp && Links.GetSize().Y > 20.0 && Links.Min.Y >= (bHelp ? Help : Lists).Max.Y - 1.0 && (!bHelp || Help.Min.Y >= Lists.Max.Y - 1.0)
 					&& Links.Max.Y <= Root.Max.Y + 1.0 && Root.Max.X - Links.Max.X < 40.0 && Lists.GetSize().Y > 200.0, FString::Printf(
@@ -9680,7 +9690,8 @@ namespace
 				Collect(Links->GetChildAt(Index));
 				Self.Check(FString::Join(Words, TEXT(" ")) == Lines[Index] && Sizes.Num() == 1, FString::Printf(TEXT("line %d: '%s', font sizes %d (want 1)"), Index + 1, *FString::Join(Words, TEXT(" ")), Sizes.Num()));
 				UAreaActionsPopupBase::LastLink.Reset();
-				Self.Check(PressButton(Popup, Names[Index]) && UAreaActionsPopupBase::LastLink == Urls[Index], FString::Printf(TEXT("%s gives %s"), Names[Index], *UAreaActionsPopupBase::LastLink));
+				const bool bPressed = PressButton(Popup, Names[Index]);
+				Self.Check(bPressed && UAreaActionsPopupBase::LastLink == Urls[Index], FString::Printf(TEXT("%s gives %s"), Names[Index], *UAreaActionsPopupBase::LastLink));
 			}
 			Self.Check(Popup && Popup->IsInViewport(), TEXT("the menu stays open after the clicks"));
 			return EStep::Next;
@@ -10784,7 +10795,7 @@ namespace
 		R.Steps.Add([](FRun& Self)
 		{
 			const UAreaActionPlaceCopies* Place = PlaceAction(Self);
-			const FString Want = Place ? FString::FromInt(FMath::CeilToInt32(Place->GetFrame().PatternSize.X / 100.0)) : FString(TEXT("no action"));
+			const FString Want = Place ? FString::FromInt(FMath::CeilToInt32((Place->GetFrame().Width - 1.0) / 100.0)) : FString(TEXT("no action"));
 			const FString Text = DrawnNumber(TopWindow(Self), TEXT("XNumberBox"));
 			Self.Check(Text == Want && Text != TEXT("0"), FString::Printf(TEXT("Copy's X field shows '%s' (want '%s', the area's width)"), *Text, *Want));
 			return EStep::Next;

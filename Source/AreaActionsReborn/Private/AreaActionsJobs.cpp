@@ -561,6 +561,7 @@ namespace
 			if (Player && Player->GetInventory())
 			{
 				Inventories.Add(Player->GetInventory());
+				Own = Player->GetInventory();
 			}
 		}
 
@@ -632,14 +633,14 @@ namespace
 			TSubclassOf<UFGItemDescriptor> Item;
 		};
 
-		// The first slot not picked yet with as many of Want's item: with the same state (bSame), or whatever its state is. Its item goes into
-		// Out, the slot into Picks
-		bool Pick(const FInventoryStack& Want, bool bSame, TArray<FPick>& Picks, FInventoryItem& Out) const
+		// The first slot not picked yet with as many of Want's item, in the crates or in the player's own inventory (bOwn): with the same state
+		// (bSame), or whatever its state is. Its item goes into Out, the slot into Picks
+		bool Pick(const FInventoryStack& Want, bool bOwn, bool bSame, TArray<FPick>& Picks, FInventoryItem& Out) const
 		{
 			const TSubclassOf<UFGItemDescriptor> Item = Want.Item.GetItemClass();
 			for (const TWeakObjectPtr<UFGInventoryComponent>& Inventory : Inventories)
 			{
-				if (!Inventory.IsValid() || Inventory->GetNumItems(Item) < Want.NumItems)
+				if (!Inventory.IsValid() || (Inventory == Own) != bOwn || Inventory->GetNumItems(Item) < Want.NumItems)
 				{
 					continue;
 				}
@@ -668,6 +669,8 @@ namespace
 
 		// Weak: the sources live as long as the job, over many frames, and a player who leaves takes the character's inventory along
 		TArray<TWeakObjectPtr<UFGInventoryComponent>> Inventories;
+		// Undo: the player's, among Inventories
+		TWeakObjectPtr<UFGInventoryComponent> Own;
 		TWeakObjectPtr<AFGCentralStorageSubsystem> Depot;
 	};
 
@@ -1537,8 +1540,8 @@ namespace
 		}
 
 		// An item with a state of its own (a weapon's magazine, a chainsaw's fuel) goes back as it lies in the crate or the inventory now: the
-		// player may have used it since. Each stack takes the state of one slot, first the slots nothing has changed in; Pay takes those very
-		// slots. Contents that did not go into the crates (Paid has none of them) come back as they were
+		// player may have used it since. Each stack takes the state of one slot, first the slots nothing has changed in, and any slot of the
+		// crates before the player's own weapons; Pay takes those very slots. Contents that did not go into the crates (Paid has none of them) come back as they were
 		TArray<FCostSources::FPick> PickStates(const TArray<FInventoryStack*>& Stacks, const AreaActionsBuildings::FItemCounts& Paid) const
 		{
 			TArray<FCostSources::FPick> Picks;
@@ -1547,13 +1550,13 @@ namespace
 			{
 				return Stack->Item.HasState() || (Stack->Item.GetItemClass() && Stack->Item.GetItemClass()->IsChildOf<UFGEquipmentDescriptor>());
 			});
-			for (const bool bSame : { true, false })
+			for (int32 Pass = 0; Pass < 4; ++Pass)
 			{
-				Open.RemoveAll([this, bSame, &Picks, &Left](FInventoryStack* Stack)
+				Open.RemoveAll([this, bOwn = Pass >= 2, bSame = Pass % 2 == 0, &Picks, &Left](FInventoryStack* Stack)
 				{
 					int32* Here = Left.Find(Stack->Item.GetItemClass());
 					FInventoryItem Item;
-					if (!Here || *Here < Stack->NumItems || !Sources->Pick(*Stack, bSame, Picks, Item))
+					if (!Here || *Here < Stack->NumItems || !Sources->Pick(*Stack, bOwn, bSame, Picks, Item))
 					{
 						return false;
 					}

@@ -481,6 +481,7 @@ namespace AreaActionsBuildings
 		}
 		if (Extent.bIsValid)
 		{
+			Frame.Width = Extent.Max.X - Extent.Min.X;
 			Frame.PatternSize = FVector(RoundHalf((Extent.Max.X - Extent.Min.X) / 100.0), RoundHalf((Extent.Max.Y - Extent.Min.Y) / 100.0), RoundHalf((MaxZ - MinZ) / 100.0)) * 100.0;
 		}
 		return true;

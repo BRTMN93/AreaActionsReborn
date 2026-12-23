@@ -54,7 +54,22 @@ TMulticastDelegate<void(UAreaActionsRCO*, int32)> UAreaActionsRCO::OnPing;
 void UAreaActionsRCO::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
 {
 	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
-	DOREPLIFETIME(UAreaActionsRCO, bDummy);
+	DOREPLIFETIME(UAreaActionsRCO, MaxSpawn);
+}
+
+void UAreaActionsRCO::PostInitProperties()
+{
+	Super::PostInitProperties();
+	TakeLimits();
+}
+
+void UAreaActionsRCO::TakeLimits()
+{
+	const APlayerController* Player = GetTypedOuter<APlayerController>();
+	if (Player && Player->HasAuthority() && !HasAnyFlags(RF_ClassDefaultObject))
+	{
+		MaxSpawn = AreaActionsJobs::GetMaxSpawn();
+	}
 }
 
 UAreaActionsRCO* UAreaActionsRCO::Of(APlayerController* Controller)

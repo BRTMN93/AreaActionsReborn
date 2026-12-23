@@ -194,6 +194,8 @@ private:
 	// The preview follows the fields: once in the next frame, however many of them changed
 	void PreviewFields();
 	bool bFieldsChanged = false;
+	// What the last preview without a click was made of
+	TOptional<TTuple<FVector, FIntVector, FVector>> ShownFields;
 	// Widget_Fill.GetData(); false when the window has not got it
 	bool GetData(FVector& Border, FIntVector& Amount, FVector& Ramp);
 };

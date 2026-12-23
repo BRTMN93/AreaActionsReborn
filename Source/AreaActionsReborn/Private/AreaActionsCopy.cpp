@@ -345,7 +345,8 @@ void UAreaActionPlaceCopies::ShowPreview(const FAreaActionsPlacement& Placement,
 		return;
 	}
 	bPreviewPressed = bPressed;
-	const int32 Limit = AreaActionsJobs::GetMaxSpawn();
+	const UAreaActionsRCO* Rco = Shell->GetRco();
+	const int32 Limit = Rco && Rco->MaxSpawn > 0 ? Rco->MaxSpawn : AreaActionsJobs::GetMaxSpawn();
 	AreaActionsBuildings::Plan(Buildings, Frame, Placement, Limit, Planned);
 	// Over the limit the server refuses the request: the plan as it is says so, without reading the standing buildings
 	if (Planned.Num() > Limit)
@@ -605,7 +606,8 @@ bool UAreaActionCopy::BindWindow()
 void UAreaActionCopy::Opened()
 {
 	// The first copy stands beside what is built in the area, along the area's X axis: with an offset of 0 every copy falls onto its original
-	const double Beside = FMath::Max(1.0, FMath::CeilToDouble(Frame.PatternSize.X / 100.0));
+	// (1 cm: a box is rarely a whole number of metres to the last digit)
+	const double Beside = FMath::Max(1.0, FMath::CeilToDouble((Frame.Width - 1.0) / 100.0));
 	CallWindow(TEXT("SetData"), [Beside](UFunction* Function, uint8* Params)
 	{
 		FVector* Delta = StructParam<FVector>(Function, Params, TEXT("Delta"));
@@ -842,8 +844,10 @@ void UAreaActionFill::PreviewFields()
 {
 	FVector Border, Ramp;
 	FIntVector Amount;
-	if (bFieldsChanged && GetActiveShell() && GetData(Border, Amount, Ramp))
+	// A field that changes no place (the distance of the containers) leaves the preview alone
+	if (bFieldsChanged && GetActiveShell() && GetData(Border, Amount, Ramp) && ShownFields != MakeTuple(Border, Amount, Ramp))
 	{
+		ShownFields = MakeTuple(Border, Amount, Ramp);
 		ShowPreview(MakePlacement(Border, Amount, Ramp), false);
 	}
 	bFieldsChanged = false;
