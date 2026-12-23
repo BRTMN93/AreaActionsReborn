@@ -520,8 +520,7 @@ TSharedRef<SWidget> UAreaActionsChoiceContent::RebuildWidget()
 		// As the game's default popup text (Widget_PopupDefaultText: 420 wide, font 12 centred), with the answers under it
 		UVerticalBox* Root = WidgetTree->ConstructWidget<UVerticalBox>(UVerticalBox::StaticClass(), TEXT("ChoiceRoot"));
 		USizeBox* TextSize = WidgetTree->ConstructWidget<USizeBox>();
-		// The buttons share the width: "Refund to crate" needs 185 with the button's own margins, or it stands off its middle
-		TextSize->SetWidthOverride(FMath::Max(480.0f, 185.0f * Answers.Num()));
+		TextSize->SetWidthOverride(FMath::Max(480.0f, 150.0f * Answers.Num()));
 		TextSize->SetMinDesiredHeight(120.0f);
 		UTextBlock* Body = AreaActionsUI::MakeText(WidgetTree, FText::FromString(Message), 12.0f, TEXT("Default"), FLinearColor::White, TEXT("MessageText"));
 		Body->SetJustification(ETextJustify::Center);
@@ -536,6 +535,17 @@ TSharedRef<SWidget> UAreaActionsChoiceContent::RebuildWidget()
 				// Keeps Buttons index-aligned with Answers
 				Buttons.Add(nullptr);
 				continue;
+			}
+			// The game's button keeps room for an icon, a key hint and spacers beside its text: they push the text of the orange one off its
+			// middle. An answer has none of them, only the text stays
+			UPanelWidget* Line = Cast<UPanelWidget>(Button->GetWidgetFromName(TEXT("mAlignmentBox")));
+			UWidget* Text = Button->GetWidgetFromName(TEXT("mTextObject"));
+			for (int32 Child = Line && Text && Text->GetParent() == Line ? Line->GetChildrenCount() - 1 : INDEX_NONE; Child >= 0; --Child)
+			{
+				if (Line->GetChildAt(Child) != Text)
+				{
+					Line->RemoveChildAt(Child);
+				}
 			}
 			AreaActionsUI::Bind(Button, TEXT("OnClickedIncludeSelf"), this, GET_FUNCTION_NAME_CHECKED(UAreaActionsChoiceContent, AnswerClicked));
 			UHorizontalBoxSlot* ButtonSlot = Row->AddChildToHorizontalBox(Button);

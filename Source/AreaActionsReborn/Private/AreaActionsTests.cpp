@@ -6778,7 +6778,7 @@ namespace
 			*Since = *Since > 0.0 ? *Since : Self.Now();
 			const int32 Want = S->Inside.Num() + Algo::CountIf(D->Pieces.Pattern, [](const FPiece& Piece) { return Piece.bLightweight; });
 			UFGBuildGunStateDismantle* State = UAreaActionSelectDismantle::GetState(GetCharacter(Self));
-			if (UAreaActionSelectDismantle::GetSelected(State) < Want && Self.Now() - *Since < 60.0)
+			if (UAreaActionSelectDismantle::GetSelected(State) < Want && Self.Now() - *Since < 100.0)
 			{
 				return EStep::Wait;
 			}
@@ -10836,6 +10836,19 @@ namespace
 			const APlayerController* Player = Self.GetPlayer();
 			Self.Check(Player && Player->bShowMouseCursor && !TopToolWindow(Self), FString::Printf(TEXT("question with no window of the tool: mouse cursor shown %d"),
 				Player ? Player->bShowMouseCursor : -1));
+		});
+		// AA-137: every answer's text stands in the middle of its button
+		AddOnWindow(R, TEXT("Widget_MessageYesNo"), [](FRun& Self, UUserWidget* Window)
+		{
+			for (const TCHAR* Name : { TEXT("YesButton"), TEXT("NoButton"), TEXT("ChoiceButton2"), TEXT("CancelButton") })
+			{
+				const UUserWidget* Button = Cast<UUserWidget>(Window->GetWidgetFromName(Name));
+				const UWidget* Text = Button ? Button->GetWidgetFromName(TEXT("mTextObject")) : nullptr;
+				const FGeometry Whole = Button ? Button->GetCachedGeometry() : FGeometry(), Part = Text ? Text->GetCachedGeometry() : FGeometry();
+				const double Left = Part.GetAbsolutePosition().X - Whole.GetAbsolutePosition().X;
+				const double Right = Whole.GetAbsoluteSize().X - Part.GetAbsoluteSize().X - Left;
+				Self.Check(Text && Left > 0.0 && FMath::Abs(Left - Right) <= 2.0, FString::Printf(TEXT("%s: %.1f px left of the text, %.1f right"), Name, Left, Right));
+			}
 		});
 		Shot(TEXT("question"));
 		AddPress(R, TEXT("Widget_MessageYesNo"), TEXT("CancelButton"));

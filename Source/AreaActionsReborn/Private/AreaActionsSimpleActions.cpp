@@ -372,6 +372,9 @@ struct UAreaActionSelectDismantle::FMarking
 	int32 Selected = 0;
 	double Started = 0.0;
 	double MaxMs = 0.0;
+	// When a building was last added to the whole selection, and how long that took (s)
+	double Whole = 0.0;
+	double WholeTook = 0.0;
 	bool bOut = false;
 };
 
@@ -489,8 +492,8 @@ bool UAreaActionSelectDismantle::Mark(FMarking& Marking)
 		return bMarked;
 	};
 	// The game counts the refund of its whole selection again with every building added: thousands would take minutes. So a slice adds its
-	// buildings to a list of their own, and the last one to the whole. A client's game asks the server each time: 200 a second at most, far
-	// from the connection's limit of calls not confirmed yet
+	// buildings to a list of their own, without telling the HUD, and one to the whole as long as that takes at most a tenth of the time. A
+	// client's game asks the server each time: about 200 a second at most, far from the connection's limit of calls not confirmed yet
 	const int32 Most = Player->IsNetMode(NM_Client) ? FMath::Max(1, FMath::RoundToInt32(200.0 * FMath::Min(0.1f, Player->GetWorld()->GetDeltaSeconds()))) : MAX_int32;
 	TArray<TObjectPtr<AActor>>& Pending = State->mPendingDismantleActors;
 	TArray<TObjectPtr<AActor>> All = MoveTemp(Pending);
@@ -500,7 +503,9 @@ bool UAreaActionSelectDismantle::Mark(FMarking& Marking)
 	{
 		Held.Add(Each.Get());
 	}
-	for (int32 Count = 1; Count < Most && Marking.Next + 1 < Marking.Buildings.Num() && FPlatformTime::Seconds() < Start + SelectSliceMs / 1000.0; ++Count)
+	const bool bNoBroadcast = State->mDisablePeekDismantleRefundsBroadcast;
+	State->mDisablePeekDismantleRefundsBroadcast = true;
+	for (int32 Count = 1; Count <= Most && Marking.Next + 1 < Marking.Buildings.Num() && FPlatformTime::Seconds() < Start + SelectSliceMs / 1000.0; ++Count)
 	{
 		Pending.Reset();
 		if (MarkNext(Held))
@@ -509,15 +514,23 @@ bool UAreaActionSelectDismantle::Mark(FMarking& Marking)
 			Held.Add(Pending.Last().Get());
 		}
 	}
+	State->mDisablePeekDismantleRefundsBroadcast = bNoBroadcast;
 	Pending = MoveTemp(All);
-	bool bWhole = false;
-	while (!bWhole && Marking.Next < Marking.Buildings.Num())
+	const double WholeStart = FPlatformTime::Seconds();
+	const bool bLast = Marking.Next + 1 >= Marking.Buildings.Num();
+	if (bLast || WholeStart - Marking.Whole > 10.0 * Marking.WholeTook)
 	{
-		bWhole = MarkNext(Held);
-	}
-	if (!bWhole)
-	{
-		State->UpdatePeekDismantleRefunds(Player->GetInventory() && Player->GetInventory()->GetNoBuildCost());
+		bool bWhole = false;
+		while (!bWhole && Marking.Next < Marking.Buildings.Num())
+		{
+			bWhole = MarkNext(Held);
+		}
+		if (!bWhole)
+		{
+			State->UpdatePeekDismantleRefunds(Player->GetInventory() && Player->GetInventory()->GetNoBuildCost());
+		}
+		Marking.Whole = FPlatformTime::Seconds();
+		Marking.WholeTook = Marking.Whole - WholeStart;
 	}
 	Marking.Selected = GetSelected(State);
 	Marking.MaxMs = FMath::Max(Marking.MaxMs, (FPlatformTime::Seconds() - Start) * 1000.0);
