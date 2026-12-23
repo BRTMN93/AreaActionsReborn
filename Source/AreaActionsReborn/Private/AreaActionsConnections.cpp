@@ -25,8 +25,12 @@
 #include "FGSplineBuildableInterface.h"
 #include "FGTrainPlatformConnection.h"
 #include "Buildables/FGBuildableDockingStation.h"
+#include "Buildables/FGBuildableElevator.h"
+#include "Buildables/FGBuildableElevatorFloorStop.h"
 #include "Buildables/FGBuildableLadder.h"
+#include "FGElevatorTypes.h"
 #include "FGInventoryComponent.h"
+#include "Net/UnrealNetwork.h"
 #include "WheeledVehicles/FGVehiclePathNode.h"
 #include "WheeledVehicles/FGVehiclePathSegment.h"
 #include "Serialization/MemoryReader.h"
@@ -54,6 +58,7 @@ namespace AreaActionsBuildings
 				{ AFGBuildablePassthroughBase::StaticClass(), { TEXT("mSnappedBuildingThickness") } },
 				{ AFGBuildableWallPassthrough::StaticClass(), { TEXT("mPassthroughDepth") } },
 				{ AFGBuildableLadder::StaticClass(), { TEXT("mNumSegments") } },
+				{ AFGBuildableElevator::StaticClass(), { TEXT("mHeight") } },
 				{ AFGVehiclePathSegment::StaticClass(), { TEXT("mIsLegacyPath") } },
 				{ AFGBuildablePipelinePump::StaticClass(), { TEXT("mUserFlowLimit") } },
 				{ AFGBuildableRailroadSignal::StaticClass(), { TEXT("mIsBiDirectional"), TEXT("mIsLeftHanded") } },
@@ -269,6 +274,30 @@ namespace AreaActionsBuildings
 			return false;
 		}
 
+		// What the game does for an elevator's stops when the elevator begins play, for one that comes after it: the power, the name and
+		// icon, and the cabin that waits there
+		void SettleStop(AFGBuildableElevator* Elevator, AFGBuildableElevatorFloorStop* Stop, const FElevatorFloorStopInfo& Info)
+		{
+			Elevator->ConnectFloorStopPower(Stop);
+			Elevator->SetNameOfFloorStop(Stop, Info.FloorName);
+			Elevator->SetIconForFloorStop(Stop, Info.IconId);
+			Elevator->SetIconColorForFloorStop(Stop, Info.IconColor);
+			Elevator->SetLastEditedByForFloorStop(Stop, Info.LastEditedBy);
+			const float Height = Elevator->GetFloorStopInfoFromFloorStop(Stop).Height;
+			if (IsValid(Elevator->GetCurrentFloorStop()) || !FMath::IsNearlyEqual(Height, Elevator->GetCurrentHeightOfCabin(), 1.0f))
+			{
+				return;
+			}
+			static const FObjectPropertyBase* Current = FindFProperty<FObjectPropertyBase>(AFGBuildableElevator::StaticClass(), TEXT("mCurrentFloorStop"));
+			static const FEnumProperty* State = FindFProperty<FEnumProperty>(AFGBuildableElevator::StaticClass(), TEXT("mElevatorState"));
+			if (Current && State)
+			{
+				Current->SetObjectPropertyValue_InContainer(Elevator, Stop);
+				*State->ContainerPtrToValuePtr<EElevatorState>(Elevator) = EElevatorState::EES_IdleAtFloor;
+				UNetPushModelHelpers::MarkPropertyDirty(Elevator, State->GetFName());
+				Stop->ElevatorUpdateStateAtThisStop(EElevatorState::EES_IdleAtFloor);
+			}
+		}
 	}
 
 	bool IsConnector(const UClass* Class)
@@ -425,6 +454,15 @@ namespace AreaActionsBuildings
 		{
 			AddNode(Out->Links, Actor, TEXT("mDockingPathNode"));
 		}
+		else if (AFGBuildableElevatorFloorStop* Stop = Cast<AFGBuildableElevatorFloorStop>(Actor); Stop && Stop->GetOwningElevator())
+		{
+			FLink& Link = Out->Links.AddDefaulted_GetRef();
+			Link.Kind = ELink::Elevator;
+			Link.Other = Stop->GetOwningElevator();
+			Out->FloorStop = MakeShared<FElevatorFloorStopInfo>(Stop->GetOwningElevator()->GetFloorStopInfoFromFloorStop(Stop));
+			// Only its words and colour are kept: nothing holds the actor
+			Out->FloorStop->FloorStop = nullptr;
+		}
 		if (!Out->bConnector && Out->Properties.IsEmpty() && Out->Links.IsEmpty())
 		{
 			return nullptr;
@@ -539,7 +577,8 @@ namespace AreaActionsBuildings
 				}
 			}
 		}
-		// A signal, a switch or a monitor stands on a track or belt: without it there is nothing for the copy to stand on
+		// A signal, a switch or a monitor stands on a track or belt, a floor stop in its elevator: without it there is nothing for the copy to
+		// stand on
 		TSet<int32> Nodes;
 		for (int32 Current = 0; !bLeftOut && Current < Buildings.Num(); ++Current)
 		{
@@ -613,7 +652,7 @@ namespace AreaActionsBuildings
 			return 0;
 		}
 		if (Building.Class->IsChildOf<AFGBuildableWire>() || Building.Class->IsChildOf<AFGBuildableRailroadSignal>() || Building.Class->IsChildOf<AFGBuildableRailroadSwitchControl>()
-			|| Building.Class->IsChildOf<AFGBuildableSplineSnappedBase>())
+			|| Building.Class->IsChildOf<AFGBuildableSplineSnappedBase>() || Building.Class->IsChildOf<AFGBuildableElevatorFloorStop>())
 		{
 			return 4;
 		}
@@ -719,6 +758,19 @@ namespace AreaActionsBuildings
 					bJoined = true;
 				}
 				break;
+			case ELink::Elevator:
+				if (AFGBuildableElevator* Elevator = Cast<AFGBuildableElevator>(End.Other))
+				{
+					AFGBuildableElevatorFloorStop* Stop = CastChecked<AFGBuildableElevatorFloorStop>(Actor);
+					// It takes no more than its number of stops; a stop without an elevator destroys itself in its BeginPlay
+					Elevator->RegisterFloorStopWithElevator(Stop);
+					bJoined = Elevator->GetIndexOfFloorStop(Stop) != INDEX_NONE;
+					if (bJoined)
+					{
+						Stop->SetOwningElevator(Elevator);
+					}
+				}
+				break;
 			case ELink::Snapped:
 				if (AFGBuildableSplineSnappedBase* Monitor = Cast<AFGBuildableSplineSnappedBase>(Actor))
 				{
@@ -751,6 +803,19 @@ namespace AreaActionsBuildings
 			Algo::ForEach(Before, Connect);
 			Actor->PostActorConstruction();
 			Actor->GetWorld()->OnActorFinishedSpawning(Actor);
+		}
+		if (AFGBuildableElevatorFloorStop* Stop = Cast<AFGBuildableElevatorFloorStop>(Actor); IsValid(Stop) && Stop->GetOwningElevator() && Source.Wiring->FloorStop)
+		{
+			SettleStop(Stop->GetOwningElevator(), Stop, *Source.Wiring->FloorStop);
+		}
+		else if (Actor->IsA<AFGVehiclePathSegment>())
+		{
+			// The game has just looked for ground under it, which is not there far from every player: again when one comes near
+			static const FBoolProperty* Dirty = FindFProperty<FBoolProperty>(AFGVehiclePathSegment::StaticClass(), TEXT("mPathValidationDataDirty"));
+			if (Dirty)
+			{
+				Dirty->SetPropertyValue_InContainer(Actor, true);
+			}
 		}
 		if (AFGBuildableWire* Wire = Cast<AFGBuildableWire>(Actor))
 		{

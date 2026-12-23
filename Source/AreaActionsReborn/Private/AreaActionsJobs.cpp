@@ -887,6 +887,7 @@ namespace
 				}
 				bCollected = true;
 				Record->ReadTimetables(World);
+				Record->ReadRoutes(World);
 			}
 			// How everything is joined, before the first of it goes
 			while (ReadNext < Buildings.Num())
@@ -1109,6 +1110,7 @@ namespace
 				Refused.Add(Actor);
 				return;
 			}
+			// A child may have children of its own: a truck station's node has the paths that lead to it
 			TArray<AActor*> Children;
 			IFGDismantleInterface::Execute_GetChildDismantleActors(Actor, Children);
 			TArray<AFGBuildableWire*> First;
@@ -1129,16 +1131,15 @@ namespace
 			const int32 Recorded = DismantleOne(World, Actor);
 			for (AActor* Child : Children)
 			{
-				const AFGBuildable* Buildable = Cast<AFGBuildable>(Child);
-				if (IsValid(Child) && Child->Implements<UFGDismantleInterface>() && !Done.Contains(Child) && !(Buildable && Buildable->GetIsDismantled()))
+				if (AFGBuildable* Buildable = Cast<AFGBuildable>(Child))
+				{
+					DismantleActor(World, Buildable);
+				}
+				else if (IsValid(Child) && Child->Implements<UFGDismantleInterface>() && !Done.Contains(Child))
 				{
 					if (IFGDismantleInterface::Execute_CanDismantle(Child))
 					{
 						DismantleOne(World, Child, Recorded);
-					}
-					else if (AFGBuildable* Refuses = Cast<AFGBuildable>(Child))
-					{
-						Refused.Add(Refuses);
 					}
 					else
 					{
@@ -1315,9 +1316,13 @@ namespace
 					return false;
 				}
 			}
-			for (; NextCrate < Record->LooseCrates.Num(); ++NextCrate)
+			while (NextCrate < Record->LooseCrates.Num())
 			{
-				PutCrate(World, Record->LooseCrates[NextCrate]);
+				PutCrate(World, Record->LooseCrates[NextCrate++]);
+				if (FPlatformTime::Seconds() > EndTime)
+				{
+					return false;
+				}
 			}
 			while (NextConnect < Order.Num())
 			{
@@ -1343,6 +1348,7 @@ namespace
 			}
 			Record->FillPipes(World, Built);
 			Record->RestoreTimetables(Built);
+			Record->RestoreRoutes(World, Built);
 			return true;
 		}
 

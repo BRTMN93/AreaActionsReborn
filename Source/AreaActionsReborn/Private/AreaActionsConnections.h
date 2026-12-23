@@ -10,6 +10,7 @@ class AFGBuildable;
 class AFGBuildableBlueprintDesigner;
 class UFGItemDescriptor;
 struct FAreaActionsArea;
+struct FElevatorFloorStopInfo;
 
 // What joins buildings: belts, lifts, pipes, hypertubes, tracks and wires, and the links between any two buildings. Copy and Fill read it
 // from the pattern and build it again between the copies.
@@ -39,7 +40,9 @@ namespace AreaActionsBuildings
 		// The belt a throughput monitor hangs on
 		Snapped,
 		// A vehicle path's or a truck station's node (Own is the property)
-		PathNode
+		PathNode,
+		// A Personnel Elevator's floor stop to the elevator
+		Elevator
 	};
 
 	// One end of a building at another building. Components are found by name: the copy has the class of its source
@@ -77,6 +80,8 @@ namespace AreaActionsBuildings
 		FName EndNames[2];
 		TArray<FSavedProperty> Properties;
 		TArray<FLink> Links;
+		// A floor stop's name and icon, which its elevator keeps
+		TSharedPtr<FElevatorFloorStopInfo> FloorStop;
 		// What one like it costs, by its length or thickness: read with the shape, the actor may be gone when it is asked for
 		TMap<TSubclassOf<UFGItemDescriptor>, int32> Cost;
 	};

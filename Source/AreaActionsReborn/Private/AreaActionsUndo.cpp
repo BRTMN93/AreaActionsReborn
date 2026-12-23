@@ -38,6 +38,8 @@
 #include "WheeledVehicles/FGDockingStationIdentifier.h"
 #include "WheeledVehicles/FGVehiclePathNode.h"
 #include "WheeledVehicles/FGVehiclePathSegment.h"
+#include "WheeledVehicles/FGVehicleSubsystem.h"
+#include "WheeledVehicles/FGWheeledVehicleIdentifier.h"
 
 namespace AreaActionsUndo
 {
@@ -60,7 +62,7 @@ namespace AreaActionsUndo
 				TEXT("mStationIdentifier"), TEXT("mDockedRailroadVehicle"), TEXT("mStationDockingMaster"), TEXT("mSavedDockingStatus"), TEXT("mShouldExecuteLoadOrUnload"),
 				TEXT("mDockedPlatformList"), TEXT("mCurrentDockedWithRuleSet"), TEXT("mDockingLocomotive"), TEXT("mCurrentDockForDuration"),
 				TEXT("mInfo"), TEXT("mStationDrone"), TEXT("mDockedDrone"), TEXT("mRecentlyDockedDrone"), TEXT("mDroneDockingQueue"), TEXT("mItemTransferringStage"),
-				TEXT("mElevatorCabin"), TEXT("mCharactersInElevator"), TEXT("mAllPawnsInElevator"), TEXT("mLinkedPortal"), TEXT("mSpaceElevatorTimerHandle") };
+				TEXT("mElevatorCabin"), TEXT("mFloorStopInfos"), TEXT("mCharactersInElevator"), TEXT("mAllPawnsInElevator"), TEXT("mLinkedPortal"), TEXT("mSpaceElevatorTimerHandle") };
 			return Names.Contains(Name);
 		}
 
@@ -311,8 +313,28 @@ namespace AreaActionsUndo
 		}
 	}
 
+	void FRecord::ReadRoutes(UWorld* World)
+	{
+		if (const AFGVehicleSubsystem* Vehicles = AFGVehicleSubsystem::Get(World))
+		{
+			for (AFGWheeledVehicleIdentifier* Vehicle : Vehicles->GetAllVehicles())
+			{
+				if (IsValid(Vehicle) && !Vehicle->GetVehicleRoute().IsEmpty())
+				{
+					Routes.Add({ Vehicle, Vehicle->GetVehicleRoute(), Vehicle->IsAutopilotEnabled() });
+				}
+			}
+		}
+	}
+
 	void FRecord::ReadLinks(AFGBuildable* Actor)
 	{
+		bool bWalked = false;
+		Walked.Add(Actor, &bWalked);
+		if (bWalked)
+		{
+			return;
+		}
 		auto ReadOne = [this](AActor* Each)
 		{
 			AFGBuildable* Building = Cast<AFGBuildable>(Each);
@@ -331,6 +353,10 @@ namespace AreaActionsUndo
 				Snapshot.Wiring->Links[Link].OtherKey = FObjectKey(Snapshot.Wiring->Links[Link].Other.Get());
 			}
 			Read.Add(Building, MoveTemp(Snapshot));
+			if (const AFGVehiclePathNode* Node = Cast<AFGVehiclePathNode>(Building))
+			{
+				Nodes.Add(Node->GetPathNodeGUID(), FObjectKey(Node));
+			}
 			TPair<TArray<FSetting>, TArray<FReference>> Named;
 			SaveSettings(Building, Building, Named.Key, Named.Value);
 			// One the game takes down itself never comes to Add: all its settings are read here
@@ -345,8 +371,17 @@ namespace AreaActionsUndo
 			}
 		};
 		ReadOne(Actor);
+		// What goes with it, and what goes with that
+		TArray<AActor*> Children;
+		IFGDismantleInterface::Execute_GetChildDismantleActors(Actor, Children);
+		for (AActor* Child : Children)
+		{
+			if (AFGBuildable* Building = Cast<AFGBuildable>(Child))
+			{
+				ReadLinks(Building);
+			}
+		}
 		TArray<AActor*> Others;
-		IFGDismantleInterface::Execute_GetChildDismantleActors(Actor, Others);
 		if (const AFGVehiclePathSegment* Path = Cast<AFGVehiclePathSegment>(Actor))
 		{
 			Others.Append({ Path->GetStartNode(), Path->GetEndNode() });
@@ -516,6 +551,7 @@ namespace AreaActionsUndo
 		}
 		Read.Empty();
 		Early.Empty();
+		Walked.Empty();
 		for (FState& State : States)
 		{
 			// Of the contents only what an inventory takes back is paid for: what lay on a belt stays in the crate
@@ -548,6 +584,10 @@ namespace AreaActionsUndo
 				Link.OtherIndex = Found ? *Found : INDEX_NONE;
 			}
 		}
+		Routes.RemoveAll([this](const FRoute& Route)
+		{
+			return !Route.Nodes.ContainsByPredicate([this](const FGuid& Node) { const FObjectKey* Known = Nodes.Find(Node); return Known && Index.Contains(*Known); });
+		});
 		Timetables.RemoveAll([this](const FTimetable& Table) { return !Table.Stops.ContainsByPredicate([this](const FTimetable::FStop& Stop) { return Index.Contains(Stop.Station); }); });
 		for (const FTimetable& Table : Timetables)
 		{
@@ -640,7 +680,9 @@ namespace AreaActionsUndo
 		// Setting the recipe starts the machine's work anew, and a Blueprint's components did not exist before the construction
 		for (const FSetting& Setting : State.Settings)
 		{
-			if (Actor->IsA<AFGBuildableManufacturer>() && (Setting.Name == TEXT("mCurrentManufacturingProgress") || Setting.Name == TEXT("mCurrentRecipeRemnants")))
+			// ... and a vehicle path has looked for its ground again, which is not there far from every player
+			if ((Actor->IsA<AFGBuildableManufacturer>() && (Setting.Name == TEXT("mCurrentManufacturingProgress") || Setting.Name == TEXT("mCurrentRecipeRemnants")))
+				|| (Actor->IsA<AFGVehiclePathSegment>() && (Setting.Name == TEXT("mValidationData") || Setting.Name == TEXT("mPathValidationDataDirty"))))
 			{
 				LoadSetting(Actor, Setting, State.References, Find);
 			}
@@ -693,7 +735,14 @@ namespace AreaActionsUndo
 		{
 			if (Setting.bWorld)
 			{
+				// What the record does not know and the building has made anew itself stays (a mod's helper actor)
+				const FObjectPropertyBase* Single = FindFProperty<FObjectPropertyBase>(Actor->GetClass(), Setting.Name);
+				UObject* Own = Single ? Single->GetObjectPropertyValue_InContainer(Actor) : nullptr;
 				LoadSetting(Actor, Setting, State.References, Find);
+				if (IsValid(Own) && !Single->GetObjectPropertyValue_InContainer(Actor))
+				{
+					Single->SetObjectPropertyValue_InContainer(Actor, Own);
+				}
 			}
 		}
 		SetStationName(Actor, State.Name);
@@ -801,6 +850,58 @@ namespace AreaActionsUndo
 					Live->SetCurrentStop(Current);
 				}
 				UE_LOG(LogAreaActionsCpp, Display, TEXT("Undo: %d stops back in the timetable of %s, %d in all, taken %d"), Back, *Train->GetName(), Stops.Num(), bSet);
+			}
+		}
+	}
+
+	void FRecord::RestoreRoutes(UWorld* World, const FBuilt& Built) const
+	{
+		for (const FRoute& Route : Routes)
+		{
+			AFGWheeledVehicleIdentifier* Vehicle = Route.Vehicle.Get();
+			if (!Vehicle)
+			{
+				continue;
+			}
+			TArray<FGuid> Now = Vehicle->GetVehicleRoute();
+			int32 Target = Vehicle->GetCurrentTargetWaypointIndex();
+			// Behind Last: the place of the nearest earlier node of the old route that is in the new one
+			int32 Last = INDEX_NONE;
+			int32 Back = 0;
+			for (const FGuid& Node : Route.Nodes)
+			{
+				int32 At = Last + 1;
+				while (At < Now.Num() && Now[At] != Node)
+				{
+					++At;
+				}
+				if (At < Now.Num())
+				{
+					Last = At;
+					continue;
+				}
+				const FObjectKey* Known = Nodes.Find(Node);
+				const int32* Found = Known ? Index.Find(*Known) : nullptr;
+				const AFGVehiclePathNode* Actor = Found ? Cast<AFGVehiclePathNode>(Built.Find(0, *Found)) : nullptr;
+				if (Actor && Actor->GetPathNodeGUID() == Node)
+				{
+					Now.Insert(Node, ++Last);
+					Target += Target >= Last && Now.Num() > 1 ? 1 : 0;
+					++Back;
+				}
+			}
+			if (Back > 0)
+			{
+				Vehicle->SetVehicleRoute(Now);
+				if (Now.IsValidIndex(Target))
+				{
+					Vehicle->SetCurrentTargetWaypoint(Target);
+				}
+				if (Route.bAutopilot && !Vehicle->IsAutopilotEnabled() && Vehicle->CanEnableAutopilot())
+				{
+					Vehicle->SetAutopilotEnabled(true);
+				}
+				UE_LOG(LogAreaActionsCpp, Display, TEXT("Undo: %d nodes back in the route of %s, %d in all"), Back, *Vehicle->GetName(), Now.Num());
 			}
 		}
 	}

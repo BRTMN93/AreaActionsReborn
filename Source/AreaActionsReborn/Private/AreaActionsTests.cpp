@@ -16,7 +16,13 @@
 #include "FGDroneVehicle.h"
 #include "FGWaterVolume.h"
 #include "Buildables/FGBuildableLadder.h"
+#include "Buildables/FGBuildableElevator.h"
+#include "Buildables/FGBuildableElevatorFloorStop.h"
+#include "FGElevatorCabin.h"
+#include "FGElevatorTypes.h"
 #include "WheeledVehicles/FGVehiclePathNode.h"
+#include "WheeledVehicles/FGWheeledVehicle.h"
+#include "WheeledVehicles/FGWheeledVehicleIdentifier.h"
 #include "WheeledVehicles/FGVehiclePathSegment.h"
 #include "FGRailroadTimeTable.h"
 #include "FGRailroadVehicle.h"
@@ -6260,6 +6266,8 @@ namespace
 		return FString::Printf(TEXT("%lld,%lld,%lld"), FMath::RoundToInt64(At.X / 10.0), FMath::RoundToInt64(At.Y / 10.0), FMath::RoundToInt64(At.Z / 10.0));
 	}
 
+	FString StopsText(const AFGBuildableElevator* Elevator);
+
 	FString IdOf(const AActor* Actor)
 	{
 		return Actor ? Actor->GetClass()->GetName() + TEXT("@") + PlaceText(Actor->GetActorLocation()) : FString(TEXT("none"));
@@ -6359,6 +6367,10 @@ namespace
 			if (const AFGBuildableDockingStation* Station = Cast<AFGBuildableDockingStation>(Actor); Station && Station->GetStationIdentifier())
 			{
 				Out.Add(FString::Printf(TEXT("%s | truck station '%s'"), *Id, *Station->GetStationIdentifier()->GetStationName().ToString()));
+			}
+			if (const AFGBuildableElevator* Elevator = Cast<AFGBuildableElevator>(Actor))
+			{
+				Out.Add(FString::Printf(TEXT("%s | stops %s, cabin %d at %s"), *Id, *StopsText(Elevator), Elevator->GetElevatorCabin() != nullptr, *IdOf(Elevator->GetCurrentFloorStop())));
 			}
 			if (const AFGBuildableDroneStation* Port = Cast<AFGBuildableDroneStation>(Actor); Port && Port->GetInfo())
 			{
@@ -6860,6 +6872,175 @@ namespace
 			R.Check(Node && Path->GetStartNode() && FVector::Dist(Node->GetActorLocation(), To) < 50.0, FString::Printf(TEXT("a path to %s, its node %s"), *To.ToCompactString(),
 				Node ? *Node->GetActorLocation().ToCompactString() : TEXT("-")));
 		}
+	}
+
+	// BuildPaths, a path that comes to the station from outside the area, and a truck with a route over the nodes
+	int32 CountNodes(UWorld* World, const FVector& Around, double Within);
+
+	void BuildUndoPaths(FRun& R, FScene& S, FCopyState& C, TWeakObjectPtr<AFGWheeledVehicleIdentifier>& Truck)
+	{
+		BuildPaths(R, S, C);
+		AFGVehiclePathNode* Node = nullptr;
+		AFGVehiclePathNode* Last = nullptr;
+		for (TActorIterator<AFGBuildable> It(R.GetWorld()); It; ++It)
+		{
+			if (S.Area.Contains(It->GetActorLocation()))
+			{
+				const AFGBuildableDockingStation* Station = Cast<AFGBuildableDockingStation>(*It);
+				Node = Station ? Station->GetDockingPathNode() : Node;
+				AFGVehiclePathNode* Each = Cast<AFGVehiclePathNode>(*It);
+				Last = Each && Each->GetLeavingConnections().IsEmpty() ? Each : Last;
+			}
+		}
+		R.Check(Node && Last && Node != Last, TEXT("the station's node and the last node of its path"));
+		if (!Node || !Last)
+		{
+			return;
+		}
+		const FVector From = C.Base + FVector(-7500, -4500, 20), To = Node->GetActorLocation();
+		AddActor(R, S, C, TEXT("Build_VehiclePath_Truck"), TEXT("Recipe_VehiclePath_Truck"), FTransform(From), [&](AFGBuildable* Actor)
+		{
+			AFGVehiclePathSegment* Made = Cast<AFGVehiclePathSegment>(Actor);
+			Made->SetSplinePointsAndValidatePath({ FSplinePointData(FVector::ZeroVector, To - From), FSplinePointData(To - From, To - From) });
+			Made->SetNodeConnections(nullptr, Node);
+		});
+		R.Check(!S.Area.Contains(From) && Node->GetArrivingConnections().Num() == 1, TEXT("a path to the station from outside the area"));
+		if (UClass* Class = GameClass(TEXT("BP_Truck")))
+		{
+			FActorSpawnParameters Parameters;
+			Parameters.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+			const AFGWheeledVehicle* Vehicle = R.GetWorld()->SpawnActor<AFGWheeledVehicle>(Class, FTransform(C.Base + FVector(12000, 0, 300)), Parameters);
+			Truck = Vehicle ? Vehicle->GetVehicleIdentifier() : nullptr;
+		}
+		if (R.Check(Truck.IsValid(), TEXT("a truck")))
+		{
+			Truck->SetVehicleRoute({ Node->GetPathNodeGUID(), Last->GetPathNodeGUID(), Node->GetPathNodeGUID() });
+		}
+	}
+
+	FString RouteText(const AFGWheeledVehicleIdentifier* Truck)
+	{
+		return Truck ? FString::JoinBy(Truck->GetVehicleRoute(), TEXT(" "), [](const FGuid& Node) { return Node.ToString(); }) : FString(TEXT("no truck"));
+	}
+
+	// bFar: the player goes 700 m away before the undo, where the game has no ground under the paths to look for
+	void AddUndoPaths(FRun& R, bool bFar)
+	{
+		TSharedRef<TWeakObjectPtr<AFGWheeledVehicleIdentifier>> Truck = MakeShared<TWeakObjectPtr<AFGWheeledVehicleIdentifier>>();
+		TSharedRef<FString> Before = MakeShared<FString>();
+		AddUndoScene(R, [Truck, Before](FRun& Self, FScene& Scene, FCopyState& State)
+		{
+			BuildUndoPaths(Self, Scene, State, *Truck);
+			*Before = RouteText(Truck->Get());
+			Self.Step(TEXT("route: ") + *Before);
+		}, TEXT("YesButton"), TEXT("Refund to crate"), [Truck, bFar](FRun& Then, const FSceneRef& S, const FUndoRef& U)
+		{
+			Then.Steps.Add([S, Truck, bFar](FRun& Self)
+			{
+				Self.Check(Truck->IsValid() && RouteText(Truck->Get()).IsEmpty(), TEXT("without the nodes the route is empty: ") + RouteText(Truck->Get()));
+				Self.Check(CountNodes(Self.GetWorld(), S->Center, 10000.0) == 0, TEXT("no node left, none of the path from outside"));
+				if (bFar)
+				{
+					Self.GetPlayer()->GetPawn()->TeleportTo(S->Center + FVector(70000, 0, 20000), FRotator::ZeroRotator);
+				}
+				return EStep::Next;
+			});
+			Then.Steps.Add(WaitSeconds(bFar ? 5.0 : 0.0));
+		});
+		R.Steps.Add([Truck, Before](FRun& Self)
+		{
+			const FString Now = RouteText(Truck->Get());
+			Self.Check(!Before->IsEmpty() && Now == *Before, FString::Printf(TEXT("the route is back: %s, want %s"), *Now, **Before));
+			return EStep::Next;
+		});
+	}
+
+	// A Personnel Elevator by the game's own hologram, with stops up to three, their names and icons
+	void BuildElevator(FRun& R, FScene& S, FCopyState& C)
+	{
+		C.Base = Ground(R, S.Center);
+		AddControlStorages(R, S);
+		AFGBuildableElevator* Elevator = Cast<AFGBuildableElevator>(ConstructAsGame(R, S, C, TEXT("Build_Elevator"), TEXT("Recipe_Elevator"), FTransform(C.Base + FVector(0, 0, 50))));
+		if (!Elevator)
+		{
+			return;
+		}
+		R.Step(FString::Printf(TEXT("the game's elevator: height %.0f, %s, cabin %s at %s"), Elevator->GetElevatorHeight(), *StopsText(Elevator), *GetNameSafe(Elevator->GetElevatorCabin()),
+			*GetNameSafe(Elevator->GetCurrentFloorStop())));
+		for (AFGBuildableElevatorFloorStop* Stop : Elevator->GetElevatorFloorStops())
+		{
+			S.Inside.Add(Stop);
+			C.Pattern.Add(MakePiece(Stop->GetClass(), Stop->GetActorTransform(), false, -1.0f, Stop->GetBuiltWithRecipe()));
+		}
+		static const TCHAR* const Names[] = { TEXT("Lobby"), TEXT("Office"), TEXT("Roof") };
+		for (int32 Each = 0; Each < 3; ++Each)
+		{
+			const TArray<AFGBuildableElevatorFloorStop*> Standing = Elevator->GetElevatorFloorStops();
+			AFGBuildableElevatorFloorStop* Stop = Standing.IsValidIndex(Each) ? Standing[Each] : Cast<AFGBuildableElevatorFloorStop>(AddActor(R, S, C, TEXT("Build_ElevatorFloorStop"), TEXT("Recipe_ElevatorFloorStop"),
+				FTransform(C.Base + FVector(0, 0, 50 + Each * 500)), [Elevator](AFGBuildable* Actor)
+			{
+				// As the stop's hologram does it
+				AFGBuildableElevatorFloorStop* Made = Cast<AFGBuildableElevatorFloorStop>(Actor);
+				Elevator->RegisterFloorStopWithElevator(Made);
+				Made->SetOwningElevator(Elevator);
+			}));
+			if (Stop)
+			{
+				Elevator->ConnectFloorStopPower(Stop);
+				Elevator->SetNameOfFloorStop(Stop, Names[Each]);
+				Elevator->SetIconForFloorStop(Stop, 300 + Each);
+				Elevator->SetIconColorForFloorStop(Stop, FLinearColor(0.25f * Each, 0.5f, 1.0f));
+			}
+		}
+		R.Check(Elevator->GetNumFloorStops() == 3 && Elevator->GetElevatorCabin(), FString::Printf(TEXT("an elevator with %d stops (want 3) and a cabin"), Elevator->GetNumFloorStops()));
+	}
+
+	// The stops of an elevator from below, with what it keeps of them and whether they have its power
+	FString StopsText(const AFGBuildableElevator* Elevator)
+	{
+		FString Out;
+		TArray<FElevatorFloorStopInfo> Infos;
+		const_cast<AFGBuildableElevator*>(Elevator)->GetFloorStopInfos(Infos);
+		Infos.Sort([](const FElevatorFloorStopInfo& A, const FElevatorFloorStopInfo& B) { return A.Height < B.Height; });
+		const UFGPowerConnectionComponent* Power = Elevator->FindComponentByClass<UFGPowerConnectionComponent>();
+		for (const FElevatorFloorStopInfo& Info : Infos)
+		{
+			AFGBuildableElevatorFloorStop* Stop = Info.FloorStop;
+			TArray<UFGCircuitConnectionComponent*> Hidden;
+			if (const UFGPowerConnectionComponent* Own = Stop ? Stop->FindComponentByClass<UFGPowerConnectionComponent>() : nullptr)
+			{
+				Own->GetHiddenConnections(Hidden);
+			}
+			Out += FString::Printf(TEXT("[%d '%s' %d %s own %d power %d]"), Info.Height, *Info.FloorName, Info.IconId, *Info.IconColor.ToString(), Stop && Stop->GetOwningElevator() == Elevator,
+				Hidden.Contains(Power));
+		}
+		return Out;
+	}
+
+	void AddCopyElevator(FRun& R)
+	{
+		FSceneRef S = MakeShared<FScene>();
+		FCopyRef C = MakeShared<FCopyState>();
+		AddCopyScene(R, S, C, BuildElevator);
+		AddCopy(R, S, C, FVector(90, 0, 0), 90.0, false);
+		AddCheckMessage(R, S, TEXT("Copied 4 buildings."));
+		R.Steps.Add(WaitSeconds(2.0));
+		AddChecks(R, [S, C](FRun& Self)
+		{
+			CheckCopies(Self, *C, true, TEXT("copied"));
+			CheckPattern(Self, *S, *C, TEXT("copied"));
+			TArray<FString> Texts;
+			TArray<float> Heights;
+			for (TActorIterator<AFGBuildableElevator> It(Self.GetWorld()); It; ++It)
+			{
+				Texts.Add(StopsText(*It));
+				Heights.Add(It->GetElevatorHeight());
+				Self.Check(It->GetElevatorCabin() && It->GetCurrentFloorStop(), FString::Printf(TEXT("%s: cabin %s at %s"), *It->GetName(), *GetNameSafe(It->GetElevatorCabin()), *GetNameSafe(It->GetCurrentFloorStop())));
+			}
+			Self.Check(Texts.Num() == 2 && Texts[0] == Texts[1] && Heights[0] == Heights[1] && Texts[0].Contains(TEXT("'Roof'")) && !Texts[0].Contains(TEXT("own 0")) && !Texts[0].Contains(TEXT("power 0")),
+				TEXT("both elevators have the same stops: ") + FString::Join(Texts, TEXT(" | ")));
+			return EStep::Next;
+		});
 	}
 
 	int32 CountNodes(UWorld* World, const FVector& Around, double Within)
@@ -10810,7 +10991,7 @@ namespace
 			static const TMap<FString, TFunction<void(FRun&, FScene&, FCopyState&)>> Scenes = {
 				{ TEXT("UndoDismantle"), BuildUndoBasic }, { TEXT("UndoDismantleConnections"), BuildBelts }, { TEXT("UndoDismantlePipes"), BuildPipes }, { TEXT("UndoDismantlePower"), BuildPower },
 				{ TEXT("UndoDismantleContents"), BuildUndoContents }, { TEXT("UndoDismantleRail"), BuildRail }, { TEXT("UndoDismantleSupports"), BuildSupports },
-				{ TEXT("UndoDismantleHypertubes"), BuildHypertubes }, { TEXT("UndoDismantleSpecial"), BuildUndoSpecial }, { TEXT("UndoDismantleWater"), BuildUndoWater }, { TEXT("UndoDismantleFluids"), BuildUndoFluids }, { TEXT("UndoDismantlePaths"), BuildPaths }, { TEXT("UndoDismantleSettings"), BuildUndoSettings },
+				{ TEXT("UndoDismantleHypertubes"), BuildHypertubes }, { TEXT("UndoDismantleSpecial"), BuildUndoSpecial }, { TEXT("UndoDismantleWater"), BuildUndoWater }, { TEXT("UndoDismantleFluids"), BuildUndoFluids }, { TEXT("UndoDismantleElevator"), BuildElevator }, { TEXT("UndoDismantleSettings"), BuildUndoSettings },
 				{ TEXT("UndoDismantleLinked"), BuildUndoLinked } };
 			if (const TFunction<void(FRun&, FScene&, FCopyState&)>* Build = Scenes.Find(R.Scenario))
 			{
@@ -10832,6 +11013,11 @@ namespace
 				AddUndoMissing(R);
 				return true;
 			}
+			if (R.Scenario == TEXT("UndoDismantlePaths") || R.Scenario == TEXT("UndoDismantleFar"))
+			{
+				AddUndoPaths(R, R.Scenario == TEXT("UndoDismantleFar"));
+				return true;
+			}
 			if (R.Scenario == TEXT("UndoAfterLoad"))
 			{
 				AddUndoAfterLoad(R);
@@ -10847,6 +11033,11 @@ namespace
 				AddUndoTimetable(R);
 				return true;
 			}
+		}
+		if (R.Scenario == TEXT("CopyElevator"))
+		{
+			AddCopyElevator(R);
+			return true;
 		}
 		if (R.Scenario == TEXT("CopyPaths"))
 		{

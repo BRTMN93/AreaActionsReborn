@@ -11,6 +11,7 @@ class AFGCrate;
 class AFGDroneStationInfo;
 class AFGDroneVehicle;
 class AFGTrain;
+class AFGWheeledVehicleIdentifier;
 
 // What one MassDismantle took down, kept until its player undoes it, dismantles again or leaves the world: every building as it stood
 // (place, settings, contents, links) and what its refund put into the crates.
@@ -100,6 +101,14 @@ namespace AreaActionsUndo
 		TArray<FStop> Stops;
 	};
 
+	// A truck's route with a dismantled node in it
+	struct FRoute
+	{
+		TWeakObjectPtr<AFGWheeledVehicleIdentifier> Vehicle;
+		TArray<FGuid> Nodes;
+		bool bAutopilot = false;
+	};
+
 	class FRecord : public FGCObject
 	{
 	public:
@@ -108,11 +117,14 @@ namespace AreaActionsUndo
 		TArray<FState> States;
 		TArray<FLooseCrate> LooseCrates;
 		TArray<FTimetable> Timetables;
+		TArray<FRoute> Routes;
 		// The refund's crates
 		TArray<TWeakObjectPtr<AFGCrate>> Crates;
 
 		// Before the first building goes: the timetables of every train
 		void ReadTimetables(UWorld* World);
+		// ... and the routes of every truck
+		void ReadRoutes(UWorld* World);
 		// Before the first building goes: how the actor and all that goes with it is joined to others
 		void ReadLinks(AFGBuildable* Actor);
 		// Right before the actor goes: its place, settings and contents. Its index, none for one the game makes itself
@@ -132,6 +144,8 @@ namespace AreaActionsUndo
 		void FillPipes(UWorld* World, const AreaActionsBuildings::FBuilt& Built) const;
 		// The stops at the stations that are back, each behind the nearest earlier stop that is still there
 		void RestoreTimetables(const AreaActionsBuildings::FBuilt& Built) const;
+		// The same for the nodes in the trucks' routes, which the game takes out with a node
+		void RestoreRoutes(UWorld* World, const AreaActionsBuildings::FBuilt& Built) const;
 		// The Blueprint Designer it stood in, or null
 		AFGBuildableBlueprintDesigner* FindDesigner(int32 Index, const AreaActionsBuildings::FBuilt& Built) const;
 		bool IsInDesigner(int32 Index) const;
@@ -150,9 +164,13 @@ namespace AreaActionsUndo
 
 		// The snapshots read before the first building went
 		TMap<FObjectKey, AreaActionsBuildings::FSnapshot> Read;
-		// And their settings that name others: the game clears them as those go (the HUB's locker, an elevator's stops)
+		// Those whose own links are read, not only their snapshots
+		TSet<FObjectKey> Walked;
+		// And their settings that name others: the game clears them as those go (the HUB's burners)
 		TMap<FObjectKey, TPair<TArray<FSetting>, TArray<FReference>>> Early;
 		TMap<FObjectKey, int32> Index;
+		// The path nodes read, by what routes call them
+		TMap<FGuid, FObjectKey> Nodes;
 		// Classes and assets the record names
 		TSet<TObjectPtr<UObject>> Keep;
 	};

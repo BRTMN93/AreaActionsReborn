@@ -750,14 +750,15 @@ namespace AreaActionsBuildings
 		{
 			ApplyShape(Actor, *Building.Wiring, Copy->Turn);
 			FinishLinked(Actor, Transform, Building, *Copy, *Built);
-			if (!IsValid(Actor))
-			{
-				return false;
-			}
 		}
 		else
 		{
 			Actor->FinishSpawning(Transform);
+		}
+		// Refused by the game or by its links: nothing is paid for it
+		if (!IsValid(Actor))
+		{
+			return false;
 		}
 		if (AFGBuildableManufacturer* Machine = Cast<AFGBuildableManufacturer>(Actor); Machine && Building.MachineRecipe)
 		{
