@@ -3817,7 +3817,7 @@ namespace
 		R.Steps.Add(WaitFrames(5));
 		R.Steps.Add([C](FRun& Self)
 		{
-			Self.Check(AAreaActionsPreview::LiveGhosts == 9, FString::Printf(TEXT("ghosts %d (want 9)"), AAreaActionsPreview::LiveGhosts));
+			Self.Check(AAreaActionsPreview::LiveGhosts == 10, FString::Printf(TEXT("ghosts %d (want 10)"), AAreaActionsPreview::LiveGhosts));
 			// The game's own holograms, except the beam (its length)
 			int32 Holograms = 0;
 			// The build gun's colour comes from the custom depth stencil: each hologram's building meshes have the valid one (its guidelines,
@@ -8062,7 +8062,7 @@ namespace
 		});
 	}
 
-	// AA-089 point 1, two games: a Copy preview of 9 buildings stays open for 5 s; the other game counts the holograms and preview actors
+	// AA-089 point 1, two games: a Copy preview of 10 buildings stays open for 5 s; the other game counts the holograms and preview actors
 	// it has all the time (Watch), which must be none
 	void AddPreviewHold(FRun& R)
 	{
@@ -8073,7 +8073,7 @@ namespace
 		R.Steps.Add(WaitSeconds(5.0));
 		R.Steps.Add([](FRun& Self)
 		{
-			Self.Check(AAreaActionsPreview::LiveGhosts == 9 && PreviewHolograms(Self) == 8, FString::Printf(TEXT("after 5 s: ghosts %d (want 9), holograms %d (want 8)"),
+			Self.Check(AAreaActionsPreview::LiveGhosts == 10 && PreviewHolograms(Self) == 8, FString::Printf(TEXT("after 5 s: ghosts %d (want 10), holograms %d (want 8)"),
 				AAreaActionsPreview::LiveGhosts, PreviewHolograms(Self)));
 			return EStep::Next;
 		});
@@ -9907,7 +9907,7 @@ namespace
 		AddDeleteSave(R, TEXT("AATest_CopyDesigner"));
 	}
 
-	// A Fill preview over an area with nothing to copy (a conveyor pole alone) plans nothing whatever the counts say: the game must not stall
+	// A Fill preview over an area with nothing to copy (a Miner alone) plans nothing whatever the counts say: the game must not stall
 	void AddFillOnlyIgnored(FRun& R)
 	{
 		FSceneRef S = MakeShared<FScene>();
@@ -9915,7 +9915,7 @@ namespace
 		AddCopyScene(R, S, C, [](FRun& Self, FScene& Scene, FCopyState& Copy)
 		{
 			Copy.Base = Ground(Self, Scene.Center);
-			AddActor(Self, Scene, Copy, TEXT("Build_ConveyorPole"), TEXT("Recipe_ConveyorPole"), FTransform(Copy.Base));
+			AddActor(Self, Scene, Copy, TEXT("Build_MinerMk1"), TEXT("Recipe_MinerMk1"), FTransform(Copy.Base));
 			AddControlStorages(Self, Scene);
 		});
 		R.Steps.Add([](FRun& Self)
