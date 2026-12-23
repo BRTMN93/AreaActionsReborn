@@ -553,7 +553,7 @@ TSharedRef<SWidget> UAreaActionsChoiceContent::RebuildWidget()
 		const UWidget* Line = Button ? Button->GetWidgetFromName(TEXT("mAlignmentBox")) : nullptr;
 		if (UOverlaySlot* Middle = Line ? Cast<UOverlaySlot>(Line->Slot) : nullptr)
 		{
-			Middle->SetPadding(FMargin(5.0f));
+			Middle->SetPadding(FMargin(0.0f, 5.0f));
 		}
 	}
 	return Built;
