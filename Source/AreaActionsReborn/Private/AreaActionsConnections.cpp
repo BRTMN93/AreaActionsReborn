@@ -399,6 +399,10 @@ namespace AreaActionsBuildings
 			{
 				Out->EndNames[End] = FName(End == 0 ? TEXT("0") : TEXT("1"));
 				AddLink(Out->Links, ELink::Power, Out->EndNames[End], Wire->GetConnection(End));
+				if (Wire->GetConnection(End) && !Out->Links.IsEmpty())
+				{
+					Out->Links.Last().Wires = Wire->GetConnection(End)->GetNumConnections();
+				}
 			}
 			return Out;
 		}
@@ -838,9 +842,11 @@ namespace AreaActionsBuildings
 			UFGCircuitConnectionComponent* Plugs[2] = { nullptr, nullptr };
 			for (const FEnd& End : After)
 			{
-				Plugs[End.Link->Own == FName(TEXT("0")) ? 0 : 1] = FindNamed<UFGCircuitConnectionComponent>(End.Other, End.Link->OtherName);
+				// As many wires as the connection takes, or as it had
+				UFGCircuitConnectionComponent* Plug = FindNamed<UFGCircuitConnectionComponent>(End.Other, End.Link->OtherName);
+				Plugs[End.Link->Own == FName(TEXT("0")) ? 0 : 1] = Plug && Plug->GetNumConnections() < FMath::Max(Plug->GetMaxNumConnections(), End.Link->Wires) ? Plug : nullptr;
 			}
-			if (!Plugs[0] || !Plugs[1] || Plugs[0]->GetNumFreeConnections() <= 0 || Plugs[1]->GetNumFreeConnections() <= 0 || !Wire->Connect(Plugs[0], Plugs[1]))
+			if (!Plugs[0] || !Plugs[1] || !Wire->Connect(Plugs[0], Plugs[1]))
 			{
 				// A wire between nothing: refused, so nothing is paid for it
 				Wire->Destroy();

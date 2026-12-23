@@ -57,6 +57,8 @@ namespace AreaActionsBuildings
 		// Other's index in the buildings collected, or none when it is not one of them (FLinker)
 		int32 OtherIndex = INDEX_NONE;
 		bool bTop = false;
+		// Power: the wires at that connection, this one with them. They may be more than it takes now
+		int32 Wires = 0;
 	};
 
 	// One saved property of the building, as the game would save it

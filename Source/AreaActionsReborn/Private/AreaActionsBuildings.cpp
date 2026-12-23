@@ -774,6 +774,13 @@ namespace AreaActionsBuildings
 			Designer->Destroy();
 			return false;
 		}
+		// The game says so of every building its holograms construct. Other mods wait for it to set the building up, and the wires that come
+		// after it need that (a mod that lets a machine take more wires)
+		Buildables->BuildableConstructedGlobalDelegate.Broadcast(Actor);
+		if (!IsValid(Actor))
+		{
+			return false;
+		}
 		if (Copy && Built)
 		{
 			Built->Actors.Add(FBuilt::Key(Copy->Cell, Copy->Source), Actor);

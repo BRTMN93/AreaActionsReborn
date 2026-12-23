@@ -348,7 +348,7 @@ void UAreaActionUndoDismantle::OnResult(const FAreaActionsResult& Result)
 	if (Result.Skipped > 0)
 	{
 		Message = FText::Format(LOCTEXT("WithSkipped", "{0} {1}"), Message,
-			FText::Format(LOCTEXT("UndoSkipped", "{Skipped} {Skipped}|plural(one=building,other=buildings) could not be put back: the place is taken."), Arguments));
+			FText::Format(LOCTEXT("UndoSkipped", "{Skipped} {Skipped}|plural(one=building,other=buildings) could not be put back: the place is taken, or the game refused."), Arguments));
 	}
 	Shell->ShowMessage(LOCTEXT("UndoneTitle", "Dismantle undone"), Message);
 }

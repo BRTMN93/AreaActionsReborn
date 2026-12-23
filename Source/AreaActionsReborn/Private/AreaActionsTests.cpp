@@ -10230,25 +10230,37 @@ namespace
 		{
 			TMap<FString, FIntPoint> At;
 			int32 Wires = 0;
+			// With both ends at buildings in the area: a copy has these
+			int32 Inner = 0;
 		};
+		const FVector Up(0, 0, 20000);
 		FSceneRef S = MakeShared<FScene>();
 		TSharedRef<FPlugs> Before = MakeShared<FPlugs>();
-		const auto Read = [S](FRun& Self, FPlugs& Out, const TCHAR* When)
+		const auto Read = [S](FRun& Self, FPlugs& Out, const TCHAR* When, const FVector& Offset)
 		{
 			TMap<FString, int32> Kinds;
 			int32 Over = 0;
 			for (TActorIterator<AFGBuildable> It(Self.GetWorld()); It; ++It)
 			{
-				if (It->GetIsDismantled() || !S->Area.Contains(It->GetActorLocation()))
+				if (It->GetIsDismantled() || !S->Area.Contains(It->GetActorLocation() - Offset))
 				{
 					continue;
 				}
-				Out.Wires += It->IsA<AFGBuildableWire>() ? 1 : 0;
+				if (const AFGBuildableWire* Wire = Cast<AFGBuildableWire>(*It))
+				{
+					++Out.Wires;
+					const auto IsIn = [S, Wire, &Offset](int32 End)
+					{
+						const UFGCircuitConnectionComponent* Plug = Wire->GetConnection(End);
+						return Plug && Plug->GetOwner() && S->Area.Contains(Plug->GetOwner()->GetActorLocation() - Offset);
+					};
+					Out.Inner += IsIn(0) && IsIn(1) ? 1 : 0;
+				}
 				TInlineComponentArray<UFGCircuitConnectionComponent*> Plugs(*It);
 				for (const UFGCircuitConnectionComponent* Plug : Plugs)
 				{
 					const FIntPoint Now(Plug->GetNumConnections(), Plug->GetMaxNumConnections());
-					Out.At.Add(FString::Printf(TEXT("%s %s %s"), *It->GetClass()->GetName(), *It->GetActorLocation().ToCompactString(), *Plug->GetName()), Now);
+					Out.At.Add(FString::Printf(TEXT("%s %s %s"), *It->GetClass()->GetName(), *(It->GetActorLocation() - Offset).ToCompactString(), *Plug->GetName()), Now);
 					Over += Now.X > Now.Y ? 1 : 0;
 					if (It->IsA<AFGBuildableFactory>())
 					{
@@ -10283,10 +10295,34 @@ namespace
 			SnapshotCrates(Self, *S);
 			Self.Check(S->Corners.Num() == 4 && SetToolArea(Self, *S), TEXT("tool area set: around the HUB"));
 			ListenResults(Self, S);
-			Read(Self, *Before, TEXT("before"));
+			Read(Self, *Before, TEXT("before"), FVector(0, 0, 0));
+			TArray<FString> Listeners;
+			for (const UObject* Each : AFGBuildableSubsystem::Get(Self.GetWorld())->BuildableConstructedGlobalDelegate.GetAllObjects())
+			{
+				Listeners.Add(GetNameSafe(Each));
+			}
+			Self.Step(FString::Printf(TEXT("told of every building constructed: %s"), *FString::Join(Listeners, TEXT(", "))));
 			return EStep::Next;
 		});
 		R.Steps.Add(WaitFrames(30));
+		AddOpenAction(R, TEXT("Copy"));
+		AddCopyWindow(R, Up / 100.0, 0.0, false);
+		AddResultWindow(R, S);
+		R.Steps.Add(WaitSeconds(4.0));
+		R.Steps.Add([S, Before, Read, Up](FRun& Self)
+		{
+			FPlugs Copied;
+			Read(Self, Copied, TEXT("copied"), Up);
+			int32 Different = 0;
+			for (const TPair<FString, FIntPoint>& Entry : Copied.At)
+			{
+				const FIntPoint* Own = Before->At.Find(Entry.Key);
+				Different += Own && Own->Y == Entry.Value.Y ? 0 : 1;
+			}
+			Self.Check(Before->Inner > 0 && Copied.Wires == Before->Inner && Different == 0, FString::Printf(TEXT("wires between the copies %d (want %d); %d of %d plugs take another number of wires; '%s'"),
+				Copied.Wires, Before->Inner, Different, Copied.At.Num(), *S->Message));
+			return EStep::Next;
+		});
 		AddDismantle(R, S, TEXT("YesButton"), TEXT("Refund to crate"));
 		R.Steps.Add(WaitSeconds(4.0));
 		AddUndo(R, S);
@@ -10294,7 +10330,7 @@ namespace
 		R.Steps.Add([S, Before, Read](FRun& Self)
 		{
 			FPlugs After;
-			Read(Self, After, TEXT("after"));
+			Read(Self, After, TEXT("after"), FVector(0, 0, 0));
 			int32 Different = 0;
 			for (const TPair<FString, FIntPoint>& Entry : Before->At)
 			{
