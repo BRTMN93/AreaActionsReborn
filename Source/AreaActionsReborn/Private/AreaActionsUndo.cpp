@@ -39,6 +39,7 @@
 #include "WheeledVehicles/FGVehiclePathNode.h"
 #include "WheeledVehicles/FGVehiclePathSegment.h"
 #include "WheeledVehicles/FGVehicleSubsystem.h"
+#include "WheeledVehicles/FGWheeledVehicle.h"
 #include "WheeledVehicles/FGWheeledVehicleIdentifier.h"
 
 namespace AreaActionsUndo
@@ -864,6 +865,11 @@ namespace AreaActionsUndo
 				continue;
 			}
 			TArray<FGuid> Now = Vehicle->GetVehicleRoute();
+			// A route the player has made anew since, without a node of the old one, stays as it is
+			if (!Now.IsEmpty() && !Now.ContainsByPredicate([&Route](const FGuid& Node) { return Route.Nodes.Contains(Node); }))
+			{
+				continue;
+			}
 			int32 Target = Vehicle->GetCurrentTargetWaypointIndex();
 			// Behind Last: the place of the nearest earlier node of the old route that is in the new one
 			int32 Last = INDEX_NONE;
@@ -897,7 +903,9 @@ namespace AreaActionsUndo
 				{
 					Vehicle->SetCurrentTargetWaypoint(Target);
 				}
-				if (Route.bAutopilot && !Vehicle->IsAutopilotEnabled() && Vehicle->CanEnableAutopilot())
+				// The game turns the autopilot off when the path under the truck is gone; not on again under a driver
+				const AFGWheeledVehicle* Truck = Vehicle->GetOwnerVehicle();
+				if (Route.bAutopilot && !Vehicle->IsAutopilotEnabled() && !(Truck && Truck->GetDriver()) && Vehicle->CanEnableAutopilot())
 				{
 					Vehicle->SetAutopilotEnabled(true);
 				}

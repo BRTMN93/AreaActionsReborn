@@ -7022,9 +7022,21 @@ namespace
 	{
 		FSceneRef S = MakeShared<FScene>();
 		FCopyRef C = MakeShared<FCopyState>();
-		AddCopyScene(R, S, C, BuildElevator);
+		AddCopyScene(R, S, C, [](FRun& Self, FScene& Scene, FCopyState& State)
+		{
+			BuildElevator(Self, Scene, State);
+			// Without its lowest stop: the copy's cabin has none at the bottom, where it starts, and waits at the nearest
+			const int32 Lowest = State.Pattern.IndexOfByPredicate([](const FPiece& Piece) { return Piece.Class->IsChildOf<AFGBuildableElevatorFloorStop>(); });
+			AFGBuildable* Stop = State.Pattern.IsValidIndex(Lowest) ? FindActor(Self.GetWorld(), State.Pattern[Lowest].Class, State.Pattern[Lowest].Transform.GetLocation()) : nullptr;
+			if (Self.Check(Stop != nullptr, TEXT("the lowest stop")))
+			{
+				Scene.Inside.Remove(Stop);
+				State.Pattern.RemoveAt(Lowest);
+				Stop->Destroy();
+			}
+		});
 		AddCopy(R, S, C, FVector(90, 0, 0), 90.0, false);
-		AddCheckMessage(R, S, TEXT("Copied 4 buildings."));
+		AddCheckMessage(R, S, TEXT("Copied 3 buildings."));
 		R.Steps.Add(WaitSeconds(2.0));
 		AddChecks(R, [S, C](FRun& Self)
 		{
@@ -7036,7 +7048,13 @@ namespace
 			{
 				Texts.Add(StopsText(*It));
 				Heights.Add(It->GetElevatorHeight());
-				Self.Check(It->GetElevatorCabin() && It->GetCurrentFloorStop(), FString::Printf(TEXT("%s: cabin %s at %s"), *It->GetName(), *GetNameSafe(It->GetElevatorCabin()), *GetNameSafe(It->GetCurrentFloorStop())));
+				const FEnumProperty* State = FindFProperty<FEnumProperty>(AFGBuildableElevator::StaticClass(), TEXT("mElevatorState"));
+				const int32 Now = static_cast<int32>(*State->ContainerPtrToValuePtr<EElevatorState>(*It));
+				const double Up = It->GetElevatorCabin() ? It->GetElevatorCabin()->GetActorLocation().Z - It->GetActorLocation().Z : -1.0;
+				// What the game does with the pattern's own cabin is its business
+				const bool bCopy = FVector::Dist2D(It->GetActorLocation(), S->Center) > 5000.0;
+				Self.Check(!bCopy || (It->GetCurrentFloorStop() && FMath::Abs(Up - 500.0) < 60.0 && Now == static_cast<int32>(EElevatorState::EES_IdleAtFloor)),
+					FString::Printf(TEXT("%s: cabin %.0f cm up (want 500) at %s, state %d (want 1)"), *It->GetName(), Up, *GetNameSafe(It->GetCurrentFloorStop()), Now));
 			}
 			Self.Check(Texts.Num() == 2 && Texts[0] == Texts[1] && Heights[0] == 1400.0f && Heights[1] == 1400.0f && Texts[0].Contains(TEXT("'Roof'")) && !Texts[0].Contains(TEXT("own 0")) && !Texts[0].Contains(TEXT("power 0")),
 				TEXT("both elevators have the same stops: ") + FString::Join(Texts, TEXT(" | ")));

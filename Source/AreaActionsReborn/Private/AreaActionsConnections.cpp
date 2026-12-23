@@ -28,6 +28,7 @@
 #include "Buildables/FGBuildableElevator.h"
 #include "Buildables/FGBuildableElevatorFloorStop.h"
 #include "Buildables/FGBuildableLadder.h"
+#include "FGElevatorCabin.h"
 #include "FGElevatorTypes.h"
 #include "FGInventoryComponent.h"
 #include "Net/UnrealNetwork.h"
@@ -283,19 +284,34 @@ namespace AreaActionsBuildings
 			Elevator->SetIconForFloorStop(Stop, Info.IconId);
 			Elevator->SetIconColorForFloorStop(Stop, Info.IconColor);
 			Elevator->SetLastEditedByForFloorStop(Stop, Info.LastEditedBy);
-			const float Height = Elevator->GetFloorStopInfoFromFloorStop(Stop).Height;
-			if (IsValid(Elevator->GetCurrentFloorStop()) || !FMath::IsNearlyEqual(Height, Elevator->GetCurrentHeightOfCabin(), 1.0f))
+			static const FObjectPropertyBase* Current = FindFProperty<FObjectPropertyBase>(AFGBuildableElevator::StaticClass(), TEXT("mCurrentFloorStop"));
+			static const FEnumProperty* State = FindFProperty<FEnumProperty>(AFGBuildableElevator::StaticClass(), TEXT("mElevatorState"));
+			EElevatorState* Now = State ? State->ContainerPtrToValuePtr<EElevatorState>(Elevator) : nullptr;
+			if (!Now || !Current)
 			{
 				return;
 			}
-			static const FObjectPropertyBase* Current = FindFProperty<FObjectPropertyBase>(AFGBuildableElevator::StaticClass(), TEXT("mCurrentFloorStop"));
-			static const FEnumProperty* State = FindFProperty<FEnumProperty>(AFGBuildableElevator::StaticClass(), TEXT("mElevatorState"));
-			if (Current && State)
+			// An elevator that waits stands at the height the game keeps for its cabin. One that has no state yet, or was given a stop at
+			// another height here, takes the nearest of the stops it has by now; one on its way is left alone
+			AFGBuildableElevatorFloorStop* Old = Elevator->GetCurrentFloorStop();
+			const float Height = Elevator->GetCurrentHeightOfCabin();
+			const bool bWaits = *Now == EElevatorState::EES_IdleAtFloor && (!IsValid(Old) || !FMath::IsNearlyEqual(static_cast<float>(Elevator->GetFloorStopInfoFromFloorStop(Old).Height), Height, 1.0f));
+			const FElevatorFloorStopInfo Nearest = Elevator->GetFloorStopInfoNearestHeight(Height, false, EElevatorDirection::EED_Any);
+			if ((*Now != EElevatorState::EES_NONE && !bWaits) || !Nearest.FloorStop || Nearest.FloorStop == Old)
 			{
-				Current->SetObjectPropertyValue_InContainer(Elevator, Stop);
-				*State->ContainerPtrToValuePtr<EElevatorState>(Elevator) = EElevatorState::EES_IdleAtFloor;
-				UNetPushModelHelpers::MarkPropertyDirty(Elevator, State->GetFName());
-				Stop->ElevatorUpdateStateAtThisStop(EElevatorState::EES_IdleAtFloor);
+				return;
+			}
+			if (IsValid(Old))
+			{
+				Old->ElevatorUpdateStateAtThisStop(EElevatorState::EES_NONE);
+			}
+			Current->SetObjectPropertyValue_InContainer(Elevator, Nearest.FloorStop);
+			*Now = EElevatorState::EES_IdleAtFloor;
+			UNetPushModelHelpers::MarkPropertyDirty(Elevator, State->GetFName());
+			Nearest.FloorStop->ElevatorUpdateStateAtThisStop(EElevatorState::EES_IdleAtFloor);
+			if (Elevator->GetElevatorCabin())
+			{
+				Elevator->GetElevatorCabin()->TeleportToFloorStop(Nearest);
 			}
 		}
 	}
