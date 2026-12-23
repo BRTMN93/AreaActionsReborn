@@ -716,7 +716,7 @@ namespace
 
 		virtual void Finish(UWorld* World) override
 		{
-			// An area whose copies all stand already is a success with 0 buildings (CopyTwice), not an empty area
+			// Nothing in the area to copy; copies that all stand already have a code of their own (Prepare)
 			if (Result.Code == EAreaActionsResultCode::Ok && Result.Buildings == 0 && bNoSource)
 			{
 				Result.Code = EAreaActionsResultCode::NothingInArea;
@@ -787,6 +787,11 @@ namespace
 			// shortcut: DropDuplicates walks every standing building of the copied classes in this one frame (it keeps only those in the
 			// copies' box); fine to some 140k buildings (BigSave), split it when bigger saves show long frames
 			AreaActionsBuildings::DropDuplicates(World, Buildings, Planned, Copies, &Built);
+			if (Copies.IsEmpty() && !Planned.IsEmpty())
+			{
+				Result.Code = EAreaActionsResultCode::AlreadySet;
+				return false;
+			}
 			// What joins buildings comes after the buildings it joins
 			Algo::StableSortBy(Copies, [this](const AreaActionsBuildings::FPlanned& Copy) { return AreaActionsBuildings::GetPhase(Buildings[Copy.Source]); });
 			const AFGCharacterPlayer* Player = Character.Get();

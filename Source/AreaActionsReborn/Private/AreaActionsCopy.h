@@ -22,7 +22,10 @@ class AREAACTIONSREBORN_API AAreaActionsPreview : public AActor
 public:
 	AAreaActionsPreview();
 
-	void Show(const TArray<AreaActionsBuildings::FSnapshot>& Buildings, const TArray<AreaActionsBuildings::FPlanned>& Copies);
+	// Other copies than before, a slice a frame: Begin, then Show each frame until it returns true. A hologram moves to a new place of its
+	// building; the ones no copy took go at the end
+	void Begin();
+	bool Show(const TArray<AreaActionsBuildings::FSnapshot>& Buildings, const TArray<AreaActionsBuildings::FPlanned>& Copies, double EndTime);
 	void Clear();
 	int32 GetGhosts() const { return Ghosts; }
 	int32 GetHolograms() const { return Holograms.Num(); }
@@ -40,6 +43,13 @@ private:
 	TMap<TObjectPtr<UStaticMesh>, TObjectPtr<UInstancedStaticMeshComponent>> Meshes;
 	UPROPERTY()
 	TArray<TObjectPtr<AFGHologram>> Holograms;
+	// The building each of them shows, and the ones of the copies before, by building
+	TArray<int32> HologramSources;
+	TMap<int32, TArray<TWeakObjectPtr<AFGHologram>>> Spare;
+	// Each building's meshes, read once; Meshes keeps them loaded
+	TMap<int32, TArray<TPair<UStaticMesh*, FTransform>>> Parts;
+	// The next copy to show
+	int32 Next = 0;
 	int32 Ghosts = 0;
 };
 
@@ -65,9 +75,10 @@ public:
 	// The longest frame slice of gathering the area's buildings and the time the window took to open (ms)
 	double GetGatherMaxMs() const { return GatherMaxMs; }
 	double GetOpenMs() const { return OpenMs; }
-	// The copies the preview shows for this placement (the same plan as the server's, also without the copies onto equal buildings)
-	void PlanCopies(const FAreaActionsPlacement& Placement, TArray<AreaActionsBuildings::FPlanned>& Out) const;
-	void ShowPreview(const FAreaActionsPlacement& Placement);
+	// The same plan as the server's, also without the copies onto equal buildings, shown over the next frames. bPressed: the player asked
+	// for it (Preview, a pick in the world), so a popup says why nothing shows; a changed field only takes the ghosts away
+	void ShowPreview(const FAreaActionsPlacement& Placement, bool bPressed = true);
+	bool IsPreviewBusy() const { return bPreviewBusy; }
 	void Send(const FAreaActionsPlacement& Placement, bool bUseCost);
 
 protected:
@@ -90,8 +101,17 @@ protected:
 
 	UPROPERTY(Transient)
 	TObjectPtr<UUserWidget> Window;
+	// The request is on its way: a field's late change shows no more ghosts
+	bool bSent = false;
 
 private:
+	// The next slice of the preview asked for last
+	void StepPreview();
+	// A popup over the window, which stays open
+	void ShowNote(const FText& Title, const FText& Text) const;
+	// Why a placement whose copies all fall onto equal buildings builds nothing
+	FText AlreadyThereText() const;
+
 	// The area's buildings and their frame, a slice a frame; then the window opens a frame later
 	void Gather();
 	void Open();
@@ -107,6 +127,13 @@ private:
 	int32 GatherFrames = 0;
 	UPROPERTY(Transient)
 	TObjectPtr<AAreaActionsPreview> Preview;
+	TArray<AreaActionsBuildings::FPlanned> Planned;
+	TArray<AreaActionsBuildings::FPlanned> Copies;
+	AreaActionsBuildings::FDuplicates Duplicates;
+	bool bPreviewBusy = false;
+	bool bPreviewPressed = false;
+	bool bDuplicatesDropped = false;
+	FTimerHandle PreviewTimer;
 };
 
 UCLASS()
@@ -128,6 +155,7 @@ public:
 
 protected:
 	virtual bool BindWindow() override;
+	virtual void Opened() override;
 
 private:
 	// The rotation centre from the reference point, picked on a building of the area
@@ -163,6 +191,9 @@ protected:
 	virtual void Opened() override;
 
 private:
+	// The preview follows the fields: once in the next frame, however many of them changed
+	void PreviewFields();
+	bool bFieldsChanged = false;
 	// Widget_Fill.GetData(); false when the window has not got it
 	bool GetData(FVector& Border, FIntVector& Amount, FVector& Ramp);
 };

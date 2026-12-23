@@ -28,6 +28,8 @@ int32 AAreaActionsPreview::LiveGhosts = 0;
 
 // The player's game gathers an area's buildings this long a frame before the Copy or Fill window opens
 static constexpr double GatherSliceMs = 5.0;
+// ... and spends this long a frame on the preview's ghosts
+static constexpr double PreviewSliceMs = 8.0;
 
 static TAutoConsoleVariable<int32> CVarPreviewHolograms(TEXT("AreaActions.PreviewHolograms"), 300,
 	TEXT("Most copies the Copy and Fill preview shows as the game's own holograms (each is an actor); the rest are instanced meshes"));
@@ -74,20 +76,59 @@ AAreaActionsPreview::AAreaActionsPreview()
 	RootComponent = CreateDefaultSubobject<USceneComponent>(TEXT("Root"));
 }
 
-void AAreaActionsPreview::Show(const TArray<AreaActionsBuildings::FSnapshot>& Buildings, const TArray<AreaActionsBuildings::FPlanned>& Copies)
+void AAreaActionsPreview::Begin()
 {
-	FAreaActionsModTime ModTime;
-	Clear();
+	for (int32 Index = 0; Index < Holograms.Num(); ++Index)
+	{
+		Spare.FindOrAdd(HologramSources[Index]).Add(Holograms[Index]);
+	}
+	Holograms.Reset();
+	HologramSources.Reset();
+	for (const TPair<TObjectPtr<UStaticMesh>, TObjectPtr<UInstancedStaticMeshComponent>>& Entry : Meshes)
+	{
+		if (Entry.Value)
+		{
+			Entry.Value->ClearInstances();
+		}
+	}
+	LiveGhosts -= Ghosts;
+	Ghosts = 0;
+	Next = 0;
+}
+
+bool AAreaActionsPreview::Show(const TArray<AreaActionsBuildings::FSnapshot>& Buildings, const TArray<AreaActionsBuildings::FPlanned>& Copies, double EndTime)
+{
 	const UFGFactorySettings* Settings = UFGFactorySettings::Get();
 	UMaterialInterface* Material = Settings ? Settings->mDefaultValidPlacementMaterial.Get() : nullptr;
 	const uint8 Stencil = GetValidStencil();
-	TMap<int32, TArray<TPair<UStaticMesh*, FTransform>>> Parts;
 	const int32 MaxHolograms = FMath::Max(0, CVarPreviewHolograms.GetValueOnGameThread());
 	const APlayerController* Player = GetOwner() ? Cast<APlayerController>(GetOwner()->GetOwner()) : nullptr;
 	APawn* Pawn = Player ? Player->GetPawn() : nullptr;
-	for (const AreaActionsBuildings::FPlanned& Copy : Copies)
+	while (Next < Copies.Num())
 	{
+		if (FPlatformTime::Seconds() > EndTime)
+		{
+			return false;
+		}
+		const AreaActionsBuildings::FPlanned& Copy = Copies[Next++];
 		const AreaActionsBuildings::FSnapshot& Source = Buildings[Copy.Source];
+		++Ghosts;
+		++LiveGhosts;
+		if (TArray<TWeakObjectPtr<AFGHologram>>* Old = Holograms.Num() < MaxHolograms ? Spare.Find(Copy.Source) : nullptr)
+		{
+			AFGHologram* Kept = nullptr;
+			while (!Kept && !Old->IsEmpty())
+			{
+				Kept = Old->Pop(EAllowShrinking::No).Get();
+			}
+			if (Kept)
+			{
+				Kept->SetActorTransform(Copy.Transform);
+				Holograms.Add(Kept);
+				HologramSources.Add(Copy.Source);
+				continue;
+			}
+		}
 		// The game's hologram shows the class at its defaults: a building with data of its own (a beam's length, a pole's height, a belt's
 		// course) keeps the meshes
 		const bool bShaped = Source.Wiring && (Source.Wiring->bConnector || !Source.Wiring->Properties.IsEmpty());
@@ -123,7 +164,7 @@ void AAreaActionsPreview::Show(const TArray<AreaActionsBuildings::FSnapshot>& Bu
 				Sound->Stop();
 			}
 			Holograms.Add(Hologram);
-			++Ghosts;
+			HologramSources.Add(Copy.Source);
 			continue;
 		}
 		TArray<TPair<UStaticMesh*, FTransform>>* Own = Parts.Find(Copy.Source);
@@ -155,14 +196,30 @@ void AAreaActionsPreview::Show(const TArray<AreaActionsBuildings::FSnapshot>& Bu
 			}
 			Component->AddInstance(Part.Value * FTransform(Copy.Turn * Source.Transform.GetRotation(), Copy.Transform.GetLocation(), Copy.Transform.GetScale3D()), true);
 		}
-		++Ghosts;
 	}
-	LiveGhosts += Ghosts;
+	while (!Spare.IsEmpty())
+	{
+		TArray<TWeakObjectPtr<AFGHologram>>& Old = Spare.CreateIterator().Value();
+		while (!Old.IsEmpty())
+		{
+			if (FPlatformTime::Seconds() > EndTime)
+			{
+				return false;
+			}
+			if (AFGHologram* Hologram = Old.Pop(EAllowShrinking::No).Get())
+			{
+				Hologram->Destroy();
+			}
+		}
+		Spare.CreateIterator().RemoveCurrent();
+	}
+	return true;
 }
 
 void AAreaActionsPreview::Clear()
 {
 	FAreaActionsModTime ModTime;
+	Begin();
 	for (const TPair<TObjectPtr<UStaticMesh>, TObjectPtr<UInstancedStaticMeshComponent>>& Entry : Meshes)
 	{
 		if (Entry.Value)
@@ -171,16 +228,18 @@ void AAreaActionsPreview::Clear()
 		}
 	}
 	Meshes.Reset();
-	for (AFGHologram* Hologram : Holograms)
+	Parts.Reset();
+	for (const TPair<int32, TArray<TWeakObjectPtr<AFGHologram>>>& Old : Spare)
 	{
-		if (IsValid(Hologram))
+		for (const TWeakObjectPtr<AFGHologram>& Hologram : Old.Value)
 		{
-			Hologram->Destroy();
+			if (Hologram.IsValid())
+			{
+				Hologram->Destroy();
+			}
 		}
 	}
-	Holograms.Reset();
-	LiveGhosts -= Ghosts;
-	Ghosts = 0;
+	Spare.Reset();
 }
 
 void AAreaActionsPreview::EndPlay(const EEndPlayReason::Type Reason)
@@ -260,41 +319,47 @@ void UAreaActionPlaceCopies::Open()
 	Opened();
 }
 
-void UAreaActionPlaceCopies::PlanCopies(const FAreaActionsPlacement& Placement, TArray<AreaActionsBuildings::FPlanned>& Out) const
+void UAreaActionPlaceCopies::ShowNote(const FText& Title, const FText& Text) const
 {
-	TArray<AreaActionsBuildings::FPlanned> Planned;
-	AreaActionsBuildings::Plan(Buildings, Frame, Placement, AreaActionsJobs::GetMaxSpawn(), Planned);
-	// Over the limit the server refuses the request: the plan as it is says so, without reading the standing buildings
-	if (Planned.Num() > AreaActionsJobs::GetMaxSpawn())
+	// The game's popup without ending the action: the window stays for other numbers
+	const AAreaActionBase* Shell = GetShell();
+	if (APlayerController* Player = Shell ? Cast<APlayerController>(Shell->GetOwner()) : nullptr)
 	{
-		Out = MoveTemp(Planned);
-		return;
+		UE_LOG(LogAreaActionsCpp, Display, TEXT("%s note '%s': %s"), *GetClass()->GetName(), *Title.ToString(), *Text.ToString());
+		UFGBlueprintFunctionLibrary::AddPopupWithCloseDelegate(Player, Title, Text, FPopupClosed(), PID_OK);
 	}
-	AreaActionsBuildings::DropDuplicates(GetShell()->GetWorld(), Buildings, Planned, Out);
 }
 
-void UAreaActionPlaceCopies::ShowPreview(const FAreaActionsPlacement& Placement)
+FText UAreaActionPlaceCopies::AlreadyThereText() const
+{
+	return IsFill() ? LOCTEXT("FillAlreadyThere", "Nothing would be built: the same buildings already stand in every place. Change the copies, the gap or the ramp, or use \"Fill to location\".")
+		: LOCTEXT("CopyAlreadyThere", "Nothing would be built: the same buildings already stand in every place. Change the offset or use \"Paste to location\".");
+}
+
+void UAreaActionPlaceCopies::ShowPreview(const FAreaActionsPlacement& Placement, bool bPressed)
 {
 	FAreaActionsModTime ModTime;
 	AAreaActionBase* Shell = GetActiveShell();
-	if (!Shell)
+	if (!Shell || bSent)
 	{
 		return;
 	}
-	TArray<AreaActionsBuildings::FPlanned> Copies;
-	PlanCopies(Placement, Copies);
-	if (const int32 Limit = AreaActionsJobs::GetMaxSpawn(); Copies.Num() > Limit)
+	bPreviewPressed = bPressed;
+	const int32 Limit = AreaActionsJobs::GetMaxSpawn();
+	AreaActionsBuildings::Plan(Buildings, Frame, Placement, Limit, Planned);
+	// Over the limit the server refuses the request: the plan as it is says so, without reading the standing buildings
+	if (Planned.Num() > Limit)
 	{
+		bPreviewBusy = false;
 		if (Preview)
 		{
 			Preview->Clear();
 		}
 		UE_LOG(LogAreaActionsCpp, Display, TEXT("%s preview: over %d copies"), *GetClass()->GetName(), Limit);
-		// The game's popup without ending the action: the window stays for other numbers
-		if (APlayerController* Player = Cast<APlayerController>(Shell->GetOwner()))
+		if (bPressed)
 		{
-			UFGBlueprintFunctionLibrary::AddPopupWithCloseDelegate(Player, LOCTEXT("PreviewTooManyTitle", "Too many to preview"),
-				FText::Format(LOCTEXT("PreviewTooMany", "More than {Limit} buildings asked, at most {Limit} at once."), FFormatNamedArguments{ { TEXT("Limit"), Limit } }), FPopupClosed(), PID_OK);
+			ShowNote(LOCTEXT("PreviewTooManyTitle", "Too many to preview"),
+				FText::Format(LOCTEXT("PreviewTooMany", "More than {Limit} buildings asked, at most {Limit} at once."), FFormatNamedArguments{ { TEXT("Limit"), Limit } }));
 		}
 		return;
 	}
@@ -304,11 +369,39 @@ void UAreaActionPlaceCopies::ShowPreview(const FAreaActionsPlacement& Placement)
 		Parameters.Owner = Shell;
 		Preview = Shell->GetWorld()->SpawnActor<AAreaActionsPreview>(Parameters);
 	}
-	if (Preview)
+	Duplicates = AreaActionsBuildings::FDuplicates();
+	bDuplicatesDropped = false;
+	bPreviewBusy = Preview != nullptr;
+	StepPreview();
+}
+
+void UAreaActionPlaceCopies::StepPreview()
+{
+	FAreaActionsModTime ModTime;
+	AAreaActionBase* Shell = GetActiveShell();
+	if (!Shell || !bPreviewBusy || !Preview)
 	{
-		Preview->Show(Buildings, Copies);
-		UE_LOG(LogAreaActionsCpp, Display, TEXT("%s preview: %d ghosts, %d of them holograms"), *GetClass()->GetName(), Preview->GetGhosts(), Preview->GetHolograms());
+		return;
 	}
+	const double EndTime = FPlatformTime::Seconds() + PreviewSliceMs / 1000.0;
+	if (!bDuplicatesDropped && Duplicates.Step(Shell->GetWorld(), Buildings, Planned, Copies, nullptr, EndTime))
+	{
+		bDuplicatesDropped = true;
+		Preview->Begin();
+		if (bPreviewPressed && Copies.IsEmpty() && !Planned.IsEmpty())
+		{
+			ShowNote(LOCTEXT("PreviewNoneTitle", "Nothing to preview"), AlreadyThereText());
+		}
+	}
+	if (bDuplicatesDropped && Preview->Show(Buildings, Copies, EndTime))
+	{
+		bPreviewBusy = false;
+		UE_LOG(LogAreaActionsCpp, Display, TEXT("%s preview: %d ghosts, %d of them holograms"), *GetClass()->GetName(), Preview->GetGhosts(), Preview->GetHolograms());
+		return;
+	}
+	// One step a frame, also when a new preview began while this one was under way
+	Shell->GetWorldTimerManager().ClearTimer(PreviewTimer);
+	PreviewTimer = Shell->GetWorldTimerManager().SetTimerForNextTick(FTimerDelegate::CreateUObject(this, &UAreaActionPlaceCopies::StepPreview));
 }
 
 void UAreaActionPlaceCopies::Send(const FAreaActionsPlacement& Placement, bool bUseCost)
@@ -326,6 +419,8 @@ void UAreaActionPlaceCopies::Send(const FAreaActionsPlacement& Placement, bool b
 		return;
 	}
 	// The ghosts go: the copies themselves come
+	bSent = true;
+	bPreviewBusy = false;
 	if (Preview)
 	{
 		Preview->Clear();
@@ -379,6 +474,7 @@ void UAreaActionPlaceCopies::Canceled()
 void UAreaActionPlaceCopies::End()
 {
 	FAreaActionsModTime ModTime;
+	bPreviewBusy = false;
 	if (Preview)
 	{
 		Preview->Destroy();
@@ -417,6 +513,9 @@ void UAreaActionPlaceCopies::OnResult(const FAreaActionsResult& Result)
 	}
 	case EAreaActionsResultCode::NothingInArea:
 		Shell->ShowMessage(Failed, LOCTEXT("NoBuildings", "No buildings in the area"));
+		return;
+	case EAreaActionsResultCode::AlreadySet:
+		Shell->ShowMessage(Failed, AlreadyThereText());
 		return;
 	case EAreaActionsResultCode::MissingItems:
 	{
@@ -501,6 +600,21 @@ bool UAreaActionCopy::BindWindow()
 {
 	return AAreaActionBase::BindWindowEvent(Window, TEXT("OkClicked"), this, GET_FUNCTION_NAME_CHECKED(UAreaActionCopy, Ok))
 		&& AAreaActionBase::BindWindowEvent(Window, TEXT("Preview"), this, GET_FUNCTION_NAME_CHECKED(UAreaActionCopy, PreviewClicked));
+}
+
+void UAreaActionCopy::Opened()
+{
+	// The first copy stands beside what is built in the area, along the area's X axis: with an offset of 0 every copy falls onto its original
+	const double Beside = FMath::Max(1.0, FMath::CeilToDouble(Frame.PatternSize.X / 100.0));
+	CallWindow(TEXT("SetData"), [Beside](UFunction* Function, uint8* Params)
+	{
+		FVector* Delta = StructParam<FVector>(Function, Params, TEXT("Delta"));
+		if (Delta)
+		{
+			*Delta = FVector(Beside, 0.0, 0.0);
+		}
+		return Delta != nullptr;
+	}, [](UFunction*, const uint8*) {});
 }
 
 FAreaActionsPlacement UAreaActionCopy::MakePlacement(const FVector& Delta, const FRotator& DeltaRotation) const
@@ -663,6 +777,8 @@ void UAreaActionFill::Ok(FVector Border, FIntVector Amount, FVector Ramp, bool U
 
 void UAreaActionFill::PreviewClicked(FVector Border, FIntVector Amount, FVector Ramp)
 {
+	// The fields' own change (the click took the focus from one) is shown with it
+	bFieldsChanged = false;
 	ShowPreview(MakePlacement(Border, Amount, Ramp));
 }
 
@@ -722,6 +838,17 @@ void UAreaActionFill::OnClick(bool bRight)
 	ShowWindow();
 }
 
+void UAreaActionFill::PreviewFields()
+{
+	FVector Border, Ramp;
+	FIntVector Amount;
+	if (bFieldsChanged && GetActiveShell() && GetData(Border, Amount, Ramp))
+	{
+		ShowPreview(MakePlacement(Border, Amount, Ramp), false);
+	}
+	bFieldsChanged = false;
+}
+
 void UAreaActionFill::UpdateRamp()
 {
 	AAreaActionBase* Shell = GetActiveShell();
@@ -734,6 +861,11 @@ void UAreaActionFill::UpdateRamp()
 	// The original's UpdateRamp: the arrows lean by the ramp's angle over one pattern, towards the side the copies go
 	const double AngleX = FMath::RadiansToDegrees(FMath::Atan(Ramp.X / FMath::Max(1.0, Frame.PatternSize.X)));
 	const double AngleY = FMath::RadiansToDegrees(FMath::Atan(Ramp.Y / FMath::Max(1.0, Frame.PatternSize.Y)));
+	if (!bFieldsChanged)
+	{
+		bFieldsChanged = true;
+		Shell->GetWorldTimerManager().SetTimerForNextTick(FTimerDelegate::CreateUObject(this, &UAreaActionFill::PreviewFields));
+	}
 	TInlineComponentArray<USceneComponent*> Components(Shell);
 	for (USceneComponent* Component : Components)
 	{

@@ -6,15 +6,22 @@
 #include "Blueprint/WidgetTree.h"
 #include "Brushes/SlateRoundedBoxBrush.h"
 #include "Components/Border.h"
+#include "Components/Button.h"
 #include "Components/HorizontalBox.h"
 #include "Components/HorizontalBoxSlot.h"
+#include "Components/Image.h"
 #include "Components/Spacer.h"
 #include "Components/TextBlock.h"
 #include "Components/VerticalBox.h"
 #include "Components/VerticalBoxSlot.h"
 #include "Engine/GameInstance.h"
+#include "Engine/Texture2D.h"
 #include "GameFramework/Character.h"
+#include "HAL/PlatformProcess.h"
+#include "ImageUtils.h"
+#include "Interfaces/IPluginManager.h"
 #include "Kismet/GameplayStatics.h"
+#include "Misc/CommandLine.h"
 #include "ModLoading/ModLoadingLibrary.h"
 
 #define LOCTEXT_NAMESPACE "AreaActions"
@@ -24,6 +31,35 @@ namespace
 	enum EMark { MarkFly, MarkHelp, MarkStates, MarkActions, MarkCount };
 	// The Blueprint lists that say which help steps point at which part, in EMark order
 	const TCHAR* const MarkLists[MarkCount] = { TEXT("FlyMessagesIdx"), TEXT("HelpToSeeAgainMessagesIdx"), TEXT("AreaBuildMessagesIdx"), TEXT("ActionsMessagesIdx") };
+
+	// The only addresses the mod opens: the author's Discord profile and the mod's public Trello board
+	const TCHAR* const DiscordUrl = TEXT("https://discord.com/users/156876867691872256");
+	const TCHAR* const TrelloUrl = TEXT("https://trello.com/b/ZQ3dgqzF/area-actions-reborn");
+
+	void OpenLink(const TCHAR* Url)
+	{
+		UAreaActionsPopupBase::LastLink = Url;
+		FString Test, Error;
+		const bool bOpen = !IsRunningDedicatedServer() && !FParse::Value(FCommandLine::Get(), TEXT("AATest="), Test);
+		// The shell takes the player's browser for https; LaunchURL on Windows takes the one set for http, so it is only the fallback
+		if (bOpen && !FPlatformProcess::LaunchFileInDefaultExternalApplication(Url, nullptr, ELaunchVerb::Open, false))
+		{
+			FPlatformProcess::LaunchURL(Url, nullptr, &Error);
+		}
+		UE_LOG(LogAreaActionsCpp, Display, TEXT("Menu: link %s, %s%s"), Url, bOpen ? TEXT("opened in the browser") : TEXT("no browser opened (test mode or server)"), *Error);
+	}
+
+	// A white brand icon from the mod's Resources, as it comes. Only the window's image holds it, so it loads again for the next window
+	UTexture2D* LoadIcon(const TCHAR* File)
+	{
+		const TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("AreaActionsReborn"));
+		UTexture2D* Icon = Plugin ? FImageUtils::ImportFileAsTexture2D(Plugin->GetBaseDir() / TEXT("Resources") / File) : nullptr;
+		if (!Icon)
+		{
+			UE_LOG(LogAreaActionsCpp, Warning, TEXT("Menu: no icon %s"), File);
+		}
+		return Icon;
+	}
 
 	template <typename TValue, typename TInner>
 	TArray<TValue> ReadArray(const UObject* Object, const TCHAR* Name, TFunctionRef<TValue(const TInner*, const void*)> Read)
@@ -69,6 +105,61 @@ namespace
 		}
 		return FText::GetEmpty();
 	}
+}
+
+FString UAreaActionsPopupBase::LastLink;
+
+void UAreaActionsPopupBase::DiscordClicked()
+{
+	OpenLink(DiscordUrl);
+}
+
+void UAreaActionsPopupBase::TrelloClicked()
+{
+	OpenLink(TrelloUrl);
+}
+
+UButton* UAreaActionsPopupBase::AddLink(UVerticalBox* Footer, FName Name, const FText& Ask, const FText& Word, const FText& Tip, const TCHAR* IconFile)
+{
+	UWidgetTree* Tree = WidgetTree;
+	UHorizontalBox* Line = Tree->ConstructWidget<UHorizontalBox>();
+	UTextBlock* AskText = AreaActionsUI::MakeText(Tree, Ask, 12.0f, TEXT("Default"), FLinearColor(0.79f, 0.79f, 0.78f, 1.0f));
+	AskText->SetAutoWrapText(false);
+	UHorizontalBoxSlot* AskSlot = Line->AddChildToHorizontalBox(AskText);
+	AskSlot->SetVerticalAlignment(VAlign_Center);
+	AskSlot->SetPadding(FMargin(0.0f, 0.0f, 8.0f, 0.0f));
+	UButton* Link = Tree->ConstructWidget<UButton>(UButton::StaticClass(), Name);
+	FButtonStyle Style;
+	Style.SetNormal(FSlateRoundedBoxBrush(AreaActionsUI::Dark, 3.0f));
+	Style.SetHovered(FSlateRoundedBoxBrush(AreaActionsUI::Dark * 2.0f, 3.0f));
+	Style.SetPressed(FSlateRoundedBoxBrush(AreaActionsUI::Orange, 3.0f));
+	Style.SetNormalPadding(FMargin(8.0f, 3.0f));
+	Style.SetPressedPadding(FMargin(8.0f, 3.0f));
+	Link->SetStyle(Style);
+	Link->SetCursor(EMouseCursor::Hand);
+	Link->SetToolTipText(Tip);
+	UHorizontalBox* Content = Tree->ConstructWidget<UHorizontalBox>();
+	if (UTexture2D* Icon = LoadIcon(IconFile))
+	{
+		constexpr double Height = 16.0;
+		FSlateBrush Brush;
+		Brush.SetResourceObject(Icon);
+		Brush.ImageSize = FVector2D(Height * Icon->GetSizeX() / FMath::Max(1, Icon->GetSizeY()), Height);
+		UImage* Image = Tree->ConstructWidget<UImage>(UImage::StaticClass(), *(Name.ToString() + TEXT("Icon")));
+		Image->SetBrush(Brush);
+		UHorizontalBoxSlot* IconSlot = Content->AddChildToHorizontalBox(Image);
+		IconSlot->SetVerticalAlignment(VAlign_Center);
+		IconSlot->SetPadding(FMargin(0.0f, 0.0f, 6.0f, 0.0f));
+	}
+	UTextBlock* WordText = AreaActionsUI::MakeText(Tree, Word, 12.0f);
+	WordText->SetAutoWrapText(false);
+	Content->AddChildToHorizontalBox(WordText)->SetVerticalAlignment(VAlign_Center);
+	Link->AddChild(Content);
+	Line->AddChildToHorizontalBox(Link)->SetVerticalAlignment(VAlign_Center);
+	UVerticalBoxSlot* LineSlot = Footer->AddChildToVerticalBox(Line);
+	LineSlot->SetHorizontalAlignment(HAlign_Right);
+	LineSlot->SetPadding(FMargin(0.0f, 4.0f, 0.0f, 0.0f));
+	return Link;
 }
 
 FText UAreaActionsPopupBase::GetTitle() const
@@ -201,6 +292,16 @@ UWidget* UAreaActionsPopupBase::BuildContent()
 	TutorialBox->SetContent(Steps);
 	TutorialBox->SetVisibility(ESlateVisibility::Collapsed);
 	Root->AddChildToVerticalBox(TutorialBox)->SetPadding(FMargin(0.0f, 10.0f, 0.0f, 0.0f));
+
+	// Bottom right, under the lists and the help
+	UVerticalBox* Footer = Tree->ConstructWidget<UVerticalBox>(UVerticalBox::StaticClass(), TEXT("Links"));
+	AddLink(Footer, TEXT("DiscordLink"), LOCTEXT("DiscordAsk", "Bug report or idea? Find me on"), INVTEXT("Discord"), LOCTEXT("DiscordTip", "Opens the author's Discord profile in your browser"),
+		TEXT("Discord-Symbol-White.png"))->OnClicked.AddDynamic(this, &UAreaActionsPopupBase::DiscordClicked);
+	AddLink(Footer, TEXT("TrelloLink"), LOCTEXT("TrelloAsk", "Follow Area Actions Reborn's progress on"), INVTEXT("Trello"), LOCTEXT("TrelloTip", "Opens the mod's Trello board in your browser"),
+		TEXT("Trello_icon.png"))->OnClicked.AddDynamic(this, &UAreaActionsPopupBase::TrelloClicked);
+	UVerticalBoxSlot* FooterSlot = Root->AddChildToVerticalBox(Footer);
+	FooterSlot->SetHorizontalAlignment(HAlign_Right);
+	FooterSlot->SetPadding(FMargin(0.0f, 6.0f, 4.0f, 0.0f));
 
 	UpdateFlyText();
 	UpdateTutorial();

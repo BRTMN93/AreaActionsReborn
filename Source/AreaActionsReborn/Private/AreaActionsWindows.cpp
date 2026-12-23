@@ -32,6 +32,16 @@ namespace
 		return Property ? Cast<UEditableText>(Property->GetObjectPropertyValue_InContainer(Box)) : nullptr;
 	}
 
+	void SetTip(UWidget* Row, const FText& Tip)
+	{
+		if (!Tip.IsEmpty())
+		{
+			// The whole row answers to the mouse, its label too
+			Row->SetVisibility(ESlateVisibility::Visible);
+			Row->SetToolTipText(Tip);
+		}
+	}
+
 	FText Number(double Value, bool bFloat)
 	{
 		FNumberFormattingOptions Options;
@@ -122,10 +132,11 @@ void UAreaActionsRecipeWindow::RecipeClicked(int32 Index, UUserWidget* Button)
 
 // ---- Copy and Fill: shared ----
 
-UWidget* UAreaActionsPlaceWindow::MakeField(FName Name, const FText& Label, const FLinearColor& LabelColor, const FField& Field)
+UWidget* UAreaActionsPlaceWindow::MakeField(FName Name, const FText& Label, const FLinearColor& LabelColor, const FField& Field, const FText& Tip)
 {
 	UWidgetTree* Tree = WidgetTree;
 	UHorizontalBox* Row = Tree->ConstructWidget<UHorizontalBox>();
+	SetTip(Row, Tip);
 	USizeBox* LabelSize = Tree->ConstructWidget<USizeBox>();
 	LabelSize->SetWidthOverride(28.0f);
 	UTextBlock* Text = AreaActionsUI::MakeText(Tree, Label, 16.0f, TEXT("Bold"), LabelColor);
@@ -139,6 +150,7 @@ UWidget* UAreaActionsPlaceWindow::MakeField(FName Name, const FText& Label, cons
 		AreaActionsUI::SetBool(Box, TEXT("isSearchbar"), false);
 		AreaActionsUI::SetBool(Box, TEXT("mShowGamepadHint"), false);
 		AreaActionsUI::Bind(Box, TEXT("OnTextComitted"), this, GET_FUNCTION_NAME_CHECKED(UAreaActionsPlaceWindow, FieldCommitted));
+		AreaActionsUI::Bind(Box, TEXT("OnTextChanged"), this, GET_FUNCTION_NAME_CHECKED(UAreaActionsPlaceWindow, FieldTyped));
 		UHorizontalBoxSlot* BoxSlot = Row->AddChildToHorizontalBox(Box);
 		BoxSlot->SetSize(FSlateChildSize(ESlateSizeRule::Fill));
 		FField Stored = Field;
@@ -154,6 +166,7 @@ UWidget* UAreaActionsPlaceWindow::MakeCostAndDistance()
 	UVerticalBox* Box = Tree->ConstructWidget<UVerticalBox>();
 	Box->AddChildToVerticalBox(AreaActionsUI::MakeHeading(Tree, LOCTEXT("CostHeading", "Build cost")));
 	UHorizontalBox* CostRow = Tree->ConstructWidget<UHorizontalBox>();
+	SetTip(CostRow, LOCTEXT("UseCostTip", "On, every new building takes its normal build cost in items, so 20 copies of a wall cost as much as 20 walls; off, they are free."));
 	CostToggle = AreaActionsUI::MakeGame(Tree, AreaActionsUI::TogglePath, TEXT("UseBuildCost"));
 	if (CostToggle)
 	{
@@ -172,6 +185,7 @@ UWidget* UAreaActionsPlaceWindow::MakeCostAndDistance()
 
 	// The container distance: the game's options slider (a bar filled to the value, the value's field beside it)
 	UHorizontalBox* DistanceRow = Tree->ConstructWidget<UHorizontalBox>();
+	SetTip(DistanceRow, LOCTEXT("MaxDistanceTip", "How far from you a container may stand, in metres, to give items for the build cost: 50 uses the containers up to 50 m away, 0 uses none."));
 	UHorizontalBoxSlot* DistanceLabel = DistanceRow->AddChildToHorizontalBox(AreaActionsUI::MakeText(Tree, LOCTEXT("MaxDistance", "Max container distance"), 14.0f));
 	DistanceLabel->SetVerticalAlignment(VAlign_Center);
 	DistanceLabel->SetPadding(FMargin(0.0f, 0.0f, 12.0f, 0.0f));
@@ -316,7 +330,12 @@ void UAreaActionsPlaceWindow::FieldCommitted(FText Text, uint8 CommitMethod)
 			DistanceBar->SetPercent(static_cast<float>(Metres * 100.0 / Top));
 		}
 	}
-	FieldChanged(NAME_None);
+	FieldChanged();
+}
+
+void UAreaActionsPlaceWindow::FieldTyped(FText Text)
+{
+	FieldChanged();
 }
 
 void UAreaActionsPlaceWindow::DistanceSlid(float Value)
@@ -496,9 +515,9 @@ UWidget* UAreaActionsFillWindow::BuildContent()
 		ColumnSlot->SetPadding(FMargin(0.0f, 0.0f, bLast ? 0.0f : 16.0f, 0.0f));
 		return Box;
 	};
-	auto Add = [this](UVerticalBox* Box, FName Name, const TCHAR* Axis, const FLinearColor& Color, const FField& Field)
+	auto Add = [this](UVerticalBox* Box, FName Name, const TCHAR* Axis, const FLinearColor& Color, const FField& Field, const FText& Tip)
 	{
-		Box->AddChildToVerticalBox(MakeField(Name, FText::FromString(Axis), Color, Field))->SetPadding(FMargin(0.0f, 0.0f, 0.0f, 6.0f));
+		Box->AddChildToVerticalBox(MakeField(Name, FText::FromString(Axis), Color, Field, Tip))->SetPadding(FMargin(0.0f, 0.0f, 0.0f, 6.0f));
 	};
 	FField Count;
 	Count.bFloat = false;
@@ -508,17 +527,17 @@ UWidget* UAreaActionsFillWindow::BuildContent()
 	Count.Min = -1.0e6;
 	Count.Max = 1.0e6;
 	UVerticalBox* Amount = Column(LOCTEXT("FillAmount", "Copies (minus: back)"), false);
-	Add(Amount, TEXT("XAmount"), TEXT("X"), Red, Count);
-	Add(Amount, TEXT("YAmount"), TEXT("Y"), Green, Count);
-	Add(Amount, TEXT("ZAmount"), TEXT("Z"), Blue, Count);
+	Add(Amount, TEXT("XAmount"), TEXT("X"), Red, Count, LOCTEXT("XAmountTip", "How many times the marked buildings stand in a row along the red X arrow, the original included: 3 builds 2 copies, -3 builds them the other way."));
+	Add(Amount, TEXT("YAmount"), TEXT("Y"), Green, Count, LOCTEXT("YAmountTip", "How many times the marked buildings stand in a row along the green Y arrow, the original included: 2 builds 1 copy, -2 builds it the other way."));
+	Add(Amount, TEXT("ZAmount"), TEXT("Z"), Blue, Count, LOCTEXT("ZAmountTip", "How many times the marked buildings stand on top of each other, the original included: 2 builds 1 copy above, -2 builds it below."));
 	FField Metres;
 	UVerticalBox* Border = Column(LOCTEXT("FillBorder", "Gap between copies (m)"), false);
-	Add(Border, TEXT("XBorder"), TEXT("X"), Red, Metres);
-	Add(Border, TEXT("YBorder"), TEXT("Y"), Green, Metres);
-	Add(Border, TEXT("ZBorder"), TEXT("Z"), Blue, Metres);
+	Add(Border, TEXT("XBorder"), TEXT("X"), Red, Metres, LOCTEXT("XBorderTip", "The free space between two copies along the red X arrow, in metres: 1 leaves a gap of 1 m, 0 puts them side by side."));
+	Add(Border, TEXT("YBorder"), TEXT("Y"), Green, Metres, LOCTEXT("YBorderTip", "The free space between two copies along the green Y arrow, in metres: 1 leaves a gap of 1 m, 0 puts them side by side."));
+	Add(Border, TEXT("ZBorder"), TEXT("Z"), Blue, Metres, LOCTEXT("ZBorderTip", "The free space between two copies above each other, in metres: 1 leaves a gap of 1 m, 0 puts one right on top of the other."));
 	UVerticalBox* Ramp = Column(LOCTEXT("FillRamp", "Ramp (m per copy)"), true);
-	Add(Ramp, TEXT("XRamp"), TEXT("X"), Red, Metres);
-	Add(Ramp, TEXT("YRamp"), TEXT("Y"), Green, Metres);
+	Add(Ramp, TEXT("XRamp"), TEXT("X"), Red, Metres, LOCTEXT("XRampTip", "How much higher each next copy along the red X arrow stands, in metres: 1 makes every copy 1 m higher than the one before, -1 makes it 1 m lower."));
+	Add(Ramp, TEXT("YRamp"), TEXT("Y"), Green, Metres, LOCTEXT("YRampTip", "How much higher each next copy along the green Y arrow stands, in metres: 1 makes every copy 1 m higher than the one before, -1 makes it 1 m lower."));
 	for (const TPair<FName, FField>& Entry : Fields)
 	{
 		SetNumber(Entry.Key, Entry.Value.Default);
@@ -555,7 +574,7 @@ void UAreaActionsFillWindow::SetData(FIntVector Amount)
 	SetNumber(TEXT("ZAmount"), Amount.Z);
 }
 
-void UAreaActionsFillWindow::FieldChanged(FName Field)
+void UAreaActionsFillWindow::FieldChanged()
 {
 	UpdateIndicatorRamp.Broadcast();
 }

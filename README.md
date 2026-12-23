@@ -18,6 +18,13 @@ This is a port of [Area Actions](https://github.com/mircearoata/SatisfactoryArea
 Update 8. The logic moved from Blueprints into a C++ module that runs every action on the server, in slices, so that large areas do not
 freeze the game.
 
+## Questions, bugs, ideas
+
+The tool's menu has two links in its bottom right corner, both open in your browser:
+
+- **Discord**: the author's [profile](https://discord.com/users/156876867691872256), for bug reports and ideas.
+- **Trello**: the mod's public [board](https://trello.com/b/ZQ3dgqzF/area-actions-reborn), with what is planned, in progress and done.
+
 ## Requirements
 
 - Satisfactory 1.x, changelist 520140 or newer

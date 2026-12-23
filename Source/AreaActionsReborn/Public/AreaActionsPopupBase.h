@@ -41,15 +41,24 @@ public:
 	void StateClicked(int32 Index, UUserWidget* Button);
 	UFUNCTION()
 	void ActionClicked(int32 Index, UUserWidget* Button);
+	UFUNCTION()
+	void DiscordClicked();
+	UFUNCTION()
+	void TrelloClicked();
+
+	// The address of the link clicked last in this process (the test mode checks it; there no browser opens)
+	static FString LastLink;
 
 protected:
 	virtual UWidget* BuildContent() override;
 	virtual FText GetWindowTitle() const override { return GetTitle(); }
-	virtual FVector2D GetWindowSize() const override { return FVector2D(960.0, 820.0); }
+	virtual FVector2D GetWindowSize() const override { return FVector2D(960.0, 880.0); }
 
 private:
 	void UpdateTutorial();
 	void UpdateFlyText();
+	// A line of the footer: what for, then a button with the brand's icon and name
+	class UButton* AddLink(class UVerticalBox* Footer, FName Name, const FText& Ask, const FText& Word, const FText& Tip, const TCHAR* IconFile);
 	// One of the Blueprint's dispatchers with its one parameter
 	void Broadcast(FName Dispatcher, TFunctionRef<void(FProperty*, void*)> SetParam);
 

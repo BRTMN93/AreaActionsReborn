@@ -95,6 +95,9 @@ public:
 	// Widget_InputBox.OnTextComitted(Text, CommitMethod)
 	UFUNCTION()
 	void FieldCommitted(FText Text, uint8 CommitMethod);
+	// Widget_InputBox.OnTextChanged(Text): while the player types
+	UFUNCTION()
+	void FieldTyped(FText Text);
 	// BPW_ToggleButton.OnToggled(isOn)
 	UFUNCTION()
 	void CostToggled(bool bOn);
@@ -108,12 +111,13 @@ protected:
 
 	virtual void Canceled() override { WidgetCanceled.Broadcast(); }
 	virtual void NativeConstruct() override;
-	// A labelled field (the label in the axis's colour when it is an axis)
-	UWidget* MakeField(FName Name, const FText& Label, const FLinearColor& LabelColor, const FField& Field);
+	// A labelled field (the label in the axis's colour when it is an axis); Tip shows when the mouse is over it
+	UWidget* MakeField(FName Name, const FText& Label, const FLinearColor& LabelColor, const FField& Field, const FText& Tip = FText::GetEmpty());
 	UWidget* MakeCostAndDistance();
 	// The window hides while the player clicks into the world; the action shows it again
 	void HideForPick();
-	virtual void FieldChanged(FName Field) {}
+	// Some field has another number, also in the middle of the player's typing
+	virtual void FieldChanged() {}
 	void Normalize(FName Field);
 
 	UPROPERTY(Transient)
@@ -198,5 +202,5 @@ protected:
 	virtual UWidget* BuildContent() override;
 	virtual FText GetWindowTitle() const override;
 	virtual FVector2D GetWindowSize() const override { return FVector2D(900.0, 660.0); }
-	virtual void FieldChanged(FName Field) override;
+	virtual void FieldChanged() override;
 };
