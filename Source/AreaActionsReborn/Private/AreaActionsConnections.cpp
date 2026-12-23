@@ -502,7 +502,7 @@ namespace AreaActionsBuildings
 			// Only its words and colour are kept: nothing holds the actor
 			Out->FloorStop->FloorStop = nullptr;
 		}
-		if (!Out->bConnector && Out->Properties.IsEmpty() && Out->Links.IsEmpty())
+		if (!Out->bConnector && Out->Properties.IsEmpty() && Out->Links.IsEmpty() && Out->MaxWires.IsEmpty())
 		{
 			return nullptr;
 		}
