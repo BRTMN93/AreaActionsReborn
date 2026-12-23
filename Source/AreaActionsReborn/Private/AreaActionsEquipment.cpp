@@ -724,6 +724,8 @@ void AAreaActionsEquipment::StartWaitingAction()
 
 bool AAreaActionsEquipment::PressWall(UFunction* Function)
 {
+	// A notch of this frame first: the drag starts from where it left the limit
+	UpdateTurn();
 	FVector Point;
 	if (!CanMoveLimits() || !AimAtWall(Point))
 	{
