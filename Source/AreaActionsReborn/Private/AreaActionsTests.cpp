@@ -9678,6 +9678,7 @@ namespace
 		AddLayout(true);
 		TSharedRef<TArray<double>> Heights = MakeShared<TArray<double>>();
 		TSharedRef<double> LeastGap = MakeShared<double>(1000.0);
+		TSharedRef<bool> LineWithHelp = MakeShared<bool>(false);
 		const auto Height = [](const FRun& Self)
 		{
 			const UAreaActionsPopupBase* Popup = GetPopup(Self);
@@ -9699,10 +9700,12 @@ namespace
 		};
 		for (int32 Step = 0; Step < 20; ++Step)
 		{
-			R.Steps.Add([Heights, Height, Gap, LeastGap](FRun& Self)
+			R.Steps.Add([Heights, Height, Gap, LeastGap, LineWithHelp](FRun& Self)
 			{
 				if (TutorialShown(Self))
 				{
+					const UWidget* Line = GetPopup(Self)->GetWidgetFromName(TEXT("LinksLine"));
+					*LineWithHelp = *LineWithHelp || !Line || Line->IsVisible();
 					*LeastGap = FMath::Min(*LeastGap, Gap(Self, TEXT("TutorialWidget")));
 					Heights->Add(Height(Self));
 					Self.Step(FString::Printf(TEXT("help step %d: the window %.1f high, from the last action to the help %.1f"), Heights->Num(), Heights->Last(), Gap(Self, TEXT("TutorialWidget"))));
@@ -9712,13 +9715,16 @@ namespace
 			});
 			R.Steps.Add(WaitFrames(5));
 		}
-		R.Steps.Add([Heights, Height, Gap, LeastGap](FRun& Self)
+		R.Steps.Add([Heights, Height, Gap, LeastGap, LineWithHelp](FRun& Self)
 		{
 			const double Least = Heights->IsEmpty() ? 0.0 : FMath::Min(*Heights), Most = Heights->IsEmpty() ? 0.0 : FMath::Max(*Heights), Without = Height(Self);
 			Self.Check(Heights->Num() > 1 && Most - Least < 1.0 && Most <= 881.0, FString::Printf(TEXT("the window at the %d steps of the help: %.1f to %.1f high (at most 880)"), Heights->Num(), Least, Most));
 			Self.Check(!TutorialShown(Self) && Without > 300.0 && Without < Least - 50.0, FString::Printf(TEXT("without the help %.1f high"), Without));
 			// 17 is a list that does not scroll
 			Self.Check(*LeastGap >= 15.0, FString::Printf(TEXT("all actions show with the help, from the last one to the help at least %.1f"), *LeastGap));
+			const UWidget* Line = GetPopup(Self) ? GetPopup(Self)->GetWidgetFromName(TEXT("LinksLine")) : nullptr;
+			Self.Check(!*LineWithHelp && Line && Line->IsVisible() && Gap(Self, TEXT("LinksLine")) >= 0.0 && Line->GetCachedGeometry().GetLocalSize().Y <= 3.0f,
+				FString::Printf(TEXT("the line over the links: with the help %d (want 0), without it %d (want 1)"), *LineWithHelp, Line && Line->IsVisible()));
 			const double Free = Gap(Self, TEXT("Links"));
 			Self.Check(Free >= 0.0 && Free <= 40.0, FString::Printf(TEXT("from the last action to the links %.1f (0 to 40)"), Free));
 			return EStep::Next;

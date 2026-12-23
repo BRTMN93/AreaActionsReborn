@@ -63,6 +63,8 @@ namespace AreaActionsUI
 	UUserWidget* MakeScroll(UWidgetTree* Tree, UVerticalBox*& OutBox, FName Name = NAME_None);
 	// The game's section heading: bold text over a thin line
 	UWidget* MakeHeading(UWidgetTree* Tree, const FText& Text);
+	// That thin orange line alone
+	UWidget* MakeLine(UWidgetTree* Tree, FName Name = NAME_None);
 
 	// Simulates the click of a game button (its OnClicked dispatcher, as its inner button sends it); for the test mode
 	bool Click(UUserWidget* Button);

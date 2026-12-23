@@ -251,18 +251,23 @@ namespace AreaActionsUI
 		return Scroll;
 	}
 
+	UWidget* MakeLine(UWidgetTree* Tree, FName Name)
+	{
+		UImage* Line = Tree->ConstructWidget<UImage>();
+		Line->SetColorAndOpacity(Orange);
+		// The image's own desired size override does not hold in the game (a 32 px bar): the size box keeps the line thin
+		USizeBox* LineSize = Tree->ConstructWidget<USizeBox>(USizeBox::StaticClass(), Name);
+		LineSize->SetHeightOverride(2.0f);
+		LineSize->AddChild(Line);
+		return LineSize;
+	}
+
 	UWidget* MakeHeading(UWidgetTree* Tree, const FText& Text)
 	{
 		UVerticalBox* Box = Tree->ConstructWidget<UVerticalBox>();
 		UTextBlock* Title = MakeText(Tree, Text, 14.0f, TEXT("Bold"), FLinearColor(0.79f, 0.79f, 0.78f, 1.0f));
 		Box->AddChildToVerticalBox(Title)->SetPadding(FMargin(4.0f, 0.0f, 4.0f, 4.0f));
-		UImage* Line = Tree->ConstructWidget<UImage>();
-		Line->SetColorAndOpacity(Orange);
-		// The image's own desired size override does not hold in the game (a 32 px bar): the size box keeps the line thin
-		USizeBox* LineSize = Tree->ConstructWidget<USizeBox>();
-		LineSize->SetHeightOverride(2.0f);
-		LineSize->AddChild(Line);
-		Box->AddChildToVerticalBox(LineSize)->SetPadding(FMargin(0.0f, 0.0f, 0.0f, 6.0f));
+		Box->AddChildToVerticalBox(MakeLine(Tree))->SetPadding(FMargin(0.0f, 0.0f, 0.0f, 6.0f));
 		return Box;
 	}
 

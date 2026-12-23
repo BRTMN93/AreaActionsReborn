@@ -307,6 +307,10 @@ UWidget* UAreaActionsPopupBase::BuildContent()
 	TutorialBox->SetVisibility(ESlateVisibility::Collapsed);
 	Root->AddChildToVerticalBox(TutorialBox)->SetPadding(FMargin(0.0f, 6.0f, 0.0f, 0.0f));
 
+	// Between the lists and the links, while the help's own frame is not there
+	LinksLine = AreaActionsUI::MakeLine(Tree, TEXT("LinksLine"));
+	Root->AddChildToVerticalBox(LinksLine)->SetPadding(FMargin(4.0f, 4.0f, 4.0f, 4.0f));
+
 	// Bottom right, under the lists and the help
 	UVerticalBox* Footer = Tree->ConstructWidget<UVerticalBox>(UVerticalBox::StaticClass(), TEXT("Links"));
 	AddLink(Footer, TEXT("DiscordLink"), LOCTEXT("DiscordAsk", "Bug report or idea? Find me on"), INVTEXT("Discord"), LOCTEXT("DiscordTip", "Opens the author's Discord profile in your browser"),
@@ -448,6 +452,10 @@ void UAreaActionsPopupBase::UpdateTutorial()
 	if (TutorialBox)
 	{
 		TutorialBox->SetVisibility(bShown ? ESlateVisibility::Visible : ESlateVisibility::Collapsed);
+	}
+	if (LinksLine)
+	{
+		LinksLine->SetVisibility(bShown ? ESlateVisibility::Collapsed : ESlateVisibility::HitTestInvisible);
 	}
 	if (TutorialTextBlock)
 	{

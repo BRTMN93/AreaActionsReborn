@@ -68,6 +68,8 @@ private:
 	UPROPERTY(Transient)
 	TMap<TObjectPtr<UUserWidget>, TObjectPtr<UClass>> ActionButtons;
 	UPROPERTY(Transient)
+	TObjectPtr<UWidget> LinksLine;
+	UPROPERTY(Transient)
 	TObjectPtr<UUserWidget> FlyWidget;
 	UPROPERTY(Transient)
 	TObjectPtr<UUserWidget> NextWidget;
