@@ -29,6 +29,7 @@
 #include "FGSaveInterface.h"
 #include "FGTrain.h"
 #include "FGTrainStationIdentifier.h"
+#include "Net/NetPushModelHelpers.h"
 #include "Net/UnrealNetwork.h"
 #include "Resources/FGExtractableResourceInterface.h"
 #include "Resources/FGItemDescriptor.h"

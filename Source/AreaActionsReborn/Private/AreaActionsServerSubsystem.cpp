@@ -2,6 +2,7 @@
 #include "AreaActionsConfig.h"
 #include "AreaActionsLog.h"
 #include "AreaActionsRCO.h"
+#include "Buildables/FGBuildable.h"
 #include "FGPlayerController.h"
 #include "Engine/NetConnection.h"
 #include "EngineUtils.h"
