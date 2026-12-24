@@ -6775,9 +6775,13 @@ namespace
 			}
 			if (Foundations >= 3000)
 			{
-				// No room for the refund: all of it goes into a crate
+				// No room for the refund: all of it goes into a crate, a new one as the player's setting forbids to add to another
 				const APlayerController* Acting = Self.bMp && Self.bPeerActs ? Self.Peer.Get() : Self.GetPlayer();
-				const AFGCharacterPlayer* Character = Acting ? Cast<AFGCharacterPlayer>(Acting->GetPawn()) : nullptr;
+				AFGCharacterPlayer* Character = Acting ? Cast<AFGCharacterPlayer>(Acting->GetPawn()) : nullptr;
+				if (Character)
+				{
+					Character->Server_UpdateClientSettings_Implementation(Character->GetFlySpeedMultiplier(), Character->GetDismantleCratePlacementMode(), false);
+				}
 				UClass* Filler = LoadClass<UFGItemDescriptor>(nullptr, TEXT("/Game/FactoryGame/Resource/Parts/Silica/Desc_Silica.Desc_Silica_C"));
 				int32 Added = 0;
 				while (Character && Filler)
@@ -6789,8 +6793,7 @@ namespace
 						break;
 					}
 				}
-				Self.Check(Added > 0, FString::Printf(TEXT("the player's inventory filled with %d %s; crates may merge by the player's setting: %d"), Added, *GetNameSafe(Filler),
-					Character && Character->GetAllowDismantleCrateMerging()));
+				Self.Check(Added > 0 && !Character->GetAllowDismantleCrateMerging(), FString::Printf(TEXT("the player's inventory filled with %d %s, crates may not merge"), Added, *GetNameSafe(Filler)));
 			}
 			*Before = PlayerAndCrates(Self);
 			*Crates = CrateCount(Self);
@@ -6913,7 +6916,7 @@ namespace
 				}
 				Self.Check(SameCounts(Got, D->Expected), FString::Printf(TEXT("refund in the player's inventory and the game's crate: %s (want %s)"), *ItemsText(Got), *ItemsText(D->Expected)));
 				const int32 New = CrateCount(Self) - *Crates;
-				Self.Check(Foundations >= 3000 ? New == 1 : New <= 1, FString::Printf(TEXT("%d new crates (the game makes one when the inventory is full)"), New));
+				Self.Check(Foundations >= 3000 ? New == 1 : New <= 1, FString::Printf(TEXT("%d new crates (one when the inventory is full); crates may merge by the player's setting: %d"), New, GetCharacter(Self) && GetCharacter(Self)->GetAllowDismantleCrateMerging()));
 			}
 			return EStep::Next;
 		});
