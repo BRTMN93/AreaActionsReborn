@@ -6758,7 +6758,7 @@ namespace
 			}
 			return Count;
 		};
-		AddHost(R, [S, D, Before, Crates, CrateCount](FRun& Self)
+		AddHost(R, [S, D, Before, Crates, CrateCount, Foundations](FRun& Self)
 		{
 			RecordRefund(Self, *S, *D);
 			// Crates are no buildings: this one stays
@@ -6772,6 +6772,25 @@ namespace
 				{
 					D->Expected.FindOrAdd(Entry.Key) -= Entry.Value;
 				}
+			}
+			if (Foundations >= 3000)
+			{
+				// No room for the refund: all of it goes into a crate
+				const APlayerController* Acting = Self.bMp && Self.bPeerActs ? Self.Peer.Get() : Self.GetPlayer();
+				const AFGCharacterPlayer* Character = Acting ? Cast<AFGCharacterPlayer>(Acting->GetPawn()) : nullptr;
+				UClass* Filler = LoadClass<UFGItemDescriptor>(nullptr, TEXT("/Game/FactoryGame/Resource/Parts/Silica/Desc_Silica.Desc_Silica_C"));
+				int32 Added = 0;
+				while (Character && Filler)
+				{
+					const int32 Now = Character->GetInventory()->AddStack(FInventoryStack(UFGItemDescriptor::GetStackSize(Filler), Filler), true);
+					Added += Now;
+					if (Now <= 0)
+					{
+						break;
+					}
+				}
+				Self.Check(Added > 0, FString::Printf(TEXT("the player's inventory filled with %d %s; crates may merge by the player's setting: %d"), Added, *GetNameSafe(Filler),
+					Character && Character->GetAllowDismantleCrateMerging()));
 			}
 			*Before = PlayerAndCrates(Self);
 			*Crates = CrateCount(Self);
@@ -6875,7 +6894,7 @@ namespace
 				Self.MaxFrameMs, Most, Self.MaxModMs));
 			return EStep::Next;
 		});
-		AddChecks(R, [S, D, Before, Crates, CrateCount](FRun& Self)
+		AddChecks(R, [S, D, Before, Crates, CrateCount, Foundations](FRun& Self)
 		{
 			const int32 Actors = Algo::CountIf(S->Inside, [](const TWeakObjectPtr<AFGBuildable>& Weak) { return IsValid(Weak.Get()) && !Weak->GetIsDismantled(); });
 			int32 Lightweights = 0;
@@ -6893,7 +6912,8 @@ namespace
 					Got.FindOrAdd(Entry.Key) -= Entry.Value;
 				}
 				Self.Check(SameCounts(Got, D->Expected), FString::Printf(TEXT("refund in the player's inventory and the game's crate: %s (want %s)"), *ItemsText(Got), *ItemsText(D->Expected)));
-				Self.Check(CrateCount(Self) - *Crates <= 1, FString::Printf(TEXT("%d new crates (at most the game's one)"), CrateCount(Self) - *Crates));
+				const int32 New = CrateCount(Self) - *Crates;
+				Self.Check(Foundations >= 3000 ? New == 1 : New <= 1, FString::Printf(TEXT("%d new crates (the game makes one when the inventory is full)"), New));
 			}
 			return EStep::Next;
 		});

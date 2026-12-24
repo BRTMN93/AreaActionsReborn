@@ -386,7 +386,8 @@ struct UAreaActionSelectDismantle::FMarking
 
 void UAreaActionSelectDismantle::Start()
 {
-	Gather();
+	// Not in the frame of the menu's click: a small area goes on to the game's key for the mode at once, which takes 10 to 30 ms
+	GetShell()->GetWorldTimerManager().SetTimerForNextTick(FTimerDelegate::CreateUObject(this, &UAreaActionSelectDismantle::Gather));
 }
 
 void UAreaActionSelectDismantle::Gather()
