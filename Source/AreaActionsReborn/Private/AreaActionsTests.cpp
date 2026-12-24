@@ -6796,15 +6796,50 @@ namespace
 			Self.Step(FString::Printf(TEXT("5 s later selected %d, refund shown: %s; the left mouse button goes down"), UAreaActionSelectDismantle::GetSelected(State),
 				State ? *StacksText(State->GetPeekDismantleRefund()) : TEXT("-")));
 			MouseButton(Self, IE_Pressed);
+			Self.MaxFrameMs = Self.MaxModMs = 0.0;
+			Self.bMeasureFrames = true;
 			return EStep::Next;
 		});
 		R.Steps.Add(WaitSeconds(6.0));
-		R.Steps.Add([](FRun& Self)
+		// Thousands take longer than that: the Build Gun leaves the dismantle mode while the server is still at it
+		const bool bLeaves = Foundations >= 3000;
+		R.Steps.Add([bLeaves](FRun& Self)
 		{
 			MouseButton(Self, IE_Released);
+			if (AFGCharacterPlayer* Character = bLeaves ? GetCharacter(Self) : nullptr)
+			{
+				Character->HotKeyDismantle();
+			}
+			return EStep::Next;
+		});
+		// No frame may hold the game up, neither the server's nor this one's when it is a client
+		R.Steps.Add([S, D, Since = MakeShared<double>(0.0)](FRun& Self)
+		{
+			*Since = *Since > 0.0 ? *Since : Self.Now();
+			int32 Left = Algo::CountIf(S->Inside, [](const TWeakObjectPtr<AFGBuildable>& Weak) { return IsValid(Weak.Get()) && !Weak->GetIsDismantled(); });
+			for (const FPiece& Piece : D->Pieces.Pattern)
+			{
+				Left += Piece.bLightweight && FindLightweight(Self.GetWorld(), Piece.Class, Piece.Transform.GetLocation()) ? 1 : 0;
+			}
+			if (Left > 0 && Self.Now() - *Since < 100.0)
+			{
+				return EStep::Wait;
+			}
+			Self.Step(FString::Printf(TEXT("dismantled, %d left, %.1f s after the button went down"), Left, Self.Now() - *Since + 6.0));
 			return EStep::Next;
 		});
 		R.Steps.Add(WaitSeconds(4.0));
+		R.Steps.Add([](FRun& Self)
+		{
+			Self.bMeasureFrames = false;
+			return EStep::Next;
+		});
+		R.Steps.Add([](FRun& Self)
+		{
+			Self.Check(Self.MaxModMs <= 50.0 && Self.MaxFrameMs <= 500.0, FString::Printf(TEXT("longest frame while the selection was dismantled: %.1f ms (at most 500), the mod's part %.1f ms (at most 50)"),
+				Self.MaxFrameMs, Self.MaxModMs));
+			return EStep::Next;
+		});
 		AddChecks(R, [S, D, Before](FRun& Self)
 		{
 			const int32 Actors = Algo::CountIf(S->Inside, [](const TWeakObjectPtr<AFGBuildable>& Weak) { return IsValid(Weak.Get()) && !Weak->GetIsDismantled(); });
@@ -6831,7 +6866,7 @@ namespace
 		{
 			return;
 		}
-		for (int32 Press = 0; Press < 2; ++Press)
+		for (int32 Press = bLeaves ? 1 : 0; Press < 2; ++Press)
 		{
 			R.Steps.Add([](FRun& Self)
 			{
@@ -12126,6 +12161,105 @@ namespace
 		AddAction(TEXT("MassDismantle"), TEXT("YesButton"), TEXT("Dismantled"));
 	}
 
+	// AA-070: "Select for Dismantle" on some 2,000 buildings around a real save's HUB, then the game's dismantling of them: no frame of either
+	// holds the game up
+	void AddBigSaveSelect(FRun& R)
+	{
+		FSceneRef S = MakeShared<FScene>();
+		struct FState { double Since = 0.0, Changed = 0.0; int32 Last = -1, Found = 0; };
+		TSharedRef<FState> State = MakeShared<FState>();
+		const auto Around = [S](FRun& Self)
+		{
+			TArray<AreaActionsBuildings::FSnapshot> Found;
+			AreaActionsBuildings::CollectAll(Self.GetWorld(), S->Area, Found);
+			return Found.Num();
+		};
+		// Next once Value stays the same for 3 s
+		const auto WaitStill = [State](TFunction<int32(FRun&)> Value, const TCHAR* What)
+		{
+			return [State, Value, What](FRun& Self)
+			{
+				State->Since = State->Since > 0.0 ? State->Since : Self.Now();
+				if (const int32 Now = Value(Self); Now != State->Last)
+				{
+					State->Last = Now;
+					State->Changed = Self.Now();
+				}
+				if (Self.Now() - State->Changed < 3.0 && Self.Now() - State->Since < 200.0)
+				{
+					return EStep::Wait;
+				}
+				Self.bMeasureFrames = false;
+				Self.Step(FString::Printf(TEXT("%s: %d after %.1f s"), What, State->Last, State->Changed - State->Since));
+				State->Since = 0.0;
+				return EStep::Next;
+			};
+		};
+		R.StepTimeoutSec = 240.0;
+		AddEquipTool(R);
+		R.Steps.Add(WaitCalm(60));
+		R.Steps.Add([S, State, Around](FRun& Self)
+		{
+			TActorIterator<AFGBuildableTradingPost> Hub(Self.GetWorld());
+			if (!Hub)
+			{
+				Self.Check(false, TEXT("no HUB in the save"));
+				return EStep::Next;
+			}
+			const FVector At = Hub->GetActorLocation();
+			S->Area.MinZ = At.Z - 5000.0;
+			S->Area.MaxZ = At.Z + 10000.0;
+			for (double Half = 2000.0; State->Found < 2000 && Half < 40000.0; Half += 500.0)
+			{
+				S->Corners = { At + FVector(-Half, -Half, 0), At + FVector(Half, -Half, 0), At + FVector(Half, Half, 0), At + FVector(-Half, Half, 0) };
+				S->Area.Polygon.Reset();
+				for (const FVector& Corner : S->Corners)
+				{
+					S->Area.Polygon.Add(FVector2D(Corner));
+				}
+				State->Found = Around(Self);
+			}
+			Self.Check(State->Found >= 2000 && SetToolArea(Self, *S), FString::Printf(TEXT("tool area set: %d buildings around the HUB, %.0f m wide"), State->Found, (S->Corners[1] - S->Corners[0]).Size() / 100.0));
+			return EStep::Next;
+		});
+		R.Steps.Add(WaitFrames(30));
+		AddOpenAction(R, TEXT("SelectDismantle"));
+		R.Steps.Add([](FRun& Self)
+		{
+			Self.MaxFrameMs = Self.MaxModMs = 0.0;
+			Self.bMeasureFrames = true;
+			return EStep::Next;
+		});
+		const auto Selected = [](FRun& Self) { return UAreaActionSelectDismantle::GetSelected(UAreaActionSelectDismantle::GetState(GetCharacter(Self))); };
+		R.Steps.Add(WaitStill(Selected, TEXT("selected")));
+		R.Steps.Add([State, Selected](FRun& Self)
+		{
+			const int32 Now = Selected(Self);
+			Self.Check(Now >= State->Found * 9 / 10, FString::Printf(TEXT("selected %d of %d"), Now, State->Found));
+			Self.Check(Self.MaxModMs <= 50.0, FString::Printf(TEXT("longest frame while marking: the mod's part %.1f ms (at most 50); whole %.1f ms (information)"), Self.MaxModMs, Self.MaxFrameMs));
+			Self.MaxFrameMs = Self.MaxModMs = 0.0;
+			Self.bMeasureFrames = true;
+			State->Found = Now;
+			MouseButton(Self, IE_Pressed);
+			return EStep::Next;
+		});
+		R.Steps.Add(WaitSeconds(4.0));
+		R.Steps.Add([](FRun& Self)
+		{
+			MouseButton(Self, IE_Released);
+			return EStep::Next;
+		});
+		R.Steps.Add(WaitStill(Around, TEXT("buildings left")));
+		R.Steps.Add([State](FRun& Self)
+		{
+			// What the game refuses, it refuses by hand too
+			Self.Check(State->Last <= State->Found / 10, FString::Printf(TEXT("%d of the area's buildings left, %d were selected"), State->Last, State->Found));
+			Self.Check(Self.MaxModMs <= 50.0 && Self.MaxFrameMs <= 500.0, FString::Printf(TEXT("longest frame while the selection was dismantled: %.1f ms (at most 500), the mod's part %.1f ms (at most 50)"),
+				Self.MaxFrameMs, Self.MaxModMs));
+			return EStep::Next;
+		});
+	}
+
 	// AA-105: Copy and Fill opened over a whole big save gather its buildings over many frames, each slice of the mod's within 50 ms, and
 	// open their window within 10 s; a preview of more copies than one request may build says so without reading the save's buildings
 	void AddBigSaveCopyOpen(FRun& R)
@@ -12713,6 +12847,11 @@ namespace
 		if (R.Name == TEXT("UndoWiresOfSave"))
 		{
 			AddUndoWiresOfSave(R);
+			return true;
+		}
+		if (R.Name == TEXT("BigSaveSelect"))
+		{
+			AddBigSaveSelect(R);
 			return true;
 		}
 		if (R.Name == TEXT("BigSaveCopyOpen"))

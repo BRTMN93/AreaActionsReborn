@@ -144,7 +144,11 @@ void AAreaActionsServerSubsystem::Tick(float DeltaSeconds)
 			Job.GetName(), Job.GetItems(), Job.Frames, Job.MaxSliceMs, static_cast<int32>(Job.Result.Code), Job.Result.Buildings);
 		++FinishedJobs;
 		LastMaxSliceMs = Job.MaxSliceMs;
-		if (Job.HasPlayer())
+		if (Job.RequestId == INDEX_NONE)
+		{
+			// Not a request of the tool: nobody waits for a result
+		}
+		else if (Job.HasPlayer())
 		{
 			Job.Rco->ClientResult(Job.RequestId, Job.Result);
 		}

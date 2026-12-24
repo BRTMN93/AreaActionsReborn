@@ -2,6 +2,7 @@
 #include "AreaActionsConfig.h"
 #include "AreaActionsLog.h"
 #include "AreaActionsRCO.h"
+#include "AreaActionsSimpleActions.h"
 #include "AreaActionsTests.h"
 #include "AreaActionsUpdateCheck.h"
 #include "Configuration/Properties/ConfigPropertyBool.h"
@@ -31,6 +32,7 @@ void UAreaActionsInstanceModule::DispatchLifecycleEvent(ELifecyclePhase Phase)
 	UE_LOG(LogAreaActionsCpp, Display, TEXT("Instance module %s"), *LifecyclePhaseToString(Phase));
 	if (Phase == ELifecyclePhase::POST_INITIALIZATION)
 	{
+		UAreaActionSelectDismantle::HookDismantle();
 		UAreaActionsConfig::ApplyLimits(GetGameInstance());
 		const UConfigPropertySection* Limits = UAreaActionsConfig::GetLimits(GetGameInstance());
 		if (Limits)

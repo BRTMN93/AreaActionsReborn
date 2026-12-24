@@ -5,6 +5,7 @@
 #include "AreaActionsBuildings.h"
 #include "AreaActionsSimpleActions.generated.h"
 
+struct FDismantleLightweightBundle;
 class AFGCharacterPlayer;
 class UFGBuildGunStateDismantle;
 class UFGRecipe;
@@ -110,6 +111,8 @@ public:
 	static int32 GetSelected(const UFGBuildGunStateDismantle* State);
 	// The player's Build Gun when it is out and in its dismantle mode, else null
 	static UFGBuildGunStateDismantle* GetState(const AFGCharacterPlayer* Player);
+	// The server takes a big selection of any player down over many frames; the game alone does it in one
+	static void HookDismantle();
 
 private:
 	// The buildings of the area, a slice a frame
@@ -117,6 +120,9 @@ private:
 	struct FMarking;
 	// The next slice of the marking, once the Build Gun is out; false when it is over
 	static bool Mark(FMarking& Marking);
+	class FTakeDown;
+	// False: the game does it itself (few buildings)
+	static bool TakeDownInSlices(UFGBuildGunStateDismantle* State, const TArray<AActor*>& Actors, const TArray<FDismantleLightweightBundle>& Bundles);
 
 	AreaActionsBuildings::FCollector Collector;
 	TArray<AreaActionsBuildings::FSnapshot> Buildings;
