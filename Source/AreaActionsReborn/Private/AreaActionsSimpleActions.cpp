@@ -6,10 +6,14 @@
 #include "Equipment/FGBuildGun.h"
 #include "Equipment/FGBuildGunDismantle.h"
 #include "FGLightweightBuildableSubsystem.h"
+#include "Algo/StableSort.h"
 #include "TimerManager.h"
 #include "FGCharacterPlayer.h"
 #include "FGInventoryComponent.h"
 #include "Buildables/FGBuildable.h"
+#include "Buildables/FGBuildableConveyorLift.h"
+#include "EngineUtils.h"
+#include "FGCrate.h"
 #include "FGRecipe.h"
 #include "FGPlayerController.h"
 #include "Patching/NativeHookManager.h"
@@ -447,6 +451,11 @@ int32 UAreaActionSelectDismantle::GetSelected(const UFGBuildGunStateDismantle* S
 	return State ? State->GetNumPendingDismantleActors(false) : 0;
 }
 
+void UAreaActionSelectDismantle::SelectForTest(UFGBuildGunStateDismantle* State, AActor* Actor)
+{
+	State->AddPendingDismantleActor(Actor);
+}
+
 bool UAreaActionSelectDismantle::Mark(FMarking& Marking)
 {
 	FAreaActionsModTime ModTime;
@@ -574,9 +583,10 @@ public:
 	{
 		while (true)
 		{
-			const AFGCharacterPlayer* Player = GetPresentCharacter();
-			if (!State.IsValid() || !IsValid(Player) || !Player->IsAliveAndWell())
+			AFGCharacterPlayer* Player = GetPresentCharacter();
+			if (!State.IsValid() || !IsValid(State->GetBuildGun()) || !IsValid(Player) || !Player->IsAliveAndWell())
 			{
+				GiveUp(World);
 				return true;
 			}
 			// Sitting in a vehicle
@@ -586,7 +596,7 @@ public:
 			}
 			if (Next < Entries.Num())
 			{
-				Take(World);
+				Take(World, Player);
 				if (FPlatformTime::Seconds() > EndTime)
 				{
 					return false;
@@ -637,7 +647,36 @@ private:
 		return Entry.Actor.IsValid() && !(Building && Building->GetIsDismantled());
 	}
 
-	void Take(UWorld* World)
+	// The player's game took the actors for as good as gone when it sent them: what stays is free to be selected again
+	void GiveUp(UWorld* World)
+	{
+		TArray<AActor*> Left;
+		Entries.RemoveAll([World](const FEntry& Entry) { return !IsStanding(World, Entry); });
+		for (const FEntry& Entry : Entries)
+		{
+			if (Entry.LightweightIndex == INDEX_NONE)
+			{
+				Left.Add(Entry.Actor.Get());
+			}
+		}
+		Result.Buildings = Total - Entries.Num();
+		if (State.IsValid() && !Left.IsEmpty())
+		{
+			State->Client_NotifyActorsFailedDismantle(Left);
+		}
+	}
+
+	static int32 CountCrates(UWorld* World)
+	{
+		int32 Count = 0;
+		for (TActorIterator<AFGCrate> It(World); It; ++It)
+		{
+			++Count;
+		}
+		return Count;
+	}
+
+	void Take(UWorld* World, AFGCharacterPlayer* Player)
 	{
 		TArray<AActor*> Actors;
 		TArray<FDismantleLightweightBundle> Bundles;
@@ -668,9 +707,51 @@ private:
 		{
 			return;
 		}
-		TGuardValue<bool> Running(bRunning, true);
-		State->Server_DismantleActors_Implementation(Actors, Bundles);
+		// One call of the game's ends the player's selection and puts what the inventory has no room for into a crate. This is one of many:
+		// what the host has selected meanwhile stays, and so does the one crate. A Build Gun put away has no instigator: the game would
+		// take the refund for nobody's
+		UFGBuildGunStateDismantle& Game = *State;
+		AFGBuildGun* Gun = Game.GetBuildGun();
+		TArray<TObjectPtr<AActor>> Selected = MoveTemp(Game.mPendingDismantleActors);
+		Game.mPendingDismantleActors.Reset();
+		TWeakObjectPtr<AActor> Aimed = Game.mCurrentlyAimedAtActor.Get(), Pointed = Game.mCurrentlySelectedActor.Get();
+		Game.mCurrentlyAimedAtActor = nullptr;
+		Game.mCurrentlySelectedActor = nullptr;
+		FOnPendingDismantleActorListChanged Listeners = Game.OnPendingDismantleActorsChanged;
+		Game.OnPendingDismantleActorsChanged.Clear();
+		APawn* Instigator = Gun->GetInstigator();
+		Gun->SetInstigator(Player);
+		const bool bMerging = Player->GetAllowDismantleCrateMerging();
+		const int32 CratesBefore = bCrate ? 0 : CountCrates(World);
+		if (bCrate && !bMerging)
+		{
+			SetMerging(Player, true);
+		}
+		{
+			TGuardValue<bool> Running(bRunning, true);
+			Game.Server_DismantleActors_Implementation(Actors, Bundles);
+		}
+		if (bCrate && !bMerging)
+		{
+			SetMerging(Player, false);
+		}
+		bCrate = bCrate || CountCrates(World) > CratesBefore;
+		Gun->SetInstigator(Instigator);
+		Game.OnPendingDismantleActorsChanged = Listeners;
+		Game.mCurrentlyAimedAtActor = Aimed.Get();
+		Game.mCurrentlySelectedActor = Pointed.Get();
+		Selected.RemoveAll([](const TObjectPtr<AActor>& Each) { return !IsValid(Each); });
+		Game.mPendingDismantleActors = MoveTemp(Selected);
 	}
+
+	// The player's own setting, sent to the server by their game
+	static void SetMerging(AFGCharacterPlayer* Player, bool bAllow)
+	{
+		Player->Server_UpdateClientSettings_Implementation(Player->GetFlySpeedMultiplier(), Player->GetDismantleCratePlacementMode(), bAllow);
+	}
+
+	// This dismantling has made its crate
+	bool bCrate = false;
 
 public:
 	static const FRuntimeBuildableInstanceData* FindLightweight(UWorld* World, TSubclassOf<AFGBuildable> Class, int32 Index)
@@ -733,7 +814,11 @@ bool UAreaActionSelectDismantle::TakeDownInSlices(UFGBuildGunStateDismantle* Sta
 			}
 		}
 	}
+	// A lift goes before the floor holes it runs through: the game puts a new lift in the place of one that loses its hole
+	Algo::StableSortBy(Job->Entries, [](const FTakeDown::FEntry& Entry) { return Entry.Actor.IsValid() && Entry.Actor->IsA<AFGBuildableConveyorLift>() ? 0 : 1; });
 	Job->Total = Job->Entries.Num();
+	// The game does it at the end of its dismantling
+	State->ClearPendingSelectedActors();
 	UE_LOG(LogAreaActionsCpp, Display, TEXT("Select for Dismantle: %d buildings of the Build Gun's selection to take down in slices, %d actors"), Job->Entries.Num(), Actors.Num());
 	Server->Enqueue(MoveTemp(Job));
 	return true;

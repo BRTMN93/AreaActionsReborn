@@ -109,6 +109,8 @@ public:
 	// The game's limit of one selection in this mode, and what is selected now (for the test mode)
 	static int32 GetLimit(const UFGBuildGunStateDismantle* State);
 	static int32 GetSelected(const UFGBuildGunStateDismantle* State);
+	// The test mode: one building more in the selection, as by the player's hand
+	static void SelectForTest(UFGBuildGunStateDismantle* State, AActor* Actor);
 	// The player's Build Gun when it is out and in its dismantle mode, else null
 	static UFGBuildGunStateDismantle* GetState(const AFGCharacterPlayer* Player);
 	// The server takes a big selection of any player down over many frames; the game alone does it in one

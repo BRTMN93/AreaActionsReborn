@@ -328,6 +328,8 @@ void UAreaActionPlaceCopies::ShowNote(const FText& Title, const FText& Text)
 	{
 		UE_LOG(LogAreaActionsCpp, Display, TEXT("%s note '%s': %s"), *GetClass()->GetName(), *Title.ToString(), *Text.ToString());
 		bNoteOpen = true;
+		// The window comes back with the note's end: no pick in the world goes on behind it
+		SetWindowFlag(TEXT("IsSelectingPasteTo"), false);
 		if (UAreaActionsPlaceWindow* Place = Cast<UAreaActionsPlaceWindow>(Window))
 		{
 			Place->HideForPick();

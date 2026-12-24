@@ -6748,7 +6748,17 @@ namespace
 			}
 		});
 		R.Steps.Add(WaitCalm(60));
-		AddHost(R, [S, D, Before](FRun& Self)
+		TSharedRef<int32> Crates = MakeShared<int32>(0);
+		const auto CrateCount = [](FRun& Self)
+		{
+			int32 Count = 0;
+			for (TActorIterator<AFGCrate> It(Self.GetWorld()); It; ++It)
+			{
+				Count += IsValid(*It) ? 1 : 0;
+			}
+			return Count;
+		};
+		AddHost(R, [S, D, Before, Crates, CrateCount](FRun& Self)
 		{
 			RecordRefund(Self, *S, *D);
 			// Crates are no buildings: this one stays
@@ -6764,6 +6774,7 @@ namespace
 				}
 			}
 			*Before = PlayerAndCrates(Self);
+			*Crates = CrateCount(Self);
 			return EStep::Next;
 		});
 		R.Steps.Add([](FRun& Self)
@@ -6800,9 +6811,35 @@ namespace
 			Self.bMeasureFrames = true;
 			return EStep::Next;
 		});
-		R.Steps.Add(WaitSeconds(6.0));
-		// Thousands take longer than that: the Build Gun leaves the dismantle mode while the server is still at it
+		// Of thousands, the Build Gun leaves the dismantle mode while the server is still at it
 		const bool bLeaves = Foundations >= 3000;
+		const auto CountLeft = [S, D](FRun& Self)
+		{
+			int32 Left = Algo::CountIf(S->Inside, [](const TWeakObjectPtr<AFGBuildable>& Weak) { return IsValid(Weak.Get()) && !Weak->GetIsDismantled(); });
+			for (const FPiece& Piece : D->Pieces.Pattern)
+			{
+				Left += Piece.bLightweight && FindLightweight(Self.GetWorld(), Piece.Class, Piece.Transform.GetLocation()) ? 1 : 0;
+			}
+			return Left;
+		};
+		if (bLeaves)
+		{
+			R.Steps.Add([CountLeft, First = MakeShared<int32>(0)](FRun& Self)
+			{
+				const int32 Left = CountLeft(Self);
+				*First = FMath::Max(*First, Left);
+				if (Left > *First * 9 / 10)
+				{
+					return EStep::Wait;
+				}
+				Self.Check(Left > 0, FString::Printf(TEXT("the Build Gun leaves the dismantle mode with %d of %d buildings left"), Left, *First));
+				return EStep::Next;
+			});
+		}
+		else
+		{
+			R.Steps.Add(WaitSeconds(6.0));
+		}
 		R.Steps.Add([bLeaves](FRun& Self)
 		{
 			MouseButton(Self, IE_Released);
@@ -6813,19 +6850,15 @@ namespace
 			return EStep::Next;
 		});
 		// No frame may hold the game up, neither the server's nor this one's when it is a client
-		R.Steps.Add([S, D, Since = MakeShared<double>(0.0)](FRun& Self)
+		R.Steps.Add([CountLeft, Since = MakeShared<double>(0.0)](FRun& Self)
 		{
 			*Since = *Since > 0.0 ? *Since : Self.Now();
-			int32 Left = Algo::CountIf(S->Inside, [](const TWeakObjectPtr<AFGBuildable>& Weak) { return IsValid(Weak.Get()) && !Weak->GetIsDismantled(); });
-			for (const FPiece& Piece : D->Pieces.Pattern)
-			{
-				Left += Piece.bLightweight && FindLightweight(Self.GetWorld(), Piece.Class, Piece.Transform.GetLocation()) ? 1 : 0;
-			}
+			const int32 Left = CountLeft(Self);
 			if (Left > 0 && Self.Now() - *Since < 100.0)
 			{
 				return EStep::Wait;
 			}
-			Self.Step(FString::Printf(TEXT("dismantled, %d left, %.1f s after the button went down"), Left, Self.Now() - *Since + 6.0));
+			Self.Step(FString::Printf(TEXT("dismantled, %d left, %.1f s after the button went up"), Left, Self.Now() - *Since));
 			return EStep::Next;
 		});
 		R.Steps.Add(WaitSeconds(4.0));
@@ -6836,11 +6869,13 @@ namespace
 		});
 		R.Steps.Add([](FRun& Self)
 		{
-			Self.Check(Self.MaxModMs <= 50.0 && Self.MaxFrameMs <= 500.0, FString::Printf(TEXT("longest frame while the selection was dismantled: %.1f ms (at most 500), the mod's part %.1f ms (at most 50)"),
-				Self.MaxFrameMs, Self.MaxModMs));
+			// The game itself sends the selection off in one frame: about 0.4 s for 3,000, twice that with two games on one computer
+			const double Most = Self.bMp ? 1000.0 : 500.0;
+			Self.Check(Self.MaxModMs <= 50.0 && Self.MaxFrameMs <= Most, FString::Printf(TEXT("longest frame while the selection was dismantled: %.1f ms (at most %.0f), the mod's part %.1f ms (at most 50)"),
+				Self.MaxFrameMs, Most, Self.MaxModMs));
 			return EStep::Next;
 		});
-		AddChecks(R, [S, D, Before](FRun& Self)
+		AddChecks(R, [S, D, Before, Crates, CrateCount](FRun& Self)
 		{
 			const int32 Actors = Algo::CountIf(S->Inside, [](const TWeakObjectPtr<AFGBuildable>& Weak) { return IsValid(Weak.Get()) && !Weak->GetIsDismantled(); });
 			int32 Lightweights = 0;
@@ -6858,6 +6893,7 @@ namespace
 					Got.FindOrAdd(Entry.Key) -= Entry.Value;
 				}
 				Self.Check(SameCounts(Got, D->Expected), FString::Printf(TEXT("refund in the player's inventory and the game's crate: %s (want %s)"), *ItemsText(Got), *ItemsText(D->Expected)));
+				Self.Check(CrateCount(Self) - *Crates <= 1, FString::Printf(TEXT("%d new crates (at most the game's one)"), CrateCount(Self) - *Crates));
 			}
 			return EStep::Next;
 		});
@@ -12243,15 +12279,36 @@ namespace
 			MouseButton(Self, IE_Pressed);
 			return EStep::Next;
 		});
-		R.Steps.Add(WaitSeconds(4.0));
-		R.Steps.Add([](FRun& Self)
+		// While they go, the player selects another building: it stays selected
+		TSharedRef<TWeakObjectPtr<AFGBuildable>> Other = MakeShared<TWeakObjectPtr<AFGBuildable>>();
+		R.Steps.Add([S, State, Around, Other](FRun& Self)
 		{
+			const int32 Left = Around(Self);
+			if (Left > State->Found * 9 / 10)
+			{
+				return EStep::Wait;
+			}
 			MouseButton(Self, IE_Released);
+			UFGBuildGunStateDismantle* Mode = UAreaActionSelectDismantle::GetState(GetCharacter(Self));
+			for (TActorIterator<AFGBuildableStorage> It(Self.GetWorld()); It && !Other->IsValid(); ++It)
+			{
+				if (!S->Area.Contains(It->GetActorLocation()) && IFGDismantleInterface::Execute_CanDismantle(*It))
+				{
+					*Other = *It;
+				}
+			}
+			if (Mode && Other->IsValid())
+			{
+				UAreaActionSelectDismantle::SelectForTest(Mode, Other->Get());
+			}
+			Self.Check(Left > 0 && UAreaActionSelectDismantle::GetSelected(Mode) == 1, FString::Printf(TEXT("%s selected with %d buildings left to go"), *GetNameSafe(Other->Get()), Left));
 			return EStep::Next;
 		});
 		R.Steps.Add(WaitStill(Around, TEXT("buildings left")));
-		R.Steps.Add([S, State](FRun& Self)
+		R.Steps.Add([S, State, Other](FRun& Self)
 		{
+			Self.Check(Other->IsValid() && !(*Other)->GetIsDismantled() && UAreaActionSelectDismantle::GetSelected(UAreaActionSelectDismantle::GetState(GetCharacter(Self))) == 1,
+				TEXT("the building selected meanwhile stands and is still selected"));
 			TArray<AreaActionsBuildings::FSnapshot> Left;
 			AreaActionsBuildings::CollectAll(Self.GetWorld(), S->Area, Left);
 			for (const AreaActionsBuildings::FSnapshot& Building : Left)
@@ -12259,8 +12316,8 @@ namespace
 				AFGBuildable* Actor = Building.Actor.Get();
 				Self.Step(FString::Printf(TEXT("left: %s, the game lets it go %d"), Actor ? *Actor->GetName() : *GetNameSafe(Building.Class), Actor && IFGDismantleInterface::Execute_CanDismantle(Actor)));
 			}
-			// What the game refuses, it refuses by hand too
-			Self.Check(State->Last <= State->Found / 10, FString::Printf(TEXT("%d of the area's buildings left, %d were selected"), State->Last, State->Found));
+			// The HUB's parts, which the game refuses one by one, went with the HUB
+			Self.Check(State->Last == 0, FString::Printf(TEXT("%d of the area's buildings left, %d were selected"), State->Last, State->Found));
 			Self.Check(Self.MaxModMs <= 50.0 && Self.MaxFrameMs <= 500.0, FString::Printf(TEXT("longest frame while the selection was dismantled: %.1f ms (at most 500), the mod's part %.1f ms (at most 50)"),
 				Self.MaxFrameMs, Self.MaxModMs));
 			return EStep::Next;
