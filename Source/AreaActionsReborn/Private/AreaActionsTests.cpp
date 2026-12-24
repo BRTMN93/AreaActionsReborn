@@ -12250,8 +12250,15 @@ namespace
 			return EStep::Next;
 		});
 		R.Steps.Add(WaitStill(Around, TEXT("buildings left")));
-		R.Steps.Add([State](FRun& Self)
+		R.Steps.Add([S, State](FRun& Self)
 		{
+			TArray<AreaActionsBuildings::FSnapshot> Left;
+			AreaActionsBuildings::CollectAll(Self.GetWorld(), S->Area, Left);
+			for (const AreaActionsBuildings::FSnapshot& Building : Left)
+			{
+				AFGBuildable* Actor = Building.Actor.Get();
+				Self.Step(FString::Printf(TEXT("left: %s, the game lets it go %d"), Actor ? *Actor->GetName() : *GetNameSafe(Building.Class), Actor && IFGDismantleInterface::Execute_CanDismantle(Actor)));
+			}
 			// What the game refuses, it refuses by hand too
 			Self.Check(State->Last <= State->Found / 10, FString::Printf(TEXT("%d of the area's buildings left, %d were selected"), State->Last, State->Found));
 			Self.Check(Self.MaxModMs <= 50.0 && Self.MaxFrameMs <= 500.0, FString::Printf(TEXT("longest frame while the selection was dismantled: %.1f ms (at most 500), the mod's part %.1f ms (at most 50)"),

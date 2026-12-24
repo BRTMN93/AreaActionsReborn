@@ -378,9 +378,6 @@ struct UAreaActionSelectDismantle::FMarking
 	double Whole = 0.0;
 	double WholeTook = 0.0;
 	bool bOut = false;
-	// TEMP
-	int32 Frames = 0, NumLight = 0, NumActor = 0, NumWhole = 0;
-	double SecStandIn = 0.0, SecLight = 0.0, SecActor = 0.0, SecWhole = 0.0, SecAll = 0.0;
 };
 
 void UAreaActionSelectDismantle::Start()
@@ -474,10 +471,8 @@ bool UAreaActionSelectDismantle::Mark(FMarking& Marking)
 		return false;
 	}
 	AFGLightweightBuildableSubsystem* Lightweights = AFGLightweightBuildableSubsystem::Get(Player->GetWorld());
-	++Marking.Frames;
 	const auto MarkNext = [&Marking, State, Lightweights](const TSet<const AActor*>& Held)
 	{
-		const double T0 = FPlatformTime::Seconds();
 		const AreaActionsBuildings::FSnapshot& Building = Marking.Buildings[Marking.Next++];
 		AFGBuildable* Actor = Building.Actor.Get();
 		if (Building.LightweightIndex != INDEX_NONE)
@@ -489,8 +484,6 @@ bool UAreaActionSelectDismantle::Mark(FMarking& Marking)
 				? Lightweights->FindOrSpawnBuildableForRuntimeData(Building.Class, Data, Building.LightweightIndex, bSpawned) : nullptr;
 			Actor = StandIn ? StandIn->Buildable.Get() : nullptr;
 		}
-		const double T1 = FPlatformTime::Seconds();
-		Marking.SecStandIn += T1 - T0;
 		const int32 Before = GetSelected(State);
 		if (IsValid(Actor) && !Held.Contains(Actor) && !Actor->GetIsDismantled() && State->CanDismantleActor(Actor))
 		{
@@ -498,8 +491,6 @@ bool UAreaActionSelectDismantle::Mark(FMarking& Marking)
 		}
 		const bool bMarked = GetSelected(State) > Before;
 		(bMarked ? Marking.Marked : Marking.Refused)++;
-		(Building.LightweightIndex != INDEX_NONE ? Marking.SecLight : Marking.SecActor) += FPlatformTime::Seconds() - T1;
-		(Building.LightweightIndex != INDEX_NONE ? Marking.NumLight : Marking.NumActor)++;
 		return bMarked;
 	};
 	// The game counts the refund of its whole selection again with every building added: thousands would take minutes. So a slice adds its
@@ -547,28 +538,23 @@ bool UAreaActionSelectDismantle::Mark(FMarking& Marking)
 		}
 		Marking.Whole = FPlatformTime::Seconds();
 		Marking.WholeTook = Marking.Whole - WholeStart;
-		++Marking.NumWhole;
-		Marking.SecWhole += Marking.WholeTook;
 	}
 	Marking.Selected = GetSelected(State);
 	Marking.MaxMs = FMath::Max(Marking.MaxMs, (FPlatformTime::Seconds() - Start) * 1000.0);
-	Marking.SecAll += FPlatformTime::Seconds() - Start;
 	if (Marking.Next < Marking.Buildings.Num())
 	{
 		return true;
 	}
 	UE_LOG(LogAreaActionsCpp, Display, TEXT("Select for Dismantle: %d of %d marked, %d refused, %d in the selection, limit %d, longest slice %.2f ms"), Marking.Marked, Marking.Buildings.Num(),
 		Marking.Refused, GetSelected(State), GetLimit(State), Marking.MaxMs);
-	UE_LOG(LogAreaActionsCpp, Display, TEXT("TEMP marking: %d frames, %.2f s in all, %.2f s in Mark; stand-ins %.2f s, %d lightweight %.2f s, %d actors %.2f s, %d whole %.2f s"), Marking.Frames,
-		FPlatformTime::Seconds() - Marking.Started, Marking.SecAll, Marking.SecStandIn, Marking.NumLight, Marking.SecLight, Marking.NumActor, Marking.SecActor, Marking.NumWhole, Marking.SecWhole);
 	return false;
 }
 
 // More than the game's own limit of one selection: the game takes up to that many down in one frame, as it always did
 static constexpr int32 DismantleAtOnce = 50;
 
-// A big selection the player had dismantled, taken down by the game's own code one building at a time over many frames: in one frame
-// the game stands still ever longer with their number (24.6 s for 2,156), one by one it needs 2 to 3 ms each. The refund of each goes where the game puts it as the building
+// A big selection the player had dismantled, taken down by the game's own code a few buildings at a time over many frames: in one frame
+// the game stands still ever longer with their number (24.6 s for 2,156). The refund of each goes where the game puts it as the building
 // goes, so a save made meanwhile is whole. When the player leaves or dies, what still stands stays
 class UAreaActionSelectDismantle::FTakeDown final : public FAreaActionsJob
 {
@@ -621,11 +607,6 @@ public:
 			if (Entries.IsEmpty() || Entries.Num() == Before)
 			{
 				Result.Buildings = Total - Entries.Num();
-				UE_LOG(LogAreaActionsCpp, Display, TEXT("TEMP taking: %d calls, %d lightweight %.2f s, %d actors %.2f s, longest call %.1f ms"), Calls, NumLight, SecLight, NumActor, SecActor, MaxCall * 1000.0);
-				for (const FEntry& Entry : Entries)
-				{
-					UE_LOG(LogAreaActionsCpp, Display, TEXT("TEMP left: %s"), *GetNameSafe(Entry.Actor.Get()));
-				}
 				return true;
 			}
 		}
@@ -640,6 +621,9 @@ public:
 	static bool bRunning;
 
 private:
+	// In one call of the game's: each call has a cost of its own (1 a call took 2,269 buildings 28 s, 8 took 8 s), and it grows with them
+	static constexpr int32 Batch = 8;
+
 	static bool IsStanding(UWorld* World, const FEntry& Entry)
 	{
 		if (Entry.LightweightIndex != INDEX_NONE)
@@ -657,17 +641,16 @@ private:
 	{
 		TArray<AActor*> Actors;
 		TArray<FDismantleLightweightBundle> Bundles;
-		static const int32 Batch = [] { int32 N = 1; FParse::Value(FCommandLine::Get(), TEXT("AABatch="), N); return N; }();
-		int32 N = 0;
+		int32 Count = 0;
 		const bool bLight = Entries[Next].LightweightIndex != INDEX_NONE;
-		while (N < Batch && Next < Entries.Num() && (Entries[Next].LightweightIndex != INDEX_NONE) == bLight)
+		while (Count < Batch && Next < Entries.Num() && (Entries[Next].LightweightIndex != INDEX_NONE) == bLight)
 		{
 			const FEntry& Entry = Entries[Next++];
 			if (!IsStanding(World, Entry))
 			{
 				continue;
 			}
-			++N;
+			++Count;
 			if (!bLight)
 			{
 				Actors.Add(Entry.Actor.Get());
@@ -681,23 +664,13 @@ private:
 				Bundles.Last().RemovalIndices.Add(Entry.LightweightIndex);
 			}
 		}
-		if (N == 0)
+		if (Count == 0)
 		{
 			return;
 		}
-		const double T0 = FPlatformTime::Seconds();
-		{
-			TGuardValue<bool> Running(bRunning, true);
-			State->Server_DismantleActors_Implementation(Actors, Bundles);
-		}
-		const double T = FPlatformTime::Seconds() - T0;
-		(bLight ? SecLight : SecActor) += T;
-		(bLight ? NumLight : NumActor) += N;
-		++Calls;
-		MaxCall = FMath::Max(MaxCall, T);
+		TGuardValue<bool> Running(bRunning, true);
+		State->Server_DismantleActors_Implementation(Actors, Bundles);
 	}
-	double SecLight = 0.0, SecActor = 0.0, MaxCall = 0.0;
-	int32 NumLight = 0, NumActor = 0, Calls = 0;
 
 public:
 	static const FRuntimeBuildableInstanceData* FindLightweight(UWorld* World, TSubclassOf<AFGBuildable> Class, int32 Index)
@@ -716,14 +689,6 @@ void UAreaActionSelectDismantle::HookDismantle()
 	SUBSCRIBE_METHOD_VIRTUAL(UFGBuildGunStateDismantle::Server_DismantleActors_Implementation, GetMutableDefault<UFGBuildGunStateDismantle>(),
 		[](auto& Scope, UFGBuildGunStateDismantle* Self, const TArray<AActor*>& Actors, const TArray<FDismantleLightweightBundle>& Bundles)
 	{
-		// TEMP
-		if (FParse::Param(FCommandLine::Get(), TEXT("AAWhole")))
-		{
-			const double T0 = FPlatformTime::Seconds();
-			Scope(Self, Actors, Bundles);
-			UE_LOG(LogAreaActionsCpp, Display, TEXT("TEMP whole: %d actors, %d bundles, %.3f s"), Actors.Num(), Bundles.Num(), FPlatformTime::Seconds() - T0);
-			return;
-		}
 		if (!FTakeDown::bRunning && TakeDownInSlices(Self, Actors, Bundles))
 		{
 			Scope.Cancel();
