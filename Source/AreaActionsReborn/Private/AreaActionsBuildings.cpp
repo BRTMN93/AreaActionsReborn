@@ -204,6 +204,26 @@ namespace AreaActionsBuildings
 		return Out.IsValid != 0;
 	}
 
+	UClass* ClassFromHit(UWorld* World, const FHitResult& Hit)
+	{
+		if (const AFGBuildable* Actor = Cast<AFGBuildable>(Hit.GetActor()))
+		{
+			return Actor->GetClass();
+		}
+		AAbstractInstanceManager* Manager = AAbstractInstanceManager::GetInstanceManager(World);
+		FInstanceHandle Handle;
+		if (!Manager || !Manager->ResolveHit(Hit, Handle))
+		{
+			return nullptr;
+		}
+		if (const AFGBuildable* Owner = Cast<AFGBuildable>(AAbstractInstanceManager::GetOwnerByHandle(Handle)))
+		{
+			return Owner->GetClass();
+		}
+		FLightweightBuildableInstanceRef Ref;
+		return AFGLightweightBuildableSubsystem::ResolveLightweightInstance(Handle, Ref) ? Ref.GetBuildableClass().Get() : nullptr;
+	}
+
 	bool FromHit(UWorld* World, const FHitResult& Hit, FSnapshot& Out)
 	{
 		if (AFGBuildable* Actor = Cast<AFGBuildable>(Hit.GetActor()))

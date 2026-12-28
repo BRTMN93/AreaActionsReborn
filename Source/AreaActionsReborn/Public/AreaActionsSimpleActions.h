@@ -111,6 +111,8 @@ public:
 	static int32 GetSelected(const UFGBuildGunStateDismantle* State);
 	// The test mode: one building more in the selection, as by the player's hand
 	static void SelectForTest(UFGBuildGunStateDismantle* State, AActor* Actor);
+	// As the game's own dismantling of a selection asks the server
+	static void DismantleForTest(UFGBuildGunStateDismantle* State, const TArray<FDismantleLightweightBundle>& Bundles);
 	// The player's Build Gun when it is out and in its dismantle mode, else null
 	static UFGBuildGunStateDismantle* GetState(const AFGCharacterPlayer* Player);
 	// The server takes a big selection of any player down over many frames; the game alone does it in one
@@ -122,6 +124,7 @@ private:
 	struct FMarking;
 	// The next slice of the marking, once the Build Gun is out; false when it is over
 	static bool Mark(FMarking& Marking);
+	static void TellLimit(const FMarking& Marking);
 	class FTakeDown;
 	// False: the game does it itself (few buildings)
 	static bool TakeDownInSlices(UFGBuildGunStateDismantle* State, const TArray<AActor*>& Actors, const TArray<FDismantleLightweightBundle>& Bundles);

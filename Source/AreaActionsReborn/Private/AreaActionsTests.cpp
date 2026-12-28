@@ -131,6 +131,10 @@
 #include "AreaActionsSettings.h"
 #include "UnrealClient.h"
 #include "Components/LineBatchComponent.h"
+#include "Components/SceneCaptureComponent2D.h"
+#include "Engine/SceneCapture2D.h"
+#include "Engine/TextureRenderTarget2D.h"
+#include "TextureResource.h"
 #include "Engine/SCS_Node.h"
 #include "Engine/SimpleConstructionScript.h"
 #include "Equipment/FGBuildGun.h"
@@ -6967,10 +6971,10 @@ namespace
 		return Actor ? Actor->GetClass()->GetName() + TEXT("@") + PlaceText(Actor->GetActorLocation()) : FString(TEXT("none"));
 	}
 
-	// Without the numbers the game gives its actors, the sign of a zero and the zeros at the end of a list
+	// Without the numbers the game gives its actors (down from 2147483647, so after millions of them _2146 and less), the sign of a zero and the zeros at the end of a list
 	FString WithoutNumbers(const FString& Text)
 	{
-		static const FRegexPattern Pattern(TEXT("_2147\\d+|_UAID_\\w+"));
+		static const FRegexPattern Pattern(TEXT("_214\\d{7}|_UAID_\\w+"));
 		FString Out;
 		FRegexMatcher Matcher(Pattern, Text);
 		int32 From = 0;
@@ -7229,6 +7233,16 @@ namespace
 		{
 			Self.Check(*Taken > 0 && S->Message.Contains(TEXT(" back. ")) && FirstNumber(S->Message) == *Taken && !S->Message.Contains(TEXT("could not")),
 				FString::Printf(TEXT("all %d are back: '%s'"), *Taken, *S->Message));
+			// With -AATestBreakUndo a building stands 20 cm beside its place: the comparison has to say so
+			for (TActorIterator<AFGBuildable> It(Self.GetWorld()); It && FParse::Param(FCommandLine::Get(), TEXT("AATestBreakUndo")); ++It)
+			{
+				if (!It->GetIsDismantled() && S->Area.Contains(It->GetActorLocation()))
+				{
+					It->GetRootComponent()->SetMobility(EComponentMobility::Movable);
+					It->SetActorLocation(It->GetActorLocation() + FVector(20, 0, 0));
+					break;
+				}
+			}
 			CheckSameWorld(Self, U->Before, WorldText(Self, *S), TEXT("undone"));
 			return EStep::Next;
 		});
@@ -9084,6 +9098,424 @@ namespace
 		AddSetStation(R, 12000.0);
 	}
 
+	// AA-145: a big selection being dismantled, and its player dies, leaves the game or gets into a vehicle in the middle
+	enum class EStop : uint8 { Death, Leave, Vehicle };
+
+	struct FStopState
+	{
+		struct FItem { TWeakObjectPtr<AFGBuildable> Actor; int32 Piece = INDEX_NONE; FCounts Refund; };
+		FCopyState Pieces, Others;
+		TArray<FItem> Items;
+		FAreaActionsArea OtherArea;
+		FCounts Before;
+		TWeakObjectPtr<AFGCharacterPlayer> Character;
+		TWeakObjectPtr<AFGWheeledVehicle> Truck;
+		int32 Left = 0, OtherLeft = 0;
+		double Since = 0.0;
+
+		bool Stands(const FRun& R, const FItem& Each) const
+		{
+			return Each.Piece != INDEX_NONE ? FindLightweight(R.GetWorld(), Pieces.Pattern[Each.Piece].Class, Pieces.Pattern[Each.Piece].Transform.GetLocation()) != nullptr
+				: Each.Actor.IsValid() && !Each.Actor->GetIsDismantled();
+		}
+		int32 CountLeft(const FRun& R) const { return Algo::CountIf(Items, [this, &R](const FItem& Each) { return Stands(R, Each); }); }
+		int32 CountOthers(const FRun& R) const
+		{
+			TArray<AreaActionsBuildings::FSnapshot> Found;
+			AreaActionsBuildings::CollectAll(R.GetWorld(), OtherArea, Found);
+			return Found.Num();
+		}
+	};
+
+	// Everybody's inventory, a player's who has left too, and every crate
+	FCounts ItemsEverywhere(const FRun& R)
+	{
+		FCounts Out;
+		TArray<FInventoryStack> Stacks;
+		for (TActorIterator<AFGCharacterPlayer> It(R.GetWorld()); It; ++It)
+		{
+			if (IsValid(*It) && It->GetInventory())
+			{
+				Stacks.Reset();
+				It->GetInventory()->GetInventoryStacks(Stacks);
+				AddSolids(Out, Stacks);
+			}
+		}
+		for (TActorIterator<AFGCrate> It(R.GetWorld()); It; ++It)
+		{
+			if (IsValid(*It) && It->GetInventory())
+			{
+				Stacks.Reset();
+				It->GetInventory()->GetInventoryStacks(Stacks);
+				AddSolids(Out, Stacks);
+			}
+		}
+		return Out;
+	}
+
+	void AddSelectAll(FRun& R, TFunction<int32(FRun&)> Want, const TCHAR* What)
+	{
+		AddOpenAction(R, TEXT("SelectDismantle"));
+		R.Steps.Add([Want, What, Since = MakeShared<double>(0.0)](FRun& Self)
+		{
+			*Since = *Since > 0.0 ? *Since : Self.Now();
+			const int32 Selected = UAreaActionSelectDismantle::GetSelected(UAreaActionSelectDismantle::GetState(GetCharacter(Self)));
+			if (Selected < Want(Self) && Self.Now() - *Since < 60.0)
+			{
+				return EStep::Wait;
+			}
+			Self.Check(Selected == Want(Self), FString::Printf(TEXT("%s: %d (want %d)"), What, Selected, Want(Self)));
+			return EStep::Next;
+		});
+	}
+
+	void AddSelectDismantleStop(FRun& R, EStop Stop)
+	{
+		static constexpr int32 Storages = 40;
+		// A client's game takes 2 s and more to leave: both players' dismantling has to last longer
+		const int32 Foundations = Stop == EStop::Leave ? 3000 : 600, OtherFoundations = Stop == EStop::Leave ? 1500 : 300;
+		const FSceneRef S = MakeShared<FScene>();
+		const TSharedRef<FStopState> T = MakeShared<FStopState>();
+		R.StepTimeoutSec = 120.0;
+		AddScene(R, S, 4000.0, [T, Foundations](FRun& Self, FScene& Scene)
+		{
+			T->Pieces.Base = Ground(Self, Scene.Center);
+			for (int32 Index = 0; Index < Storages; ++Index)
+			{
+				Scene.Inside.Add(SpawnStorage(Self, T->Pieces.Base + FVector(Index % 8 * 900.0 - 3200.0, Index / 8 * 1500.0 - 3000.0, 100.0), 7, 0));
+			}
+			for (int32 Index = 0; Index < Foundations; ++Index)
+			{
+				AddLightweight(Self, T->Pieces, TEXT("Build_Foundation_8x1_01"), TEXT("Recipe_Foundation_8x1_01"),
+					FTransform(T->Pieces.Base + FVector((Index % 10) * 800.0 - 3600.0, (Index / 10 % 10) * 800.0 - 3600.0, 1500.0 + Index / 100 * 40.0)));
+			}
+			for (const FVector& Place : Scene.ControlPlaces())
+			{
+				Scene.Controls.Add(SpawnStorage(Self, Place, 15, 0));
+			}
+		});
+		R.Steps.Add(WaitCalm(60));
+		// The other player's own dismantling, elsewhere. The client's list of steps is the same with a dedicated server, which has no such
+		// player and passes these steps by
+		const bool bOther = R.bMp && Stop != EStop::Death;
+		AddHost(R, [S, T, Stop, bOther, Foundations, OtherFoundations](FRun& Self)
+		{
+			for (const TWeakObjectPtr<AFGBuildable>& Each : S->Inside)
+			{
+				TArray<FInventoryStack> Refund;
+				IFGDismantleInterface::Execute_GetDismantleRefund(Each.Get(), Refund, false);
+				AddSolids(T->Items.Add_GetRef({ Each }).Refund, Refund);
+			}
+			for (int32 Index = 0; Index < T->Pieces.Pattern.Num(); ++Index)
+			{
+				const FPiece& Piece = T->Pieces.Pattern[Index];
+				const FRuntimeBuildableInstanceData* Data = FindLightweight(Self.GetWorld(), Piece.Class, Piece.Transform.GetLocation());
+				TArray<FInventoryStack> Refund;
+				if (Data)
+				{
+					Piece.Class->GetDefaultObject<AFGBuildable>()->GetLightweightBuildableDismantleRefundReturns(Self.GetWorld(), Data->BuiltWithRecipe, Data->TypeSpecificData, Refund);
+				}
+				AddSolids(T->Items.Add_GetRef({ nullptr, Index }).Refund, Refund);
+			}
+			if (bOther && !Self.bDedicated)
+			{
+				const FVector At = T->Pieces.Base + FVector(0, 14000, 1500);
+				for (int32 Index = 0; Index < OtherFoundations; ++Index)
+				{
+					AddLightweight(Self, T->Others, TEXT("Build_Foundation_8x1_01"), TEXT("Recipe_Foundation_8x1_01"),
+						FTransform(At + FVector((Index % 10) * 800.0 - 3600.0, (Index / 10 % 10) * 800.0 - 3600.0, Index / 100 * 40.0)));
+				}
+				T->OtherArea = S->Area;
+				for (FVector2D& Corner : T->OtherArea.Polygon)
+				{
+					Corner.Y += 14000.0;
+				}
+				Self.Check(T->CountOthers(Self) == OtherFoundations, FString::Printf(TEXT("the other player's buildings: %d"), T->CountOthers(Self)));
+			}
+			if (Stop == EStop::Vehicle)
+			{
+				UClass* Class = GameClass(TEXT("BP_Truck"));
+				FActorSpawnParameters Parameters;
+				Parameters.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+				T->Truck = Class ? Self.GetWorld()->SpawnActor<AFGWheeledVehicle>(Class, FTransform(Self.ActingPlace() + FVector(0, -1800, 300)), Parameters) : nullptr;
+				Self.Check(T->Truck.IsValid(), TEXT("a truck"));
+			}
+			// No room for the refund, and the player's setting is that crates do not merge: the slices turn it on and off again
+			AFGCharacterPlayer* Character = GetCharacter(Self);
+			T->Character = Character;
+			Character->Server_UpdateClientSettings_Implementation(Character->GetFlySpeedMultiplier(), Character->GetDismantleCratePlacementMode(), false);
+			UClass* Filler = LoadClass<UFGItemDescriptor>(nullptr, TEXT("/Game/FactoryGame/Resource/Parts/Silica/Desc_Silica.Desc_Silica_C"));
+			while (Filler && Character->GetInventory()->AddStack(FInventoryStack(UFGItemDescriptor::GetStackSize(Filler), Filler), true) > 0)
+			{
+			}
+			T->Before = ItemsEverywhere(Self);
+			// One call of the game's a frame: time to step in
+			SetBudget(0.0f);
+			Self.Check(T->CountLeft(Self) == Foundations + Storages, FString::Printf(TEXT("%d buildings to dismantle"), T->CountLeft(Self)));
+			return EStep::Next;
+		});
+		AddSelectAll(R, [Foundations](FRun&) { return Foundations + Storages; }, TEXT("selected"));
+		R.Steps.Add(WaitSeconds(1.0));
+		R.Steps.Add([](FRun& Self)
+		{
+			MouseButton(Self, IE_Pressed);
+			return EStep::Next;
+		});
+		if (bOther)
+		{
+			AddHost(R, [](FRun& Self)
+			{
+				if (AFGCharacterPlayer* Own = Self.bDedicated ? nullptr : Cast<AFGCharacterPlayer>(Self.GetLocalPlayer()->GetPawn()); Own && !UAreaActionSelectDismantle::GetState(Own))
+				{
+					Own->HotKeyDismantle();
+				}
+				return EStep::Next;
+			});
+		}
+		AddHost(R, [T, Stop, Foundations](FRun& Self)
+		{
+			const int32 Left = T->CountLeft(Self);
+			if (Left > Foundations + Storages - 24)
+			{
+				return EStep::Wait;
+			}
+			Self.Check(Left > 300, FString::Printf(TEXT("the server is at it: %d of %d left"), Left, T->Items.Num()));
+			AFGCharacterPlayer* Character = T->Character.Get();
+			if (Stop == EStop::Death)
+			{
+				Character->GetHealthComponent()->Kill();
+				Self.Check(!Character->IsAliveAndWell(), TEXT("the player is dead"));
+			}
+			else if (Stop == EStop::Vehicle)
+			{
+				const bool bIn = T->Truck.IsValid() && T->Truck->DriverEnter(Character);
+				Self.Check(bIn && T->Truck->GetDriver() == Character, TEXT("the player sits in the truck"));
+			}
+			return EStep::Next;
+		});
+		R.Steps.Add([](FRun& Self)
+		{
+			MouseButton(Self, IE_Released);
+			return EStep::Next;
+		});
+		if (bOther)
+		{
+			// As the game's own dismantling asks the server, with the host's Build Gun
+			AddHost(R, [T](FRun& Self)
+			{
+				if (Self.bDedicated)
+				{
+					return EStep::Next;
+				}
+				UFGBuildGunStateDismantle* State = UAreaActionSelectDismantle::GetState(Cast<AFGCharacterPlayer>(Self.GetLocalPlayer()->GetPawn()));
+				if (!Self.Check(State != nullptr, TEXT("the other player's Build Gun is in the dismantle mode")))
+				{
+					return EStep::Next;
+				}
+				TArray<AreaActionsBuildings::FSnapshot> Found;
+				AreaActionsBuildings::CollectAll(Self.GetWorld(), T->OtherArea, Found);
+				TArray<FDismantleLightweightBundle> Bundles;
+				for (const AreaActionsBuildings::FSnapshot& Each : Found)
+				{
+					if (Bundles.IsEmpty() || Bundles.Last().BuildableClass != Each.Class)
+					{
+						Bundles.Emplace(Each.Class);
+					}
+					Bundles.Last().RemovalIndices.Add(Each.LightweightIndex);
+				}
+				UAreaActionSelectDismantle::DismantleForTest(State, Bundles);
+				return EStep::Next;
+			});
+		}
+		if (Stop == EStop::Leave)
+		{
+			AddClientLeaves(R, TEXT("in the middle of its dismantling"));
+		}
+		AddHost(R, [T, Stop, bOther, OtherFoundations](FRun& Self)
+		{
+			// In the vehicle the job stays and waits; else it has ended
+			const AAreaActionsServerSubsystem* Server = AAreaActionsServerSubsystem::Get(Self.GetWorld());
+			const int32 Want = Stop == EStop::Vehicle ? 1 : 0;
+			T->Since = T->Since > 0.0 ? T->Since : Self.Now();
+			if ((Server->NumJobs() > Want || Self.Now() - T->Since < 2.0) && Self.Now() - T->Since < 60.0)
+			{
+				return EStep::Wait;
+			}
+			T->Since = 0.0;
+			T->Left = T->CountLeft(Self);
+			Self.Check(Server->NumJobs() == Want, FString::Printf(TEXT("jobs on the server %d (want %d), %d of %d buildings left"), Server->NumJobs(), Want, T->Left, T->Items.Num()));
+			if (bOther && !Self.bDedicated)
+			{
+				Self.Check(T->CountOthers(Self) == 0, FString::Printf(TEXT("the other player's dismantling went on to its end: %d of %d left"), T->CountOthers(Self), OtherFoundations));
+			}
+			return EStep::Next;
+		});
+		Mark(R, ESide::Host);
+		R.Steps.Add(WaitSeconds(3.0));
+		// What the buildings that are gone gave, all of it; the other player's too
+		const auto CheckRefund = [T, bOther, OtherFoundations](FRun& Self)
+		{
+			FCounts Want;
+			for (const FStopState::FItem& Each : T->Items)
+			{
+				if (!T->Stands(Self, Each))
+				{
+					for (const TPair<TSubclassOf<UFGItemDescriptor>, int32>& Entry : Each.Refund)
+					{
+						Want.FindOrAdd(Entry.Key) += Entry.Value;
+					}
+				}
+			}
+			if (bOther && !Self.bDedicated)
+			{
+				for (const TPair<TSubclassOf<UFGItemDescriptor>, int32>& Entry : T->Items.Last().Refund)
+				{
+					Want.FindOrAdd(Entry.Key) += Entry.Value * OtherFoundations;
+				}
+			}
+			const FCounts Now = ItemsEverywhere(Self);
+			FCounts Got;
+			for (const TPair<TSubclassOf<UFGItemDescriptor>, int32>& Entry : Want)
+			{
+				Got.Add(Entry.Key, Now.FindRef(Entry.Key) - T->Before.FindRef(Entry.Key));
+			}
+			Self.Check(Total(Want) > 0 && SameCounts(Got, Want), FString::Printf(TEXT("refund in all inventories and crates: %s (want %s)"), *ItemsText(Got), *ItemsText(Want)));
+			const AFGCharacterPlayer* Character = T->Character.Get();
+			Self.Check(!Character || !Character->GetAllowDismantleCrateMerging(), FString::Printf(TEXT("the player's setting for merging crates is off as before (%s)"), Character ? TEXT("read from their character") : TEXT("the character is gone")));
+		};
+		R.Steps.Add([S, T, CheckRefund](FRun& Self)
+		{
+			const int32 Left = T->CountLeft(Self);
+			Self.Check(Left == T->Left && Left > 300 && Left < T->Items.Num() && AllValid(S->Controls), FString::Printf(TEXT("3 s later the rest stands: %d (before %d), controls %d"), Left, T->Left, S->Controls.Num()));
+			CheckRefund(Self);
+			return EStep::Next;
+		});
+		if (Stop == EStop::Leave)
+		{
+			// The host's Build Gun is still out from its own dismantling: the tool cannot come to hand until it is away
+			AddHost(R, [](FRun& Self)
+			{
+				AFGCharacterPlayer* Own = Self.bDedicated ? nullptr : Cast<AFGCharacterPlayer>(Self.GetLocalPlayer()->GetPawn());
+				if (Own && Own->IsBuildGunEquipped())
+				{
+					Own->ToggleBuildGun();
+				}
+				return EStep::Next;
+			});
+			AddHostGoesOn(R);
+			return;
+		}
+		if (Stop == EStop::Vehicle)
+		{
+			R.Steps.Add([T](FRun& Self)
+			{
+				Self.Check(T->Truck.IsValid() && T->Truck->DriverLeave(), TEXT("the player gets out"));
+				return EStep::Next;
+			});
+			R.Steps.Add([T, CheckRefund](FRun& Self)
+			{
+				const AAreaActionsServerSubsystem* Server = AAreaActionsServerSubsystem::Get(Self.GetWorld());
+				T->Since = T->Since > 0.0 ? T->Since : Self.Now();
+				if ((Server->NumJobs() > 0 || Self.Now() - T->Since < 2.0) && Self.Now() - T->Since < 60.0)
+				{
+					return EStep::Wait;
+				}
+				Self.Check(Server->NumJobs() == 0 && T->CountLeft(Self) == 0, FString::Printf(TEXT("the dismantling went on to its end: jobs %d, %d left"), Server->NumJobs(), T->CountLeft(Self)));
+				CheckRefund(Self);
+				return EStep::Next;
+			});
+			Mark(R, ActSide(R));
+			return;
+		}
+		// Alive again, the rest can be selected
+		Mark(R, ActSide(R));
+		R.Steps.Add([](FRun& Self)
+		{
+			AFGPlayerController* Player = Cast<AFGPlayerController>(Self.GetPlayer());
+			Self.Check(Player->NeedRespawn(), TEXT("the game wants a respawn"));
+			Player->StartRespawn();
+			return EStep::Next;
+		});
+		R.Steps.Add([](FRun& Self)
+		{
+			const AFGPlayerController* Player = Cast<AFGPlayerController>(Self.GetPlayer());
+			const AFGCharacterPlayer* Character = GetCharacter(Self);
+			return Character && Character->IsAliveAndWell() && !Player->IsRespawning() ? EStep::Next : EStep::Wait;
+		});
+		R.Steps.Add(WaitSeconds(3.0));
+		AddHost(R, [](FRun& Self)
+		{
+			AFGCharacterPlayer* Character = GetCharacter(Self);
+			Character->TeleportTo(Self.bMp ? Self.Origin : Character->GetActorLocation(), Character->GetActorRotation());
+			return EStep::Next;
+		});
+		AddEquipTool(R);
+		R.Steps.Add([S](FRun& Self)
+		{
+			Self.Check(SetToolArea(Self, *S), TEXT("tool area set again"));
+			return EStep::Next;
+		});
+		R.Steps.Add(WaitSeconds(3.0));
+		AddSelectAll(R, [S](FRun& Self)
+		{
+			// This game's own count: a client has no list of the host's
+			TArray<AreaActionsBuildings::FSnapshot> Found;
+			AreaActionsBuildings::CollectAll(Self.GetWorld(), S->Area, Found);
+			return Found.Num();
+		}, TEXT("what is left selected again"));
+		R.Steps.Add([](FRun& Self)
+		{
+			const int32 Selected = UAreaActionSelectDismantle::GetSelected(UAreaActionSelectDismantle::GetState(GetCharacter(Self)));
+			Self.Check(Selected > 300, FString::Printf(TEXT("%d selected again"), Selected));
+			return EStep::Next;
+		});
+	}
+
+	// AA-145 (4): a client marks at most so many at once and is told so; the host has no limit
+	void AddSelectDismantleLimit(FRun& R)
+	{
+		static constexpr int32 Limit = 100, Foundations = 250;
+		const FSceneRef S = MakeShared<FScene>();
+		const TSharedRef<FCopyState> C = MakeShared<FCopyState>();
+		const int32 Want = R.bMp && R.bPeerActs ? Limit : Foundations + 1;
+		AddScene(R, S, 4000.0, [C](FRun& Self, FScene& Scene)
+		{
+			C->Base = Ground(Self, Scene.Center);
+			Scene.Inside.Add(SpawnStorage(Self, C->Base + FVector(0, 0, 100), 7, 0));
+			for (int32 Index = 0; Index < Foundations; ++Index)
+			{
+				AddLightweight(Self, *C, TEXT("Build_Foundation_8x1_01"), TEXT("Recipe_Foundation_8x1_01"),
+					FTransform(C->Base + FVector((Index % 10) * 800.0 - 3600.0, (Index / 10 % 10) * 800.0 - 3600.0, 1500.0 + Index / 100 * 100.0)));
+			}
+			for (const FVector& Place : Scene.ControlPlaces())
+			{
+				Scene.Controls.Add(SpawnStorage(Self, Place, 15, 0));
+			}
+		});
+		R.Steps.Add(WaitCalm(60));
+		R.Steps.Add([](FRun& Self)
+		{
+			IConsoleVariable* Most = IConsoleManager::Get().FindConsoleVariable(TEXT("AreaActions.ClientSelectLimit"));
+			Self.Check(Most && Most->GetInt() == 10000, FString::Printf(TEXT("a client's limit is %d"), Most ? Most->GetInt() : -1));
+			Most->Set(Limit, ECVF_SetByCode);
+			return EStep::Next;
+		});
+		AddSelectAll(R, [Want](FRun&) { return Want; }, TEXT("selected"));
+		R.Steps.Add(WaitSeconds(2.0));
+		R.Steps.Add([Want](FRun& Self)
+		{
+			const int32 Selected = UAreaActionSelectDismantle::GetSelected(UAreaActionSelectDismantle::GetState(GetCharacter(Self)));
+			const FString Text = PopupBody(ShownPopup(Self));
+			const bool bTold = Text.Contains(TEXT("100 of the area's 251 buildings are selected"));
+			Self.Check(Selected == Want && bTold == (Want == Limit), FString::Printf(TEXT("2 s later selected %d (want %d), the window says '%s'"), Selected, Want, *Text));
+			if (IConsoleVariable* Most = IConsoleManager::Get().FindConsoleVariable(TEXT("AreaActions.ClientSelectLimit")))
+			{
+				Most->Set(10000, ECVF_SetByCode);
+			}
+			return EStep::Next;
+		});
+	}
+
 	// The client asks for SetRecipe on 1000 machines that hold items, the server changes one a frame (budget 0), and the client leaves:
 	// the job ends without it, and the items of the machines it changed are in crates
 	void AddDisconnectJob(FRun& R)
@@ -10633,18 +11065,18 @@ namespace
 			return EStep::Next;
 		});
 		R.Steps.Add(WaitFrames(5));
-		// A press without a move, held long: neither a corner nor a new height
-		AddDrag(R, OnWall(H, 700.0), OnWall(H, 700.0));
+		// A press on the wall without a move, held long, the ground behind it: a click, the height stays (AA-144 (3))
+		AddDrag(R, [H](FRun&) { return H->At(-200, -300); }, [H](FRun&) { return H->At(-200, -300); });
 		R.Steps.Add([H](FRun& Self)
 		{
-			CheckLimits(Self, H->Low, H->High, 4, TEXT("held for half a second without a move"));
+			CheckLimits(Self, H->Low, H->High, 5, TEXT("held for half a second without a move"));
 			return EStep::Next;
 		});
 		// The ground behind the near wall, seen through it
 		AddClickAt(R, [H](FRun&) { return H->At(-200, 100); });
 		R.Steps.Add([](FRun& Self)
 		{
-			Self.Check(AreaCorners(Self) == 5, FString::Printf(TEXT("a short click through the wall: corners %d (want 5)"), AreaCorners(Self)));
+			Self.Check(AreaCorners(Self) == 6, FString::Printf(TEXT("a short click through the wall: corners %d (want 6)"), AreaCorners(Self)));
 			return EStep::Next;
 		});
 	}
@@ -10883,6 +11315,669 @@ namespace
 		R.Steps.Add([S](FRun& Self)
 		{
 			Self.Check(S->Message.Contains(TEXT("Dismantled 1 building")), FString::Printf(TEXT("result '%s'"), *S->Message));
+			return EStep::Next;
+		});
+	}
+
+	// AA-144: the picture itself says which point of the world the crosshair is on, not a collision shape: the depth of a small picture
+	// taken from the player's camera, without the tool's own indicators, grass and plants. Its middle pixel lies on the camera's axis
+	struct FAimState
+	{
+		TWeakObjectPtr<ASceneCapture2D> Eye;
+		TStrongObjectPtr<UTextureRenderTarget2D> Picture;
+		// The place of the scene on the ground, and what stands there
+		FVector Center = FVector::ZeroVector, Ahead = FVector::ForwardVector, Right = FVector::RightVector;
+		FCopyState Pieces;
+		FScene Scene;
+		// One click: what it is aimed at, the seen point at the press, the corners before it
+		FVector Target = FVector::ZeroVector, Seen = FVector::ZeroVector;
+		TArray<FVector> Before;
+		int32 Corner = INDEX_NONE;
+		double Low = 0.0, High = 0.0;
+		// The pillar's radius (cm), the clicks made, and per kind of check how many went well
+		double Radius = 0.0;
+		int32 Clicks = 0;
+		int32 Good = 0, All = 0;
+		double Worst = 0.0;
+
+		FVector At(double X, double Y, double Z = 0.0) const { return Center + Ahead * X + Right * Y + FVector(0, 0, Z); }
+	};
+	using FAimRef = TSharedRef<FAimState>;
+
+	// The tool's log lines of the clicks, while it lives
+	struct FClickLines : public FOutputDevice
+	{
+		TArray<FString> Lines;
+		FClickLines() { GLog->AddOutputDevice(this); }
+		virtual ~FClickLines() override { GLog->RemoveOutputDevice(this); }
+		virtual void Serialize(const TCHAR* V, ELogVerbosity::Type Verbosity, const FName& Category) override
+		{
+			if (Category == LogAreaActionsCpp.GetCategoryName() && FCString::Strncmp(V, TEXT("Tool click:"), 11) == 0)
+			{
+				Lines.Add(V);
+			}
+		}
+	};
+
+	TArray<AActor*> ToolIndicators(const FRun& R)
+	{
+		TArray<AActor*> Out;
+		for (TActorIterator<AActor> It(R.GetWorld()); It; ++It)
+		{
+			if (It->GetClass()->GetPathName().StartsWith(TEXT("/AreaActionsReborn/Equipment/AreaActions/Indicators/")))
+			{
+				Out.Add(*It);
+			}
+		}
+		return Out;
+	}
+
+	// False when the crosshair is on the sky
+	bool SeenPoint(const FRun& R, FAimState& A, FVector& Out)
+	{
+		static constexpr int32 Size = 1025;
+		const APlayerCameraManager* Camera = R.GetPlayer()->PlayerCameraManager;
+		if (!A.Eye.IsValid())
+		{
+			A.Eye = R.GetWorld()->SpawnActor<ASceneCapture2D>();
+			A.Picture = TStrongObjectPtr<UTextureRenderTarget2D>(NewObject<UTextureRenderTarget2D>());
+			A.Picture->RenderTargetFormat = RTF_RGBA32f;
+			A.Picture->InitAutoFormat(Size, Size);
+			A.Picture->UpdateResourceImmediate(true);
+			USceneCaptureComponent2D* Capture = A.Eye->GetCaptureComponent2D();
+			Capture->bCaptureEveryFrame = false;
+			Capture->bCaptureOnMovement = false;
+			Capture->CaptureSource = SCS_SceneDepth;
+			Capture->TextureTarget = A.Picture.Get();
+			Capture->ShowFlags.SetInstancedGrass(false);
+			Capture->ShowFlags.SetInstancedFoliage(false);
+		}
+		USceneCaptureComponent2D* Capture = A.Eye->GetCaptureComponent2D();
+		// Eight times nearer: in a picture as coarse as the screen the meshes are drawn simplified by up to a pixel, 20 cm at 100 m
+		Capture->FOVAngle = FMath::RadiansToDegrees(2.0 * FMath::Atan(FMath::Tan(FMath::DegreesToRadians(Camera->GetFOVAngle() / 2.0)) / 8.0));
+		Capture->HiddenActors.Reset();
+		APawn* Pawn = R.GetPlayer()->GetPawn();
+		TArray<AActor*> Hidden = ToolIndicators(R);
+		Hidden.Add(Pawn);
+		Pawn->GetAttachedActors(Hidden, false, true);
+		for (AActor* Each : Hidden)
+		{
+			Capture->HiddenActors.Add(Each);
+		}
+		const FVector From = Camera->GetCameraLocation();
+		const FRotator Look = Camera->GetCameraRotation();
+		Capture->SetWorldLocationAndRotation(From, Look);
+		Capture->CaptureScene();
+		TArray<FLinearColor> Pixels;
+		FTextureRenderTargetResource* Resource = A.Picture->GameThread_GetRenderTargetResource();
+		const FIntRect Middle(Size / 2, Size / 2, Size / 2 + 1, Size / 2 + 1);
+		if (!Resource || !Resource->ReadLinearColorPixels(Pixels, FReadSurfaceDataFlags(RCM_MinMax), Middle) || Pixels.IsEmpty())
+		{
+			return false;
+		}
+		const double Depth = Pixels[0].R;
+		Out = From + Look.Vector() * Depth;
+		return Depth > 1.0 && Depth < 1000000.0;
+	}
+
+	// The player hangs in the air with the camera there
+	void HangAt(const FRun& R, const FVector& CameraAt)
+	{
+		AFGCharacterPlayer* Character = GetCharacter(R);
+		// A machine's top or a slope at the feet would push the player and turn the view
+		Character->SetActorEnableCollision(false);
+		Character->GetCharacterMovement()->SetMovementMode(MOVE_Flying);
+		Character->GetCharacterMovement()->StopMovementImmediately();
+		const FVector Eyes = R.GetPlayer()->PlayerCameraManager->GetCameraLocation() - Character->GetActorLocation();
+		Character->TeleportTo(CameraAt - Eyes, Character->GetActorRotation(), false, true);
+	}
+
+	enum class EPress : uint8 { Click, Twitch, QuickTwitch, Hold };
+	const TCHAR* const PressNames[] = { TEXT("click"), TEXT("click with a 1 degree twitch, held 0.4 s"), TEXT("quick click with a 1 degree twitch"), TEXT("click held 1 s") };
+
+	// The camera at From, the crosshair on A->Target; the seen point and the corners are written down as the button goes down
+	void AddPressFrom(FRun& R, const FAimRef& A, TFunction<FVector(FRun&)> From, EPress Press)
+	{
+		R.Steps.Add([From](FRun& Self)
+		{
+			HangAt(Self, From(Self));
+			return EStep::Next;
+		});
+		R.Steps.Add(WaitFrames(3));
+		AddLook(R, [A](FRun&) { return A->Target; });
+		// AddLook is content with 0.08 degrees, 14 cm at 100 m
+		R.Steps.Add([A](FRun& Self)
+		{
+			LookAt(Self, A->Target);
+			return EStep::Next;
+		});
+		R.Steps.Add(WaitFrames(20));
+		R.Steps.Add([A, Press](FRun& Self)
+		{
+			A->Before = VectorArray(GetTool(Self), TEXT("CornerLocations"));
+			const APlayerCameraManager* Camera = Self.GetPlayer()->PlayerCameraManager;
+			const double Turned = FMath::RadiansToDegrees(FMath::Acos(FMath::Min(1.0, FVector::DotProduct(Camera->GetCameraRotation().Vector(), (A->Target - Camera->GetCameraLocation()).GetSafeNormal()))));
+			if (Turned > 0.01)
+			{
+				Self.Check(false, FString::Printf(TEXT("the camera looks %.2f degrees beside the target as the button goes down"), Turned));
+			}
+			if (!SeenPoint(Self, *A, A->Seen))
+			{
+				A->Seen = FVector::ZeroVector;
+			}
+			++A->Clicks;
+			if (Press == EPress::Click)
+			{
+				PressKey(Self, EKeys::LeftMouseButton);
+			}
+			else
+			{
+				MouseButton(Self, IE_Pressed);
+			}
+			return EStep::Next;
+		});
+		if (Press != EPress::Click)
+		{
+			R.Steps.Add(WaitSeconds(Press == EPress::Hold ? 1.0 : 0.05));
+			R.Steps.Add([Press](FRun& Self)
+			{
+				if (Press != EPress::Hold)
+				{
+					Self.GetPlayer()->SetControlRotation(Self.GetPlayer()->GetControlRotation() + FRotator(1.0, 0.5, 0.0));
+				}
+				return EStep::Next;
+			});
+			R.Steps.Add(WaitSeconds(Press == EPress::Twitch ? 0.35 : 0.05));
+			R.Steps.Add([](FRun& Self)
+			{
+				MouseButton(Self, IE_Released);
+				return EStep::Next;
+			});
+		}
+		R.Steps.Add(WaitFrames(8));
+	}
+
+	// An area without a height given by hand for the tool, around a point
+	void SetAimArea(FRun& R, FAimState& A, const FVector& Middle, double HalfSize, double Low, double High)
+	{
+		A.Scene.Corners.Reset();
+		if (HalfSize > 0.0)
+		{
+			for (const FVector2D& Sign : { FVector2D(-1, -1), FVector2D(-1, 1), FVector2D(1, 1), FVector2D(1, -1) })
+			{
+				A.Scene.Corners.Add(Middle + A.Ahead * (Sign.X * HalfSize) + A.Right * (Sign.Y * HalfSize));
+			}
+		}
+		A.Scene.Area.MinZ = Low;
+		A.Scene.Area.MaxZ = High;
+		SetToolArea(R, A.Scene);
+		A.Low = Low;
+		A.High = High;
+	}
+
+	void AddAimPlace(FRun& R, const FAimRef& A)
+	{
+		AddEquipTool(R);
+		R.Steps.Add([A](FRun& Self)
+		{
+			const APawn* Pawn = Self.GetPlayer()->GetPawn();
+			A->Ahead = Pawn->GetActorForwardVector().GetSafeNormal2D();
+			A->Right = FVector(-A->Ahead.Y, A->Ahead.X, 0.0);
+			// Whoever sits at the computer moves its mouse: 0.1 degrees are 17 cm at 100 m
+			Self.GetPlayer()->SetIgnoreLookInput(true);
+			Self.Check(GroundBelow(Self.GetWorld(), Pawn->GetActorLocation() + A->Ahead * 4000.0, A->Center) && SelectState(GetTool(Self), TEXT("NewEnumerator1")), TEXT("ground ahead, corner mode"));
+			return EStep::Next;
+		});
+	}
+
+	// What the clicks of this kind came to: a pillar at most 10 cm beside the seen point, one more than before
+	void CheckPlaced(FRun& R, FAimState& A, const FString& What, const FString& Rays)
+	{
+		const TArray<FVector> After = VectorArray(GetTool(R), TEXT("CornerLocations"));
+		TArray<FVector> New = After;
+		New.RemoveAll([&A](const FVector& Each) { return A.Before.ContainsByPredicate([&Each](const FVector& Old) { return Old.Equals(Each, 0.01); }); });
+		const double Off = New.Num() == 1 ? FVector::Dist2D(New[0], A.Seen) : -1.0;
+		const bool bLimits = FMath::IsNearlyEqual(AreaBottom(R), A.Low, 0.1) && FMath::IsNearlyEqual(AreaTop(R), A.High, 0.1);
+		R.Check(After.Num() == A.Before.Num() + 1 && New.Num() == 1 && Off <= 10.0 && A.Seen != FVector::ZeroVector, FString::Printf(TEXT("%s: corners %d to %d, the pillar %.1f cm beside the seen point %s%s%s"),
+			*What, A.Before.Num(), After.Num(), Off, *A.Seen.ToCompactString(), bLimits || A.Before.Num() < 3 ? TEXT("") : TEXT(", the height changed"), *Rays));
+	}
+
+	// AA-144 (1), (2), (3), (7): the pillar stands where the crosshair was as the button went down, on the surface the player sees; a click
+	// on a pillar takes that pillar away. Every click leaves one line in the log
+	void AddAreaAim(FRun& R)
+	{
+		const FAimRef A = MakeShared<FAimState>();
+		const TSharedRef<TUniquePtr<FClickLines>> Lines = MakeShared<TUniquePtr<FClickLines>>();
+		AddAimPlace(R, A);
+		R.Steps.Add([A, Lines](FRun& Self)
+		{
+			*Lines = MakeUnique<FClickLines>();
+			// Side by side, seen from the player's side with nothing in between
+			AddLightweight(Self, A->Pieces, TEXT("Build_Foundation_8x1_01"), TEXT("Recipe_Foundation_8x1_01"), FTransform(A->At(0, 1500, 100)));
+			AddLightweight(Self, A->Pieces, TEXT("Build_Wall_8x4_01"), TEXT("Recipe_Wall_8x4_01"), FTransform(A->At(0, 3000, 50)));
+			AddLightweight(Self, A->Pieces, TEXT("Build_FoundationGlass_01"), TEXT("Recipe_FoundationGlass_01"), FTransform(A->At(0, 7500, 300)));
+			AddActor(Self, A->Scene, A->Pieces, TEXT("Build_ConstructorMk1"), TEXT("Recipe_ConstructorMk1"), FTransform(A->At(0, 4500, 50)));
+			AddActor(Self, A->Scene, A->Pieces, TEXT("Build_ConveyorBeltMk1"), TEXT("Recipe_ConveyorBeltMk1"), FTransform(A->At(0, 6000, 150)), [](AFGBuildable* Actor)
+			{
+				if (TArray<FSplinePointData>* Spline = Cast<AFGBuildableConveyorBelt>(Actor)->GetMutableSplinePointData())
+				{
+					Spline->Reset();
+					Spline->Emplace(FVector(0, -400, 0), FVector(0, 800, 0));
+					Spline->Emplace(FVector(0, 400, 0), FVector(0, 800, 0));
+				}
+			});
+			return EStep::Next;
+		});
+		R.Steps.Add(WaitCalm(60));
+		struct FSurface
+		{
+			const TCHAR* Name;
+			FVector At;
+			// The camera's angle above the point
+			double Angle;
+			// Glass is not in the picture's depth: its collision, which is as flat, says where it is
+			bool bGlass = false;
+		};
+		// Several places on the machine: its collision is a few boxes, what the player sees is not. Not on a corner of the landscape's
+		// squares, where no trace from 5 m hits it, and not at the edge of the machine's top, where a millimetre decides
+		const TArray<FSurface> Surfaces = { { TEXT("terrain"), FVector(30, 40, 0), 45 }, { TEXT("foundation"), FVector(60, 1470, 150), 45 }, { TEXT("wall"), FVector(0, 3080, 250), 15 },
+			{ TEXT("machine, middle"), FVector(0, 4500, 250), 45 }, { TEXT("machine, side"), FVector(-250, 4650, 200), 30 }, { TEXT("machine, top"), FVector(-45, 4350, 620), 45 }, { TEXT("belt"), FVector(0, 6040, 150), 45 },
+			{ TEXT("glass foundation"), FVector(60, 7470, 350), 45, true } };
+		const auto Rays = [A](const FRun& Self)
+		{
+			// Information: how far beside the seen point each kind of trace hits
+			const APlayerCameraManager* Camera = Self.GetPlayer()->PlayerCameraManager;
+			const FVector From = Camera->GetCameraLocation(), To = From + Camera->GetCameraRotation().Vector() * 1000000.0;
+			FString Out;
+			const TPair<const TCHAR*, ECollisionChannel> Channels[] = { { TEXT("BuildGun"), ECC_GameTraceChannel5 }, { TEXT("Visibility"), ECC_Visibility }, { TEXT("WeaponInstantHit"), ECC_GameTraceChannel6 } };
+			for (const TPair<const TCHAR*, ECollisionChannel>& Channel : Channels)
+			{
+				for (const bool bComplex : { false, true })
+				{
+					FCollisionQueryParams Params(TEXT("AATestRays"), bComplex, Self.GetPlayer()->GetPawn());
+					Params.AddIgnoredActors(ToolIndicators(Self));
+					Params.AddIgnoredActor(GetTool(Self));
+					FHitResult Hit;
+					const bool bHit = Self.GetWorld()->LineTraceSingleByChannel(Hit, From, To, Channel.Value, Params);
+					Out += FString::Printf(TEXT("; %s%s %s"), Channel.Key, bComplex ? TEXT(" complex") : TEXT(""), bHit ? *FString::Printf(TEXT("%.1f cm %s"), FVector::Dist2D(Hit.Location, A->Seen),
+						*GetNameSafe(HitOwner(Self.GetWorld(), Hit))) : TEXT("nothing"));
+				}
+			}
+			return Out;
+		};
+		const TSharedRef<FString> RaysText = MakeShared<FString>();
+		const auto Place = [&R, A, Rays, RaysText](const FSurface& Surface, double Distance, bool bArea, EPress Press)
+		{
+			R.Steps.Add([A, Surface, Distance, bArea](FRun& Self)
+			{
+				A->Target = A->At(Surface.At.X, Surface.At.Y, Surface.At.Z);
+				// The area's near wall stands between the player and the point
+				const double Half = bArea ? Distance * 30.0 : 0.0;
+				SetAimArea(Self, *A, A->Target, Half, bArea ? A->Target.Z - 1000.0 : NoBottom, bArea ? A->Target.Z + 10000.0 : NoTop);
+				return EStep::Next;
+			});
+			const auto From = [A, Surface, Distance](FRun&)
+			{
+				const double Angle = FMath::DegreesToRadians(Surface.Angle);
+				return A->Target - A->Ahead * (FMath::Cos(Angle) * Distance * 100.0) + FVector(0, 0, FMath::Sin(Angle) * Distance * 100.0);
+			};
+			AddPressFrom(R, A, From, Press);
+			R.Steps.Add([A, Surface, Distance, bArea, Press, Rays, RaysText](FRun& Self)
+			{
+				if (Surface.bGlass)
+				{
+					const APlayerCameraManager* Camera = Self.GetPlayer()->PlayerCameraManager;
+					FCollisionQueryParams Params(TEXT("AATestGlass"), true, Self.GetPlayer()->GetPawn());
+					Params.AddIgnoredActors(ToolIndicators(Self));
+					Params.AddIgnoredActor(GetTool(Self));
+					FHitResult Hit;
+					Self.GetWorld()->LineTraceSingleByChannel(Hit, Camera->GetCameraLocation(), Camera->GetCameraLocation() + Camera->GetCameraRotation().Vector() * 1000000.0, ECC_GameTraceChannel5, Params);
+					Self.Step(FString::Printf(TEXT("glass: the picture's depth ends %.1f cm from the collision"), FVector::Dist(Hit.Location, A->Seen)));
+					A->Seen = Hit.Location;
+				}
+				*RaysText = Press == EPress::Click ? Rays(Self) : FString();
+				CheckPlaced(Self, *A, FString::Printf(TEXT("%s, %.0f m, %s, %s"), Surface.Name, Distance, bArea ? TEXT("through a wall of the area") : TEXT("no area"), PressNames[static_cast<int32>(Press)]), *RaysText);
+				return EStep::Next;
+			});
+		};
+		for (const FSurface& Surface : Surfaces)
+		{
+			for (const double Distance : { 5.0, 30.0, 100.0 })
+			{
+				Place(Surface, Distance, false, EPress::Click);
+				Place(Surface, Distance, true, EPress::Click);
+			}
+		}
+		for (const EPress Press : { EPress::Twitch, EPress::QuickTwitch, EPress::Hold })
+		{
+			for (const double Distance : { 5.0, 50.0 })
+			{
+				Place(Surfaces[1], Distance, true, Press);
+			}
+			Place(Surfaces[1], 30.0, false, Press);
+		}
+		// The sky: nothing to stand on
+		R.Steps.Add([A](FRun& Self)
+		{
+			SetAimArea(Self, *A, A->Center, 0.0, NoBottom, NoTop);
+			A->Target = A->At(0, 0, 100000);
+			return EStep::Next;
+		});
+		AddPressFrom(R, A, [A](FRun&) { return A->At(-1000, 0, 500); }, EPress::Click);
+		R.Steps.Add([](FRun& Self)
+		{
+			Self.Check(AreaCorners(Self) == 0, FString::Printf(TEXT("a click at the sky: %d corners"), AreaCorners(Self)));
+			return EStep::Next;
+		});
+		// The pillars of a square of 20 m, away from the buildings
+		const auto Remove = [&R, A](int32 Index, double Distance, bool bFar, bool bLimits, EPress Press, bool bCount)
+		{
+			R.Steps.Add([A, Index, Distance, bFar, bLimits](FRun& Self)
+			{
+				const FVector Middle = A->At(0, -4000);
+				SetAimArea(Self, *A, Middle, 1000.0, bLimits ? Middle.Z - 300.0 : NoBottom, bLimits ? Middle.Z + 1700.0 : NoTop);
+				// The near left corner, where two walls meet before the player, or the far left one, seen through the near wall
+				A->Corner = bFar ? 3 : 0;
+				const TArray<AActor*> Pillars = ToolIndicators(Self);
+				const AActor* const* Pillar = Pillars.FindByPredicate([](const AActor* Each) { return Each->GetClass()->GetName().StartsWith(TEXT("AreaActionsCorner")); });
+				A->Radius = Pillar ? (*Pillar)->GetComponentsBoundingBox(true).GetExtent().X : 0.0;
+				// Up and down the pillar, its middle and both sides of it
+				const double Side = (Index % 3 - 1) * 0.7 * A->Radius;
+				A->Target = A->Scene.Corners[A->Corner] + A->Right * Side + FVector(0, 0, 150.0 + Index * 37 % 1400);
+				if (Index == 0)
+				{
+					Self.Check(A->Radius > 1.0, FString::Printf(TEXT("a pillar's radius %.1f cm, %s"), A->Radius, Pillar ? *(*Pillar)->GetComponentsBoundingBox(true).ToString() : TEXT("none")));
+				}
+				return EStep::Next;
+			});
+			AddPressFrom(R, A, [A, Index, Distance](FRun&)
+			{
+				// Straight before the near one, higher or lower, over the rise in the ground 80 m back; the far one from the side, past the near one and across the wall between them
+				const FVector Back = A->Corner == 3 ? A->Ahead * -0.94 + A->Right * 0.34 : -A->Ahead;
+				return FVector(FVector2D(A->Target + Back * Distance * 100.0), FMath::Max(A->Center.Z + 200.0 + Distance * 6.0, A->Target.Z + (Index % 4 - 1) * Distance * 15.0));
+			}, Press);
+			R.Steps.Add([A, Distance, bFar, bLimits, Press, bCount](FRun& Self)
+			{
+				const TArray<FVector> After = VectorArray(GetTool(Self), TEXT("CornerLocations"));
+				const FVector Gone = A->Scene.Corners[A->Corner];
+				const APlayerCameraManager* Camera = Self.GetPlayer()->PlayerCameraManager;
+				const bool bVisible = A->Seen == FVector::ZeroVector || FVector::Dist(Camera->GetCameraLocation(), A->Seen) > FVector::Dist(Camera->GetCameraLocation(), A->Target);
+				const bool bGood = After.Num() == 3 && !After.ContainsByPredicate([&Gone](const FVector& Each) { return Each.Equals(Gone, 0.01); });
+				A->All += bCount ? 1 : 0;
+				A->Good += bCount && bGood ? 1 : 0;
+				Self.Check(bGood && bVisible, FString::Printf(TEXT("a pillar %.0f m away, %s, %s, %s: corners 4 to %d (want 3, without the one clicked), nothing before it %d"), Distance,
+					bFar ? TEXT("behind a wall of the area") : TEXT("where two walls meet"), bLimits ? TEXT("20 m high") : TEXT("no height limits"), PressNames[static_cast<int32>(Press)], After.Num(), bVisible));
+				return EStep::Next;
+			});
+		};
+		int32 Index = 0;
+		for (const double Distance : { 4.0, 10.0, 30.0, 60.0, 100.0 })
+		{
+			for (const bool bFar : { false, true })
+			{
+				for (const bool bLimits : { true, false })
+				{
+					Remove(Index++, bFar ? Distance + 20.0 : Distance, bFar, bLimits, EPress::Click, true);
+				}
+			}
+		}
+		R.Steps.Add([A](FRun& Self)
+		{
+			Self.Check(A->Good == 20 && A->All == 20, FString::Printf(TEXT("pillars taken away by a click on them: %d of %d"), A->Good, A->All));
+			return EStep::Next;
+		});
+		for (const EPress Press : { EPress::Twitch, EPress::QuickTwitch, EPress::Hold })
+		{
+			Remove(Index++, 30.0, false, true, Press, false);
+			Remove(Index++, 40.0, true, true, Press, false);
+		}
+		R.Steps.Add([A, Lines](FRun& Self)
+		{
+			const int32 Count = Lines->IsValid() ? (*Lines)->Lines.Num() : -1;
+			const int32 Whole = Lines->IsValid() ? Algo::CountIf((*Lines)->Lines, [](const FString& Line) { return Line.Contains(TEXT("the aim hit")) || Line.Contains(TEXT("no surface")); }) : 0;
+			Lines->Reset();
+			Self.Check(Count == A->Clicks && Whole == Count, FString::Printf(TEXT("%d lines in the log for %d clicks, %d with what the aim hit"), Count, A->Clicks, Whole));
+			return EStep::Next;
+		});
+	}
+
+	// AA-144 (4), (5): what the tool shows under the crosshair. The marker is a pillar that is not one of the area's
+	struct FMarkerSeen
+	{
+		AActor* Marker = nullptr;
+		bool bShown = false;
+		int32 Pillars = 0, Red = 0;
+	};
+
+	FMarkerSeen SeeMarker(const FRun& R)
+	{
+		FMarkerSeen Out;
+		const UObject* Tool = GetTool(R);
+		const FArrayProperty* Property = Tool ? FindFProperty<FArrayProperty>(Tool->GetClass(), TEXT("CornerIndicators")) : nullptr;
+		const TArray<AActor*> Pillars = Property ? *Property->ContainerPtrToValuePtr<TArray<AActor*>>(Tool) : TArray<AActor*>();
+		for (AActor* Each : ToolIndicators(R))
+		{
+			if (!IsValid(Each) || !Each->GetClass()->GetName().StartsWith(TEXT("AreaActionsCorner")))
+			{
+				continue;
+			}
+			if (!Pillars.Contains(Each))
+			{
+				Out.Marker = Each;
+				Out.bShown = Out.bShown || !Each->IsHidden();
+				continue;
+			}
+			const UStaticMeshComponent* Mesh = Each->FindComponentByClass<UStaticMeshComponent>();
+			++Out.Pillars;
+			Out.Red += Mesh && GetNameSafe(Mesh->GetMaterial(0)).Contains(TEXT("CornerRemove")) ? 1 : 0;
+		}
+		return Out;
+	}
+
+	void AddAreaMarker(FRun& R)
+	{
+		const FAimRef A = MakeShared<FAimState>();
+		AddAimPlace(R, A);
+		const auto Aim = [&R, A](const FVector& Target)
+		{
+			R.Steps.Add([A, Target](FRun& Self)
+			{
+				A->Target = A->At(Target.X, Target.Y, Target.Z);
+				HangAt(Self, A->At(-500, 0, 350));
+				return EStep::Next;
+			});
+			R.Steps.Add(WaitFrames(3));
+			AddLook(R, [A](FRun&) { return A->Target; });
+			R.Steps.Add(WaitFrames(12));
+		};
+		const auto Shows = [&R, A](const TCHAR* What, bool bMarker, int32 Red)
+		{
+			R.Steps.Add([A, What, bMarker, Red](FRun& Self)
+			{
+				const FMarkerSeen Now = SeeMarker(Self);
+				Self.Check(Now.bShown == bMarker && Now.Red == Red, FString::Printf(TEXT("%s: marker shown %d (want %d), pillars %d, of them in the colour of taking away %d (want %d)"), What, Now.bShown, bMarker, Now.Pillars, Now.Red, Red));
+				if (bMarker && Now.Marker)
+				{
+					const FBox Box = Now.Marker->GetComponentsBoundingBox(true);
+					const bool bSeen = SeenPoint(Self, *A, A->Seen);
+					const double Off = FVector::Dist2D(Box.GetCenter(), A->Seen);
+					Self.Check(bSeen && Off <= 10.0 && FMath::Abs(Box.Min.Z - A->Seen.Z) <= 10.0, FString::Printf(TEXT("%s: the marker stands %.1f cm beside the seen point, its foot %.1f cm above it, %.1f cm wide"), What, Off, Box.Min.Z - A->Seen.Z, Box.GetSize().X));
+					Self.Check(!Now.Marker->GetActorEnableCollision() && !Now.Marker->GetIsReplicated(), TEXT("the marker has no collision and is in this player's game only"));
+				}
+				return EStep::Next;
+			});
+		};
+		const auto Shot = [&R](const TCHAR* Name)
+		{
+			R.Steps.Add(WaitSeconds(1.5));
+			R.Steps.Add([Name](FRun& Self)
+			{
+				const FString File = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Screenshots"), FString::Printf(TEXT("AAMarker_%s.png"), Name));
+				FScreenshotRequest::RequestScreenshot(File, true, false);
+				Self.Step(FString::Printf(TEXT("screenshot %s"), *File));
+				return EStep::Next;
+			});
+			R.Steps.Add(WaitFrames(10));
+		};
+		const auto Click = [&R](const TCHAR* What, int32 Want)
+		{
+			R.Steps.Add([](FRun& Self)
+			{
+				PressKey(Self, EKeys::LeftMouseButton);
+				return EStep::Next;
+			});
+			R.Steps.Add(WaitFrames(8));
+			R.Steps.Add([What, Want](FRun& Self)
+			{
+				Self.Check(AreaCorners(Self) == Want, FString::Printf(TEXT("%s: corners %d (want %d)"), What, AreaCorners(Self), Want));
+				return EStep::Next;
+			});
+		};
+		// The game's greeting covers the middle of the screen for the first seconds
+		R.Steps.Add(WaitSeconds(20.0));
+		const FVector Ground(30, 40, 0);
+		Aim(Ground);
+		Shows(TEXT("the ground"), true, 0);
+		Shot(TEXT("ground"));
+		Click(TEXT("a click where the marker stands"), 1);
+		R.Steps.Add([A](FRun& Self)
+		{
+			const TArray<FVector> Corners = VectorArray(GetTool(Self), TEXT("CornerLocations"));
+			Self.Check(Corners.Num() == 1 && FVector::Dist2D(Corners[0], A->Seen) <= 10.0, TEXT("the pillar stands where the marker was"));
+			return EStep::Next;
+		});
+		// The crosshair is on the new pillar's foot; a little above it, on the pillar itself
+		Aim(Ground + FVector(0, 0, 120));
+		Shows(TEXT("the pillar"), false, 1);
+		R.Steps.Add([A](FRun& Self)
+		{
+			// Everything drawn there: a second mesh in the old colour once hid the new one
+			for (TObjectIterator<UPrimitiveComponent> It; It; ++It)
+			{
+				if (It->GetWorld() == Self.GetWorld() && It->IsRegistered() && It->IsVisible() && It->GetOwner() && !It->GetOwner()->IsHidden() && It->Bounds.SphereRadius < 1000000.0 && It->Bounds.GetBox().ExpandBy(5.0).IsInside(A->Target)
+					&& It->Bounds.GetBox().GetSize().X < 300.0)
+				{
+					Self.Step(FString::Printf(TEXT("at the pillar: %s of %s, %s, material %s, %d slots, overlay %s"), *It->GetName(), *GetNameSafe(It->GetOwner()), *It->GetClass()->GetName(), *GetNameSafe(It->GetMaterial(0)), It->GetNumMaterials(),
+						It->IsA<UMeshComponent>() ? *GetNameSafe(Cast<UMeshComponent>(*It)->GetOverlayMaterial()) : TEXT("-")));
+				}
+			}
+			return EStep::Next;
+		});
+		Shot(TEXT("pillar"));
+		Aim(FVector(30, 300, 0));
+		Shows(TEXT("beside the pillar"), true, 0);
+		Shot(TEXT("beside"));
+		Aim(Ground + FVector(0, 0, 120));
+		Click(TEXT("a click on the coloured pillar"), 0);
+		Shows(TEXT("the pillar gone"), true, 0);
+		Aim(FVector(0, 0, 100000));
+		Shows(TEXT("the sky"), false, 0);
+		Click(TEXT("a click at the sky"), 0);
+		Aim(Ground);
+		AddOpenMenu(R);
+		Shows(TEXT("the menu open"), false, 0);
+		AddCloseMenu(R);
+		Aim(Ground);
+		Shows(TEXT("the menu closed"), true, 0);
+		for (const TCHAR* Mode : { TEXT("NewEnumerator14"), TEXT("NewEnumerator10") })
+		{
+			R.Steps.Add([Mode](FRun& Self)
+			{
+				Self.Check(SelectState(GetTool(Self), Mode), FString::Printf(TEXT("mode %s"), Mode));
+				return EStep::Next;
+			});
+			R.Steps.Add(WaitFrames(5));
+			R.Steps.Add([Mode](FRun& Self)
+			{
+				// "Clear" is over at once and gives the mode before it back
+				const FMarkerSeen Now = SeeMarker(Self);
+				if (FCString::Strcmp(Mode, TEXT("NewEnumerator14")) == 0)
+				{
+					Self.Check(!Now.bShown && Now.Red == 0, FString::Printf(TEXT("mode %s: marker shown %d"), Mode, Now.bShown));
+				}
+				else
+				{
+					Self.Step(FString::Printf(TEXT("mode %s: marker shown %d"), Mode, Now.bShown));
+				}
+				return EStep::Next;
+			});
+		}
+		R.Steps.Add([](FRun& Self)
+		{
+			Self.Check(SelectState(GetTool(Self), TEXT("NewEnumerator1")), TEXT("corner mode again"));
+			return EStep::Next;
+		});
+		Aim(Ground);
+		Shows(TEXT("the corner mode again"), true, 0);
+		// The pillar where two walls meet
+		R.Steps.Add([A](FRun& Self)
+		{
+			SetAimArea(Self, *A, A->At(330, 340), 300.0, A->Center.Z - 100.0, A->Center.Z + 300.0);
+			return EStep::Next;
+		});
+		Aim(Ground + FVector(0, 0, 120));
+		Shows(TEXT("a pillar of an area of four"), false, 1);
+		Shot(TEXT("area"));
+		// Without the tool the area's own pillars cannot be told from the marker by their class
+		const TSharedRef<TWeakObjectPtr<AActor>> Marker = MakeShared<TWeakObjectPtr<AActor>>();
+		R.Steps.Add([Marker](FRun& Self)
+		{
+			*Marker = SeeMarker(Self).Marker;
+			Self.Check(Marker->IsValid(), TEXT("the hidden marker is there before the tool goes"));
+			return EStep::Next;
+		});
+		AddPutToolAway(R);
+		R.Steps.Add([Marker](FRun& Self)
+		{
+			int32 Shown = 0;
+			for (const AActor* Each : ToolIndicators(Self))
+			{
+				Shown += IsValid(Each) && !Each->IsHidden() ? 1 : 0;
+			}
+			Self.Step(FString::Printf(TEXT("the area's own indicators still shown: %d"), Shown));
+			Self.Check(!Marker->IsValid(), TEXT("the tool put away: the marker is gone"));
+			return EStep::Next;
+		});
+	}
+
+	// AA-144 (6): the marker's cost in every frame, on the big save, an area of four pillars drawn, the camera turning
+	void AddBigSaveMarker(FRun& R)
+	{
+		const FAimRef A = MakeShared<FAimState>();
+		struct FCost { double Sum = 0.0, Most = 0.0; int32 Frames = 0, Shown = 0; double Yaw = 0.0; };
+		const TSharedRef<FCost> Cost = MakeShared<FCost>();
+		AddEquipTool(R);
+		R.Steps.Add([A](FRun& Self)
+		{
+			const APawn* Pawn = Self.GetPlayer()->GetPawn();
+			A->Ahead = Pawn->GetActorForwardVector().GetSafeNormal2D();
+			A->Right = FVector(-A->Ahead.Y, A->Ahead.X, 0.0);
+			A->Center = Pawn->GetActorLocation();
+			Self.Check(SelectState(GetTool(Self), TEXT("NewEnumerator1")), TEXT("corner mode"));
+			SetAimArea(Self, *A, A->Center, 2000.0, A->Center.Z - 1000.0, A->Center.Z + 3000.0);
+			Self.GetPlayer()->SetIgnoreLookInput(true);
+			Self.GetPlayer()->SetControlRotation(FRotator(-25.0, Pawn->GetActorRotation().Yaw, 0.0));
+			return EStep::Next;
+		});
+		R.Steps.Add(WaitCalm(60));
+		R.Steps.Add([Cost](FRun& Self)
+		{
+			Self.bMeasureFrames = true;
+			if (Cost->Frames > 0)
+			{
+				Cost->Sum += Self.MaxModMs;
+				Cost->Most = FMath::Max(Cost->Most, Self.MaxModMs);
+				Cost->Shown += SeeMarker(Self).bShown ? 1 : 0;
+			}
+			Self.MaxFrameMs = Self.MaxModMs = 0.0;
+			Self.GetPlayer()->SetControlRotation(Self.GetPlayer()->GetControlRotation() + FRotator(0.0, 1.0, 0.0));
+			if (++Cost->Frames <= 360)
+			{
+				return EStep::Wait;
+			}
+			Self.bMeasureFrames = false;
+			Self.Check(Cost->Shown > 180, FString::Printf(TEXT("the marker was shown in %d of 360 frames"), Cost->Shown));
+			Self.Check(Cost->Most > 0.0 && Cost->Most <= 1.0, FString::Printf(TEXT("the mod's part of a frame with the marker: at most %.3f ms (want 1), on average %.3f ms"), Cost->Most, Cost->Sum / 360.0));
 			return EStep::Next;
 		});
 	}
@@ -13276,6 +14371,16 @@ namespace
 			AddCopyRotate(R);
 			return true;
 		}
+		if (R.Scenario == TEXT("SelectDismantleDeath") || R.Scenario == TEXT("SelectDismantleVehicle") || R.Scenario == TEXT("DisconnectDismantle"))
+		{
+			AddSelectDismantleStop(R, R.Scenario == TEXT("SelectDismantleDeath") ? EStop::Death : R.Scenario == TEXT("SelectDismantleVehicle") ? EStop::Vehicle : EStop::Leave);
+			return true;
+		}
+		if (R.Scenario == TEXT("SelectDismantleLimit"))
+		{
+			AddSelectDismantleLimit(R);
+			return true;
+		}
 		if (R.Scenario.StartsWith(TEXT("SelectDismantle")))
 		{
 			AddSelectDismantle(R, FCString::Atoi(*R.Scenario.RightChop(15)));
@@ -13516,6 +14621,21 @@ namespace
 		if (R.Scenario == TEXT("AreaWheel"))
 		{
 			AddAreaWheel(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("AreaAim"))
+		{
+			AddAreaAim(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("AreaMarker"))
+		{
+			AddAreaMarker(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("BigSaveMarker"))
+		{
+			AddBigSaveMarker(R);
 			return true;
 		}
 		if (R.Scenario == TEXT("AreaLocked"))

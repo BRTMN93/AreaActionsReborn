@@ -7,6 +7,11 @@
 #include "Buildables/FGBuildable.h"
 #include "InstanceData.h"
 #include "Misc/CommandLine.h"
+#include "AreaActionsAimDepth.h"
+#include "AbstractInstanceManager.h"
+#include "Components/StaticMeshComponent.h"
+#include "Engine/OverlapResult.h"
+#include "Engine/World.h"
 #include "Net/Core/Misc/NetContext.h"
 #include "AreaActionsRCO.h"
 #include "Equipment/FGBuildGun.h"
@@ -34,6 +39,10 @@ static constexpr double HeightsBudgetSec = 0.004;
 static constexpr double WheelRange = 100000.0;
 // How long after a notch the next one still belongs to it
 static constexpr double WheelGoesOnSec = 2.0;
+// How far the camera turns up or down (degrees) before a press on a wall is a drag: less is the twitch of a hand that clicks
+static constexpr double DragFromDegrees = 2.0;
+// The marker of the place where a click puts a pillar (cm); far away it is as wide as a few pixels
+static constexpr double MarkerWidth = 12.0, MarkerWidthPerDistance = 0.004, MarkerHeight = 300.0;
 
 namespace
 {
@@ -95,6 +104,7 @@ namespace
 void AAreaActionsEquipment::EndPlay(const EEndPlayReason::Type Reason)
 {
 	WatchWheel(false);
+	WatchAim(false);
 	Super::EndPlay(Reason);
 }
 
@@ -242,13 +252,12 @@ void AAreaActionsEquipment::ProcessEvent(UFunction* Function, void* Parameters)
 		}
 		return;
 	}
-	// The Blueprint's InputKey LeftMouseButton places or deletes a corner at the end of the list, and its walls join the corners in that
-	// order: corners placed out of order around the area crossed into an X. Crossing walls are untangled.
+	// The Blueprint's InputKey LeftMouseButton: a click in one of the tool's modes, or for the running action
 	if (Text.StartsWith(TEXT("InpActEvt_LeftMouseButton")))
 	{
 		if (!bEquippedLocally || !PressWall(Function))
 		{
-			Click(Function, Parameters);
+			Click(Function, Parameters, Aim);
 		}
 		return;
 	}
@@ -305,6 +314,7 @@ void AAreaActionsEquipment::ProcessEvent(UFunction* Function, void* Parameters)
 			bEquippedLocally = true;
 			bEquipPending = false;
 			WatchWheel(true);
+			WatchAim(true);
 			UE_LOG(LogAreaActionsCpp, Log, TEXT("Tool WasEquipped: this player's, late, net mode %d"), NetMode());
 			if (UFunction* Graph = FindFunction(WasEquippedName))
 			{
@@ -336,6 +346,8 @@ void AAreaActionsEquipment::ProcessEvent(UFunction* Function, void* Parameters)
 		Press = FWallPress();
 		Turn = FWheelTurn();
 		WaitingAction = nullptr;
+		// Before the Blueprint keeps the pillars for the next time
+		WatchAim(false);
 		if (UAreaActionsRCO* Rco = GetPlayerRco())
 		{
 			Rco->bHeightsUnread = Heights.IsValid();
@@ -352,6 +364,7 @@ void AAreaActionsEquipment::ProcessEvent(UFunction* Function, void* Parameters)
 	// A WasEquipped for a character not yet the local one may turn out to be this player's on a later tick
 	bEquipPending = Name == WasEquippedName && !bLocal;
 	WatchWheel(bEquippedLocally);
+	WatchAim(bEquippedLocally);
 	UE_LOG(LogAreaActionsCpp, Log, TEXT("Tool %s: %s player's, net mode %d"), *Name.ToString(), bLocal ? TEXT("this") : TEXT("another"), NetMode());
 	if (bLocal)
 	{
@@ -535,17 +548,283 @@ UAreaActionsRCO* AAreaActionsEquipment::GetPlayerRco() const
 	return UAreaActionsRCO::Of(GetPlayer());
 }
 
-bool AAreaActionsEquipment::CanMoveLimits() const
+bool AAreaActionsEquipment::HasMouse() const
 {
 	const AFGPlayerController* Player = Cast<AFGPlayerController>(GetPlayer());
-	const FToolFields Fields(GetClass());
 	const FArrayProperty* Windows = FindFProperty<FArrayProperty>(GetClass(), TEXT("Widgets"));
 	// The Blueprint's tick keeps the game's photo mode there
 	const FBoolProperty* PhotoMode = FindFProperty<FBoolProperty>(GetClass(), TEXT("LastIsPhotoMode"));
-	return bEquippedLocally && Player && Player->PlayerCameraManager && Fields.CanRedraw() && Fields.GetCorners(this).Num() >= 3
+	return bEquippedLocally && Player && Player->PlayerCameraManager
 		&& (!Windows || FScriptArrayHelper(Windows, Windows->ContainerPtrToValuePtr<void>(this)).Num() == 0)
 		&& !IsValid(ReadObject(this, TEXT("ActiveAction"))) && !IsValid(ReadObject(this, TEXT("PopupWidget")))
 		&& !Player->ShouldShowMouseCursor() && (!PhotoMode || !PhotoMode->GetPropertyValue_InContainer(this)) && !UFGBlueprintFunctionLibrary::HasActivePopup(const_cast<AFGPlayerController*>(Player));
+}
+
+bool AAreaActionsEquipment::CanMoveLimits() const
+{
+	const FToolFields Fields(GetClass());
+	return Fields.CanRedraw() && Fields.GetCorners(this).Num() >= 3 && HasMouse();
+}
+
+bool AAreaActionsEquipment::IsCornerMode() const
+{
+	const FByteProperty* State = FindFProperty<FByteProperty>(GetClass(), TEXT("AreaBuildingState"));
+	return State && State->Enum && State->GetPropertyValue_InContainer(this) == State->Enum->GetValueByNameString(TEXT("NewEnumerator1"));
+}
+
+const TArray<AActor*>& AAreaActionsEquipment::GetIndicators(const TCHAR* Name) const
+{
+	static const TArray<AActor*> None;
+	const FArrayProperty* Property = FindFProperty<FArrayProperty>(GetClass(), Name);
+	return Property && CastField<FObjectPropertyBase>(Property->Inner) ? *Property->ContainerPtrToValuePtr<TArray<AActor*>>(this) : None;
+}
+
+bool AAreaActionsEquipment::TraceSurface(const FVector& From, const FVector& Along, double Range, FHitResult& Out) const
+{
+	FCollisionQueryParams Params(TEXT("AreaActionsAim"), true, this);
+	Params.AddIgnoredActor(GetInstigator());
+	Params.AddIgnoredActors(GetIndicators(TEXT("CornerIndicators")));
+	Params.AddIgnoredActors(GetIndicators(TEXT("AreaWalls")));
+	// From above, the area's top would take the click meant for what is seen through it
+	for (const TCHAR* Plane : { TEXT("MinZIndicator"), TEXT("MaxZIndicator") })
+	{
+		if (const AActor* Actor = Cast<AActor>(ReadObject(this, Plane)))
+		{
+			Params.AddIgnoredActor(Actor);
+		}
+	}
+	// The Build Gun's channel, as the Blueprint's own trace
+	return GetWorld()->LineTraceSingleByChannel(Out, From, From + Along * Range, ECC_GameTraceChannel5, Params);
+}
+
+void AAreaActionsEquipment::ReadShift(double Range)
+{
+#if !UE_SERVER
+	const FAreaActionsAimDepth::FSeen Seen = AimDepth ? AimDepth->GetSeen() : FAreaActionsAimDepth::FSeen();
+	if (Seen.Distance <= 0.0 || (Seen.From == Shift.From && Seen.Along == Shift.Along && Seen.Distance == Shift.Seen))
+	{
+		return;
+	}
+	Shift = FAimShift();
+	Shift.From = Seen.From;
+	Shift.Along = Seen.Along;
+	Shift.Seen = Seen.Distance;
+	FHitResult Hit;
+	const bool bHit = TraceSurface(Seen.From, Seen.Along, Range, Hit);
+	Shift.Component = Hit.GetComponent();
+	Shift.Item = Hit.Item;
+	bool bSeen = false;
+	if (bHit && Seen.Distance > Hit.Distance)
+	{
+		// Foundations and walls have the collision they look like, and glass is not in the picture's depth: no pillar behind it
+		const UClass* Class = AreaActionsBuildings::ClassFromHit(GetWorld(), Hit);
+		bSeen = Class && !Class->IsChildOf<AFGBuildableFactoryBuilding>();
+	}
+	else if (Seen.Distance < (bHit ? Hit.Distance : Range))
+	{
+		// Before the collision stands a part of a building that has none, or grass, a creature, a leaf: those are no place for a pillar
+		TArray<FOverlapResult> Near;
+		GetWorld()->OverlapMultiByChannel(Near, Seen.From + Seen.Along * Seen.Distance, FQuat::Identity, ECC_GameTraceChannel5, FCollisionShape::MakeSphere(50.0f));
+		const FOverlapResult* Building = Near.FindByPredicate([](const FOverlapResult& Each) { return Each.GetActor() && (Each.GetActor()->IsA<AFGBuildable>() || Each.GetActor()->IsA<AAbstractInstanceManager>()); });
+		bSeen = Building && !Near.ContainsByPredicate([](const FOverlapResult& Each) { return Each.GetActor() && Each.GetActor()->IsA<APawn>(); });
+		Shift.Alone = bSeen && !bHit ? Building->GetActor() : nullptr;
+	}
+	Shift.By = bSeen && bHit ? Seen.Distance - Hit.Distance : 0.0;
+#endif
+}
+
+bool AAreaActionsEquipment::SeeSurface(const FVector& From, const FVector& Along, double Range, FHitResult& Out)
+{
+	ReadShift(Range);
+	// The picture is two or three frames old: still, it is of this very place; while the camera turns, the surface lies about as far
+	// behind the collision as it did there, as long as it is the same collision
+	const bool bNear = FVector::DotProduct(Along, Shift.Along) > 0.9998 && FVector::Dist(From, Shift.From) < 100.0;
+	if (!TraceSurface(From, Along, Range, Out))
+	{
+		// A part of a building that has no collision, with nothing behind it
+		if (!bNear || !Shift.Alone.IsValid())
+		{
+			return false;
+		}
+		Out = FHitResult(Shift.Alone.Get(), nullptr, From + Along * Shift.Seen, -Along);
+		Out.Distance = Shift.Seen;
+	}
+	else if (Shift.By != 0.0 && bNear && Shift.Component == Out.GetComponent() && Shift.Item == Out.Item)
+	{
+		Out.Distance += Shift.By;
+		Out.Location = From + Along * Out.Distance;
+	}
+	return Out.Distance > 0.0f && Out.Distance < Range;
+}
+
+AAreaActionsEquipment::FAim AAreaActionsEquipment::ReadAim()
+{
+	FAim Out;
+	const FToolFields Fields(GetClass());
+	const FDoubleProperty* MaxDistance = FindFProperty<FDoubleProperty>(GetClass(), TEXT("MaxDistance"));
+	if (!Fields.CanRedraw() || !MaxDistance || !IsCornerMode() || !HasMouse())
+	{
+		return Out;
+	}
+	const APlayerCameraManager* Camera = GetPlayer()->PlayerCameraManager;
+	const FVector From = Camera->GetCameraLocation(), Along = Camera->GetCameraRotation().Vector();
+	double Nearest = MaxDistance->GetPropertyValue_InContainer(this);
+	Out.bPlace = SeeSurface(From, Along, Nearest, Out.Hit);
+	Nearest = Out.bPlace ? Out.Hit.Distance : Nearest;
+	// The pillars the player sees, not their collision: that is stretched over the area's whole height, up to 8 km, and a trace misses it
+	// now and then. A pillar is an upright cylinder; the one in view is the nearest before the surface
+	const TArray<AActor*>& Pillars = GetIndicators(TEXT("CornerIndicators"));
+	for (int32 Index = 0; Index < Pillars.Num(); ++Index)
+	{
+		if (!IsValid(Pillars[Index]))
+		{
+			continue;
+		}
+		const FBox Box = Pillars[Index]->GetComponentsBoundingBox(true);
+		const FVector2D To(Box.GetCenter() - From), Flat(Along);
+		const double A = Flat.SizeSquared(), B = FVector2D::DotProduct(To, Flat), C = To.SizeSquared() - FMath::Square(Box.GetExtent().X);
+		// From inside a pillar the player does not see it
+		if (C <= 0.0 || B <= 0.0 || B * B < A * C)
+		{
+			continue;
+		}
+		const double Root = FMath::Sqrt(B * B - A * C);
+		double Enter = (B - Root) / A, Leave = (B + Root) / A;
+		if (!FMath::IsNearlyZero(Along.Z))
+		{
+			const double AtLow = (Box.Min.Z - From.Z) / Along.Z, AtHigh = (Box.Max.Z - From.Z) / Along.Z;
+			Enter = FMath::Max(Enter, FMath::Min(AtLow, AtHigh));
+			Leave = FMath::Min(Leave, FMath::Max(AtLow, AtHigh));
+		}
+		else if (From.Z < Box.Min.Z || From.Z > Box.Max.Z)
+		{
+			continue;
+		}
+		if (Enter <= Leave && Enter < Nearest)
+		{
+			Nearest = Enter;
+			Out.Corner = Index;
+			Out.bPlace = false;
+		}
+	}
+	return Out;
+}
+
+void AAreaActionsEquipment::ShowAim(const FAim& Show)
+{
+	// The walls meet in the pillar: only one drawn after them keeps its colour
+	const auto Paint = [](const AActor* Pillar, UMaterialInterface* Material, int32 SortPriority)
+	{
+		UStaticMeshComponent* Mesh = IsValid(Pillar) ? Pillar->FindComponentByClass<UStaticMeshComponent>() : nullptr;
+		UMaterialInterface* Before = Mesh ? Mesh->GetMaterial(0) : nullptr;
+		if (Mesh && Material)
+		{
+			Mesh->SetMaterial(0, Material);
+			Mesh->SetTranslucentSortPriority(SortPriority);
+		}
+		return Before;
+	};
+	const TArray<AActor*>& Pillars = GetIndicators(TEXT("CornerIndicators"));
+	AActor* Pillar = Pillars.IsValidIndex(Show.Corner) ? Pillars[Show.Corner] : nullptr;
+	if (Pillar != Lit.Get())
+	{
+		Paint(Lit.Get(), PillarMaterial, 0);
+		if (Pillar)
+		{
+			RemoveMaterial = RemoveMaterial ? RemoveMaterial.Get() : LoadObject<UMaterialInterface>(nullptr, TEXT("/AreaActionsReborn/Equipment/AreaActions/Materials/AreaActionsCornerRemoveMaterial.AreaActionsCornerRemoveMaterial"));
+			PillarMaterial = Paint(Pillar, RemoveMaterial, 100);
+		}
+		Lit = Pillar;
+	}
+	if (!Show.bPlace)
+	{
+		if (Marker)
+		{
+			Marker->SetActorHiddenInGame(true);
+		}
+		return;
+	}
+	if (!Marker)
+	{
+		// A thin pillar that nothing can hit
+		const FArrayProperty* Property = FindFProperty<FArrayProperty>(GetClass(), TEXT("CornerIndicators"));
+		const FObjectPropertyBase* Inner = Property ? CastField<FObjectPropertyBase>(Property->Inner) : nullptr;
+		FActorSpawnParameters Parameters;
+		Parameters.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+		Marker = Inner ? GetWorld()->SpawnActor<AActor>(Inner->PropertyClass, FTransform::Identity, Parameters) : nullptr;
+		if (!Marker)
+		{
+			return;
+		}
+		Marker->SetActorEnableCollision(false);
+		Paint(Marker, LoadObject<UMaterialInterface>(nullptr, TEXT("/AreaActionsReborn/Equipment/AreaActions/Materials/AreaActionsMarkerMaterial.AreaActionsMarkerMaterial")), 0);
+		MarkerSize = Marker->GetComponentsBoundingBox(true).GetSize().ComponentMax(FVector::OneVector);
+	}
+	const double Width = FMath::Max(MarkerWidth, Show.Hit.Distance * MarkerWidthPerDistance);
+	Marker->SetActorHiddenInGame(false);
+	Marker->SetActorTransform(FTransform(FQuat::Identity, FVector(Show.Hit.Location) + FVector(0, 0, MarkerHeight / 2.0), FVector(Width, Width, MarkerHeight) / MarkerSize));
+}
+
+void AAreaActionsEquipment::WatchAim(bool bWatch)
+{
+	if (bWatch == AimHandle.IsValid())
+	{
+		return;
+	}
+	if (bWatch)
+	{
+#if !UE_SERVER
+		AimDepth = FSceneViewExtensions::NewExtension<FAreaActionsAimDepth>(GetWorld());
+#endif
+		// After the cameras have moved: the frame about to be drawn shows what a click in the next one does. In a paused game too, or the
+		// marker would stay behind the game's menu
+		AimHandle = FWorldDelegates::OnWorldTickEnd.AddWeakLambda(this, [this](UWorld* World, ELevelTick, float)
+		{
+			if (World == GetWorld())
+			{
+				FAreaActionsModTime ModTime;
+				Aim = ReadAim();
+				// While the button is down on a wall: what its click will do, nothing once it drags
+				ShowAim(!Press.Click ? Aim : Press.bMoved ? FAim() : Press.Aim);
+			}
+		});
+		return;
+	}
+	FWorldDelegates::OnWorldTickEnd.Remove(AimHandle);
+	AimHandle.Reset();
+	AimDepth.Reset();
+	Shift = FAimShift();
+	Aim = FAim();
+	ShowAim(Aim);
+	if (Marker)
+	{
+		Marker->Destroy();
+		Marker = nullptr;
+	}
+}
+
+void AAreaActionsEquipment::ClickCorner(const FAim& At)
+{
+	const FToolFields Fields(GetClass());
+	TArray<FVector>& Corners = *Fields.Corners->ContainerPtrToValuePtr<TArray<FVector>>(this);
+	if (Corners.IsValidIndex(At.Corner))
+	{
+		UE_LOG(LogAreaActionsCpp, Display, TEXT("Tool click: corner at %s taken away, the aim hit its pillar; corners left %d"), *Corners[At.Corner].ToCompactString(), Corners.Num() - 1);
+		Corners.RemoveAt(At.Corner);
+	}
+	else if (At.bPlace)
+	{
+		AreaActionsBuildings::FSnapshot Building;
+		Corners.Add(At.Hit.Location);
+		UE_LOG(LogAreaActionsCpp, Display, TEXT("Tool click: corner placed at %s, the aim hit %s %.1f m away; corners %d"), *At.Hit.Location.ToCompactString(),
+			AreaActionsBuildings::FromHit(GetWorld(), At.Hit, Building) ? *GetNameSafe(Building.Class) : *GetNameSafe(At.Hit.GetActor()), At.Hit.Distance / 100.0, Corners.Num());
+	}
+	else
+	{
+		UE_LOG(LogAreaActionsCpp, Display, TEXT("Tool click: nothing done, no surface under the aim"));
+		return;
+	}
+	ProcessEvent(Fields.UpdateIndicators, nullptr);
 }
 
 bool AAreaActionsEquipment::AimAtWall(FVector& Out, double Range)
@@ -733,7 +1012,7 @@ bool AAreaActionsEquipment::PressWall(UFunction* Function)
 	}
 	Press = FWallPress();
 	Press.Click = Function;
-	Press.Since = FPlatformTime::Seconds();
+	Press.Aim = Aim;
 	Press.Pitch = GetPlayer()->PlayerCameraManager->GetCameraRotation().Pitch;
 	Press.bTop = IsNearTop(Point.Z, Press.Limit);
 	// With the player's nose on the wall a limit would hardly move
@@ -753,13 +1032,11 @@ void AAreaActionsEquipment::UpdatePress()
 		Press = FWallPress();
 		return;
 	}
-	const double Held = FPlatformTime::Seconds() - Press.Since;
 	if (GetPlayer()->IsInputKeyDown(EKeys::LeftMouseButton))
 	{
-		// A click's own twitch of the hand is no drag
 		const double Turned = FMath::Abs(FRotator::NormalizeAxis(GetPlayer()->PlayerCameraManager->GetCameraRotation().Pitch - Press.Pitch));
 		const double Steps = FMath::RoundToDouble((AimHeight(Press.Distance) - Press.Height) / LimitStep);
-		if (Press.bMoved || (Steps != 0.0 && (Held >= 0.25 || Turned >= 2.0)))
+		if (Press.bMoved || (Steps != 0.0 && Turned >= DragFromDegrees))
 		{
 			Press.bMoved = true;
 			MoveLimit(Press.bTop, Press.Limit + Steps * LimitStep);
@@ -774,15 +1051,15 @@ void AAreaActionsEquipment::UpdatePress()
 		GetArea(Area);
 		UE_LOG(LogAreaActionsCpp, Display, TEXT("Area %s dragged from %.0f: Z %.0f..%.0f"), Done.bTop ? TEXT("top") : TEXT("bottom"), Done.Limit, Area.MinZ, Area.MaxZ);
 	}
-	else if (Held < 0.5)
+	else
 	{
 		// The event's only parameter is the key, which the graph does not read
 		FStructOnScope Parameters(Done.Click);
-		Click(Done.Click, Parameters.GetStructMemory());
+		Click(Done.Click, Parameters.GetStructMemory(), Done.Aim);
 	}
 }
 
-void AAreaActionsEquipment::Click(UFunction* Function, void* Parameters)
+void AAreaActionsEquipment::Click(UFunction* Function, void* Parameters, const FAim& At)
 {
 	const FToolFields Fields(GetClass());
 	const TArray<FVector> Before = Fields.HasArea() ? Fields.GetCorners(this) : TArray<FVector>();
@@ -793,9 +1070,20 @@ void AAreaActionsEquipment::Click(UFunction* Function, void* Parameters)
 		// A new area
 		ForgetMoved();
 	}
-	Super::ProcessEvent(Function, Parameters);
+	if (bEquippedLocally && Fields.CanRedraw() && IsCornerMode() && !IsValid(ReadObject(this, TEXT("ActiveAction"))) && !IsValid(ReadObject(this, TEXT("PopupWidget"))))
+	{
+		// What the player saw marked. A second click before the next frame has nothing marked
+		const FAim Seen = At;
+		Aim = FAim();
+		ClickCorner(Seen);
+	}
+	else
+	{
+		Super::ProcessEvent(Function, Parameters);
+	}
 	if (bEquippedLocally)
 	{
+		// The walls join the corners in the order of the clicks: placed out of order around the area they crossed into an X
 		OrderCorners();
 		if (!bBuildingSelected && Fields.CanRedraw() && Fields.GetCorners(this) != Before)
 		{

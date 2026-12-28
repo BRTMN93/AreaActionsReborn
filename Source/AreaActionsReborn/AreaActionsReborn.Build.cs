@@ -5,6 +5,8 @@ public class AreaActionsReborn : ModuleRules
 	public AreaActionsReborn(ReadOnlyTargetRules Target) : base(Target)
 	{
 		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
+		// Turns WITH_MGPU off as in the game, before any header of the engine
+		PrivatePCHHeaderFile = "Private/AreaActionsPCH.h";
 		CppStandard = CppStandardVersion.Cpp20;
 
 		// FactoryGame transitive dependencies, as in the Alpakit C++ template
@@ -56,6 +58,10 @@ public class AreaActionsReborn : ModuleRules
 			}
 		} else {
 			PrivateDefinitions.Add("AA_WITH_TESTS=0");
+		}
+		if (Target.Type != TargetRules.TargetType.Server) {
+			// The depth of the picture under the crosshair (FAreaActionsAimDepth)
+			PrivateDependencyModuleNames.AddRange(new string[] { "Renderer", "RHI" });
 		}
 		// The preview stops its holograms' sound components (Wwise)
 		PrivateDependencyModuleNames.Add("AkAudio");

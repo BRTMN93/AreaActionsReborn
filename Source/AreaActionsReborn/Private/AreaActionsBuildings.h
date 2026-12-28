@@ -80,6 +80,8 @@ namespace AreaActionsBuildings
 	void FromActor(AFGBuildable* Actor, FSnapshot& Out, const TSet<const AActor*>& PartsOfOthers = TSet<const AActor*>());
 	// The building a trace hit: an actor, or a lightweight through its instance handle; false for anything else
 	bool FromHit(UWorld* World, const FHitResult& Hit, FSnapshot& Out);
+	// Its class alone, cheap enough for every frame; null when no building was hit
+	UClass* ClassFromHit(UWorld* World, const FHitResult& Hit);
 	// The 8 corners of the building's box in the world, the top face first and going round (as the tool's GetActorCorners); empty without a box
 	void GetCorners(const FSnapshot& Building, TArray<FVector>& Out);
 

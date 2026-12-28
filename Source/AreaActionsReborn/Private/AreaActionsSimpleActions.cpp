@@ -367,10 +367,16 @@ void UAreaActionUndoDismantle::OnResult(const FAreaActionsResult& Result)
 // Of a frame, for gathering and marking (ms)
 static constexpr double SelectSliceMs = 5.0;
 
+// A client's game sends its whole selection to the server in one call, and a call has a largest size: some 16,000 lightweight buildings
+static TAutoConsoleVariable<int32> CVarClientSelectLimit(TEXT("AreaActions.ClientSelectLimit"), 10000,
+	TEXT("The most buildings Select for Dismantle marks at once in a multiplayer client's game."));
+
 struct UAreaActionSelectDismantle::FMarking
 {
 	TWeakObjectPtr<AFGCharacterPlayer> Player;
 	TArray<AreaActionsBuildings::FSnapshot> Buildings;
+	// In the area; more than Buildings when a client's limit cut them
+	int32 InArea = 0;
 	int32 Next = 0;
 	int32 Marked = 0;
 	int32 Refused = 0;
@@ -418,6 +424,11 @@ void UAreaActionSelectDismantle::Gather()
 	TSharedRef<FMarking> Marking = MakeShared<FMarking>();
 	Marking->Player = Player;
 	Marking->Buildings = MoveTemp(Buildings);
+	Marking->InArea = Marking->Buildings.Num();
+	if (const int32 Limit = FMath::Max(1, CVarClientSelectLimit.GetValueOnGameThread()); Player->IsNetMode(NM_Client) && Marking->InArea > Limit)
+	{
+		Marking->Buildings.SetNum(Limit);
+	}
 	Marking->Started = FPlatformTime::Seconds();
 	UWorld* World = Shell->GetWorld();
 	TSharedRef<TFunction<void()>> Step = MakeShared<TFunction<void()>>();
@@ -457,6 +468,11 @@ void UAreaActionSelectDismantle::SelectForTest(UFGBuildGunStateDismantle* State,
 	State->AddPendingDismantleActor(Actor);
 }
 
+void UAreaActionSelectDismantle::DismantleForTest(UFGBuildGunStateDismantle* State, const TArray<FDismantleLightweightBundle>& Bundles)
+{
+	State->Server_DismantleActors({}, Bundles);
+}
+
 bool UAreaActionSelectDismantle::Mark(FMarking& Marking)
 {
 	FAreaActionsModTime ModTime;
@@ -466,7 +482,15 @@ bool UAreaActionSelectDismantle::Mark(FMarking& Marking)
 	if (!State)
 	{
 		// The Build Gun comes out over a few frames (a client's through its server); put away again, the marking is over
-		return Player && !Marking.bOut && Start - Marking.Started < 5.0;
+		if (Player && !Marking.bOut && Start - Marking.Started < 5.0)
+		{
+			return true;
+		}
+		if (Marking.bOut)
+		{
+			TellLimit(Marking);
+		}
+		return false;
 	}
 	if (!Marking.bOut)
 	{
@@ -478,6 +502,7 @@ bool UAreaActionSelectDismantle::Mark(FMarking& Marking)
 	else if (Marking.Selected > 0 && GetSelected(State) == 0)
 	{
 		UE_LOG(LogAreaActionsCpp, Display, TEXT("Select for Dismantle: the selection was dismantled or cleared, %d of %d marked"), Marking.Marked, Marking.Buildings.Num());
+		TellLimit(Marking);
 		return false;
 	}
 	AFGLightweightBuildableSubsystem* Lightweights = AFGLightweightBuildableSubsystem::Get(Player->GetWorld());
@@ -557,7 +582,23 @@ bool UAreaActionSelectDismantle::Mark(FMarking& Marking)
 	}
 	UE_LOG(LogAreaActionsCpp, Display, TEXT("Select for Dismantle: %d of %d marked, %d refused, %d in the selection, limit %d, longest slice %.2f ms"), Marking.Marked, Marking.Buildings.Num(),
 		Marking.Refused, GetSelected(State), GetLimit(State), Marking.MaxMs);
+	TellLimit(Marking);
 	return false;
+}
+
+// A client's selection was cut to the limit
+void UAreaActionSelectDismantle::TellLimit(const FMarking& Marking)
+{
+	const AFGCharacterPlayer* Player = Marking.Player.Get();
+	APlayerController* Owner = Player ? Cast<APlayerController>(Player->GetController()) : nullptr;
+	if (Owner && Marking.InArea > Marking.Buildings.Num())
+	{
+		// The action ended with the tool put away: the game's own popup, over the Build Gun
+		const FText Message = FText::Format(LOCTEXT("SelectLimit", "{0} of the area's {1} buildings are selected, the most a multiplayer client can dismantle at once. Dismantle them, then select the area again for the rest."),
+			Marking.Marked, Marking.InArea);
+		UE_LOG(LogAreaActionsCpp, Display, TEXT("Select for Dismantle: %s"), *Message.ToString());
+		UFGBlueprintFunctionLibrary::AddPopupWithCloseDelegate(Owner, LOCTEXT("SelectLimitTitle", "Not everything selected"), Message, FPopupClosed(), PID_OK);
+	}
 }
 
 // More than the game's own limit of one selection: the game takes up to that many down in one frame, as it always did

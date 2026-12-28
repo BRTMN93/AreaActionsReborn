@@ -10,6 +10,8 @@ class AFGBuildable;
 class UFGRecipe;
 class IInputProcessor;
 class UAreaActionsRCO;
+class UMaterialInterface;
+class FAreaActionsAimDepth;
 namespace AreaActionsBuildings { struct FSnapshot; struct FHeights; }
 
 // Parent of the tool Blueprint Equip_AreaActions. Functions here keep the name and the pins of the Blueprint functions they replace, so
@@ -87,16 +89,72 @@ private:
 	bool bSkipNativeEquip = false;
 	bool bRejectLogged = false;
 
+	// --- The aim in the corner mode ---
+	// What a left click does, read once a frame after the camera has moved and shown to the player: a thin marker where a pillar will
+	// stand, or the pillar that will go in another colour. The click does what was shown
+
+	struct FAim
+	{
+		// A pillar goes to Hit.Location
+		bool bPlace = false;
+		// The corner whose pillar is under the crosshair: it goes
+		int32 Corner = INDEX_NONE;
+		FHitResult Hit;
+	};
+	FAim Aim;
+	FDelegateHandle AimHandle;
+	UPROPERTY(Transient)
+	TObjectPtr<AActor> Marker;
+	// The marker's size before it is scaled
+	FVector MarkerSize = FVector::OneVector;
+	// The pillar in the other colour, and the material it had
+	TWeakObjectPtr<AActor> Lit;
+	UPROPERTY(Transient)
+	TObjectPtr<UMaterialInterface> PillarMaterial;
+	UPROPERTY(Transient)
+	TObjectPtr<UMaterialInterface> RemoveMaterial;
+
+	// No window, action or photo mode has the mouse
+	bool HasMouse() const;
+	bool IsCornerMode() const;
+	// The Blueprint's CornerIndicators or AreaWalls
+	const TArray<AActor*>& GetIndicators(const TCHAR* Name) const;
+	// The nearest collision along the ray, without the tool's own indicators
+	bool TraceSurface(const FVector& From, const FVector& Along, double Range, FHitResult& Out) const;
+	// How far behind the collision (before it: less than 0) the picture of a frame shows the surface: a building's collision is only
+	// roughly what the player sees
+	struct FAimShift
+	{
+		FVector From = FVector::ZeroVector;
+		FVector Along = FVector::ForwardVector;
+		double Seen = 0.0;
+		double By = 0.0;
+		// The collision it was measured from
+		TWeakObjectPtr<UPrimitiveComponent> Component;
+		int32 Item = INDEX_NONE;
+		// The building in the picture where a ray hits nothing at all
+		TWeakObjectPtr<AActor> Alone;
+	};
+	FAimShift Shift;
+	TSharedPtr<FAreaActionsAimDepth, ESPMode::ThreadSafe> AimDepth;
+	void ReadShift(double Range);
+	// The surface the player sees along the ray
+	bool SeeSurface(const FVector& From, const FVector& Along, double Range, FHitResult& Out);
+	FAim ReadAim();
+	void ShowAim(const FAim& Show);
+	void WatchAim(bool bWatch);
+	void ClickCorner(const FAim& At);
+
 	// --- The area's height ---
 	// Three corners give the area a bottom and a top: the lowest and highest point of the buildings in it. The player moves either by
 	// dragging a wall or with the wheel over it; a limit moved by hand stays when the corners change, the other is read again.
 
-	// The left mouse button went down on a wall. Moving the mouse now drags a height limit; a short click goes on to the Blueprint when
-	// the button comes up
+	// The left mouse button went down on a wall. Moving the mouse now drags a height limit; without a move it is a click when the button
+	// comes up, with the aim it had going down
 	struct FWallPress
 	{
 		UFunction* Click = nullptr;
-		double Since = 0.0;
+		FAim Aim;
 		double Pitch = 0.0;
 		// The distance along the ground from the camera to the wall, and the height the mouse pointed at there
 		double Distance = 0.0;
@@ -133,7 +191,7 @@ private:
 
 	APlayerController* GetPlayer() const;
 	UAreaActionsRCO* GetPlayerRco() const;
-	// The area has walls to move, and no window, action or photo mode has the mouse
+	// The area has walls to move, and the tool has the mouse
 	bool CanMoveLimits() const;
 	// The point of the area's wall under the mouse, at most this far away; false when there is none or something else (a corner, a building) is before it
 	bool AimAtWall(FVector& Out, double Range = TNumericLimits<double>::Max());
@@ -143,8 +201,8 @@ private:
 	// The height the camera points at, at this distance along the ground
 	double AimHeight(double Distance) const;
 	void MoveLimit(bool bTop, double Z);
-	// The Blueprint's left click, then what follows from changed corners
-	void Click(UFunction* Function, void* Parameters);
+	// The left click: At in the corner mode, the Blueprint's click in the others; then what follows from changed corners
+	void Click(UFunction* Function, void* Parameters, const FAim& At);
 	bool PressWall(UFunction* Function);
 	void UpdatePress();
 	void UpdateTurn();
