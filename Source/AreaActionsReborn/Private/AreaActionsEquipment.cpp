@@ -9,6 +9,8 @@
 #include "Misc/CommandLine.h"
 #include "AreaActionsAimDepth.h"
 #include "AbstractInstanceManager.h"
+#include "Components/BrushComponent.h"
+#include "Components/ShapeComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/OverlapResult.h"
 #include "Engine/World.h"
@@ -20,6 +22,7 @@
 #include "FGPlayerController.h"
 #include "FGBlueprintFunctionLibrary.h"
 #include "FGRecipeManager.h"
+#include "FGWaterVolume.h"
 #include "Framework/Application/IInputProcessor.h"
 #include "Framework/Application/SlateApplication.h"
 #include "GameFramework/CharacterMovementComponent.h"
@@ -465,6 +468,24 @@ bool AAreaActionsEquipment::GetArea(FAreaActionsArea& Out) const
 	return true;
 }
 
+// Whether the player sees nothing where the trace stopped
+static bool IsUnseen(UWorld* World, const FHitResult& Hit)
+{
+	const UPrimitiveComponent* Component = Hit.GetComponent();
+	const AActor* Owner = Hit.GetActor();
+	if (!Component || !Owner || Owner->IsA<AFGWaterVolume>() || Owner->IsA<AAbstractInstanceManager>())
+	{
+		return false;
+	}
+	const UClass* Class = AreaActionsBuildings::ClassFromHit(World, Hit);
+	if (Component->IsA<UShapeComponent>() || Component->IsA<UBrushComponent>())
+	{
+		// A machine's box may be all the collision it has: the picture says where its surface is
+		return !Class || Class->IsChildOf<AFGBuildableFactoryBuilding>();
+	}
+	return !Class && Component->IsA<UStaticMeshComponent>() && (!Component->IsVisible() || Owner->IsHidden());
+}
+
 bool AAreaActionsEquipment::RaycastMouse(FHitResult& Out, bool bCorners)
 {
 	UFunction* Raycast = FindFunction(TEXT("RaycastMouseWithRange"));
@@ -492,6 +513,12 @@ bool AAreaActionsEquipment::RaycastMouse(FHitResult& Out, bool bCorners)
 	for (TFieldIterator<FProperty> It(Raycast); It && It->HasAnyPropertyFlags(CPF_Parm); ++It)
 	{
 		It->DestroyValue_InContainer(Params);
+	}
+	const FDoubleProperty* MaxDistance = FindFProperty<FDoubleProperty>(GetClass(), TEXT("MaxDistance"));
+	if (bHit && MaxDistance && IsUnseen(GetWorld(), Out) && GetPlayer())
+	{
+		const APlayerCameraManager* Camera = GetPlayer()->PlayerCameraManager;
+		return TraceSurface(Camera->GetCameraLocation(), Camera->GetCameraRotation().Vector(), MaxDistance->GetPropertyValue_InContainer(this), Out);
 	}
 	return bHit;
 }
@@ -593,8 +620,22 @@ bool AAreaActionsEquipment::TraceSurface(const FVector& From, const FVector& Alo
 			Params.AddIgnoredActor(Actor);
 		}
 	}
-	// The Build Gun's channel, as the Blueprint's own trace
-	return GetWorld()->LineTraceSingleByChannel(Out, From, From + Along * Range, ECC_GameTraceChannel5, Params);
+	// The Build Gun's channel, as the Blueprint's own trace. The box around everything placed as one blueprint stops it, as trigger
+	// boxes and volumes do, and nobody sees them: on to what is behind them
+	for (int32 Hidden = 0; Hidden < 32; ++Hidden)
+	{
+		if (!GetWorld()->LineTraceSingleByChannel(Out, From, From + Along * Range, ECC_GameTraceChannel5, Params))
+		{
+			return false;
+		}
+		const UPrimitiveComponent* Component = Out.GetComponent();
+		if (!IsUnseen(GetWorld(), Out))
+		{
+			return true;
+		}
+		Params.AddIgnoredComponent(Component);
+	}
+	return false;
 }
 
 void AAreaActionsEquipment::ReadShift(double Range)
@@ -618,7 +659,8 @@ void AAreaActionsEquipment::ReadShift(double Range)
 	{
 		// Foundations and walls have the collision they look like, and glass is not in the picture's depth: no pillar behind it
 		const UClass* Class = AreaActionsBuildings::ClassFromHit(GetWorld(), Hit);
-		bSeen = Class && !Class->IsChildOf<AFGBuildableFactoryBuilding>();
+		// Neither is water
+		bSeen = Class ? !Class->IsChildOf<AFGBuildableFactoryBuilding>() : !Cast<AFGWaterVolume>(Hit.GetActor());
 	}
 	else if (Seen.Distance < (bHit ? Hit.Distance : Range))
 	{

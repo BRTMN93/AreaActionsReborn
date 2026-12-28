@@ -15,6 +15,7 @@
 #include "FGDroneStationInfo.h"
 #include "FGDroneVehicle.h"
 #include "FGWaterVolume.h"
+#include "FGBlueprintProxy.h"
 #include "Buildables/FGBuildableLadder.h"
 #include "Buildables/FGBuildableElevator.h"
 #include "Buildables/FGBuildableElevatorFloorStop.h"
@@ -132,6 +133,7 @@
 #include "UnrealClient.h"
 #include "Components/LineBatchComponent.h"
 #include "Components/SceneCaptureComponent2D.h"
+#include "Components/ShapeComponent.h"
 #include "Engine/SceneCapture2D.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "TextureResource.h"
@@ -11982,6 +11984,130 @@ namespace
 		});
 	}
 
+	// AA-144 (1), (4): one building of each kind of a big save looked at from 25 m: the marker is never held up in the air by something the
+	// player does not see. The Build Gun's own ray is written down beside it
+	void AddBigSaveAim(FRun& R)
+	{
+		static constexpr int32 Looks = 5;
+		struct FLook { TArray<TWeakObjectPtr<AFGBuildable>> Kinds; int32 Kind = 0, Look = 0, Frames = 0, Seen = 0, Bad = 0, Boxes = 0, MouseBad = 0; TMap<FString, FVector2D> Stops, BadStops; };
+		const FAimRef A = MakeShared<FAimState>();
+		const TSharedRef<FLook> L = MakeShared<FLook>();
+		AddEquipTool(R);
+		R.Steps.Add([L](FRun& Self)
+		{
+			TSet<UClass*> Classes;
+			for (TActorIterator<AFGBuildable> It(Self.GetWorld()); It; ++It)
+			{
+				if (!Classes.Contains(It->GetClass()) && !It->IsA<AFGBuildableWire>())
+				{
+					Classes.Add(It->GetClass());
+					L->Kinds.Add(*It);
+				}
+			}
+			Self.Check(SelectState(GetTool(Self), TEXT("NewEnumerator1")) && L->Kinds.Num() > 20, FString::Printf(TEXT("corner mode, kinds of buildings: %d"), L->Kinds.Num()));
+			Self.GetPlayer()->SetIgnoreLookInput(true);
+			Self.StepTimeoutSec = 900.0;
+			return EStep::Next;
+		});
+		R.Steps.Add([A, L](FRun& Self)
+		{
+			if (L->Kind >= L->Kinds.Num())
+			{
+				return EStep::Next;
+			}
+			const AFGBuildable* Building = L->Kinds[L->Kind].Get();
+			if (!Building)
+			{
+				++L->Kind;
+				return EStep::Wait;
+			}
+			const FVector Middle = Building->GetComponentsBoundingBox(false).GetCenter(), Ahead = Building->GetActorForwardVector().GetSafeNormal2D();
+			const FVector Right(-Ahead.Y, Ahead.X, 0.0);
+			const FVector Targets[Looks] = { Middle, Middle + Right * 500.0, Middle - Right * 500.0, Middle + FVector(0, 0, 300), Middle + Ahead * 1000.0 - FVector(0, 0, 300) };
+			if (L->Frames == 0)
+			{
+				HangAt(Self, Middle - Ahead * 2200.0 + Right * 700.0 + FVector(0, 0, 1000));
+			}
+			LookAt(Self, Targets[L->Look]);
+			// The world around a new place loads first
+			if (++L->Frames < (L->Look == 0 ? 40 : 10))
+			{
+				return EStep::Wait;
+			}
+			const APlayerCameraManager* Camera = Self.GetPlayer()->PlayerCameraManager;
+			const FVector From = Camera->GetCameraLocation(), Along = Camera->GetCameraRotation().Vector();
+			FVector Point;
+			const double Seen = SeenPoint(Self, *A, Point) ? FVector::Dist(From, Point) : 1000000.0;
+			FCollisionQueryParams Params(TEXT("AreaActionsTest"), true, Self.GetPlayer()->GetPawn());
+			Params.AddIgnoredActors(ToolIndicators(Self));
+			FHitResult Hit;
+			const bool bHit = Self.GetWorld()->LineTraceSingleByChannel(Hit, From, From + Along * 100000.0, ECC_GameTraceChannel5, Params);
+			const UPrimitiveComponent* Component = Hit.GetComponent();
+			const UClass* Class = bHit ? AreaActionsBuildings::ClassFromHit(Self.GetWorld(), Hit) : nullptr;
+			const FMarkerSeen Now = SeeMarker(Self);
+			const double Shown = Now.bShown ? FVector::Dist(From, Now.Marker->GetActorLocation() - FVector(0, 0, 150)) : 0.0;
+			++L->Seen;
+			// The other modes' ray goes through the box around a blueprint too
+			FHitResult Mouse;
+			if (Hit.GetActor() && Hit.GetActor()->IsA<AFGBlueprintProxy>())
+			{
+				++L->Boxes;
+				Cast<AAreaActionsEquipment>(GetTool(Self))->RaycastMouse(Mouse);
+				L->MouseBad += Mouse.GetActor() && Mouse.GetActor()->IsA<AFGBlueprintProxy>() ? 1 : 0;
+			}
+			const auto Note = [&](TMap<FString, FVector2D>& Into, double Gap)
+			{
+				FVector2D& Each = Into.FindOrAdd(FString::Printf(TEXT("%s, component %s (%s), profile %s, %s"), *GetNameSafe(Class ? Class : Hit.GetActor() ? Hit.GetActor()->GetClass() : nullptr), *GetNameSafe(Component),
+					*GetNameSafe(Component ? Component->GetClass() : nullptr), Component ? *Component->GetCollisionProfileName().ToString() : TEXT("none"), Component && Component->IsVisible() ? TEXT("visible") : TEXT("not visible")));
+				Each.X += 1.0;
+				Each.Y = FMath::Max(Each.Y, Gap);
+			};
+			if (bHit && Seen - Hit.Distance > 100.0)
+			{
+				Note(L->Stops, Seen - Hit.Distance);
+			}
+			if (Now.bShown && Seen - Shown > 100.0)
+			{
+				Note(L->BadStops, Seen - Shown);
+				// What it stands on. Glass, water and plants are not in this picture, and a grid is seen through: only a box or a volume counts
+				FHitResult At = Hit;
+				for (int32 Through = 0; Through < 32 && At.GetComponent() && At.Distance < Shown - 50.0; ++Through)
+				{
+					Params.AddIgnoredComponent(At.GetComponent());
+					At = FHitResult();
+					Self.GetWorld()->LineTraceSingleByChannel(At, From, From + Along * 100000.0, ECC_GameTraceChannel5, Params);
+				}
+				const bool bUnseen = At.GetComponent() && At.GetComponent()->IsA<UShapeComponent>() && FMath::Abs(At.Distance - Shown) < 50.0;
+				L->Bad += bUnseen ? 1 : 0;
+				if (At.GetComponent() != Component)
+				{
+					Self.Step(FString::Printf(TEXT("behind %s the marker stands on %s, component %s"), *GetNameSafe(Component), *GetNameSafe(At.GetActor()), *GetNameSafe(At.GetComponent())));
+				}
+			}
+			L->Frames = 1;
+			if (++L->Look == Looks)
+			{
+				L->Look = L->Frames = 0;
+				++L->Kind;
+			}
+			return EStep::Wait;
+		});
+		R.Steps.Add([L](FRun& Self)
+		{
+			for (const TPair<FString, FVector2D>& Each : L->Stops)
+			{
+				Self.Step(FString::Printf(TEXT("the ray stops before the seen surface: %s: %.0f times, up to %.1f m"), *Each.Key, Each.Value.X, Each.Value.Y / 100.0));
+			}
+			for (const TPair<FString, FVector2D>& Each : L->BadStops)
+			{
+				Self.Step(FString::Printf(TEXT("the marker stands before the seen surface: %s: %.0f times, up to %.1f m"), *Each.Key, Each.Value.X, Each.Value.Y / 100.0));
+			}
+			Self.Check(L->Boxes > 20 && L->MouseBad == 0, FString::Printf(TEXT("the box around a blueprint was in the way %d times, it stopped the other modes' ray in %d (want 0)"), L->Boxes, L->MouseBad));
+			Self.Check(L->Seen > 100 && L->Bad == 0, FString::Printf(TEXT("%d looks, the marker held up by something unseen in %d (want 0)"), L->Seen, L->Bad));
+			return EStep::Next;
+		});
+	}
+
 	void AddWholeMap(FRun& R, const FSceneRef& S);
 
 	// AA-131 (8): the heights of an area over the whole big save, and its limits moved
@@ -14631,6 +14757,11 @@ namespace
 		if (R.Scenario == TEXT("AreaMarker"))
 		{
 			AddAreaMarker(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("BigSaveAim"))
+		{
+			AddBigSaveAim(R);
 			return true;
 		}
 		if (R.Scenario == TEXT("BigSaveMarker"))
