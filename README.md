@@ -10,9 +10,9 @@ A mod for Satisfactory 1.x. Mark an area with the Area Actions tool and run one 
 - **Set Station Load/Unload**: switch every freight platform in the area.
 - **Copy**: build a copy of the area's buildings somewhere else, with a preview.
 - **Fill**: repeat the area's buildings in a grid, with a preview.
-- **Mass Dismantle**: take down everything in the area, with the refund in crates.
-- **Select for Dismantle**: mark the area's buildings in the Build Gun's own dismantle mode, as many as there are; you take them down
-  with the game's own refund.
+- **Mass Dismantle**: take down everything in the area, with the refund in crates. The menu can undo the last one.
+- **Select for Dismantle**: mark the area's buildings in the Build Gun's own dismantle mode; you take them down with the game's own refund.
+  There is no limit in single player and for a host; a player who joined a game marks at most 10,000 at once.
 
 Foundations, walls and the other lightweight buildings count like every other building. The mod works in single player, on a host with
 clients and on a dedicated server; every player and the server need the same version.
@@ -53,6 +53,12 @@ folder and start it again. The server writes the values it uses to its log at ea
 
 Each limit is also a console variable, `AreaActions.` and the name in the file, with the two distances in centimetres. A value set in the
 console or in `Engine.ini` goes before the one in the settings.
+
+## Update notice
+
+After you load a save, the mod asks ficsit.app whether a newer version is out and tells you once. The question holds only the names of this
+author's mods you have installed, nothing about you, your save or your computer. Turn it off in the mod's settings, "Check for updates". A
+dedicated server never asks.
 
 ## Building from source
 

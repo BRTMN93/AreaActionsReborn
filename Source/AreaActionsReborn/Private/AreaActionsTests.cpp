@@ -274,7 +274,7 @@ namespace
 		TMap<int32, int32> Shared;
 		// Most mod windows, tool indicators and action actors alive in this game at once (AA-040 point 2)
 		int32 MaxWindows = 0, MaxIndicators = 0, MaxActions = 0, MaxGhosts = 0;
-		// Mod windows the player who does not act has of their own: the display of a tool in hand
+		// Mod windows, and tool indicators, the player who does not act has of their own: the display of a tool in hand, the marker at its aim
 		int32 OwnWindows = 0;
 
 		double Now() const { return FPlatformTime::Seconds(); }
@@ -999,6 +999,27 @@ namespace
 			return EStep::Next;
 		});
 		R.Steps.Add(WaitFrames(10));
+	}
+
+	// Host of two games: the player who does not act takes a tool in hand too (FRun::OwnWindows has to be 1)
+	EStep GiveOtherTool(FRun& Self)
+	{
+		const APlayerController* Other = Self.bPeerActs ? Self.GetLocalPlayer() : Self.Peer.Get();
+		AFGCharacterPlayer* Character = Other ? Cast<AFGCharacterPlayer>(Other->GetPawn()) : nullptr;
+		if (!Character)
+		{
+			Self.Check(Self.bDedicated, TEXT("no other player: a dedicated server"));
+			return EStep::Next;
+		}
+		UFGInventoryComponentEquipment* Arms = Character->GetEquipmentSlot(EEquipmentSlot::ES_ARMS);
+		int32 Free = INDEX_NONE;
+		for (int32 Index = 0; Index < Arms->GetSizeLinear() && Free == INDEX_NONE; ++Index)
+		{
+			Free = Arms->IsSomethingOnIndex(Index) || Index == Arms->GetActiveIndex() ? INDEX_NONE : Index;
+		}
+		Self.Check(Free != INDEX_NONE && Arms->AddStackToIndex(Free, FInventoryStack(1, LoadClass<UFGItemDescriptor>(nullptr, ToolItem))) == 1, TEXT("a tool for the other player"));
+		Arms->SetActiveIndex(Free);
+		return EStep::Next;
 	}
 
 	void AddToolMenu(FRun& R)
@@ -7351,22 +7372,7 @@ namespace
 		AddHost(R, [S, U](FRun& Self)
 		{
 			U->Gone = WorldText(Self, *S);
-			const APlayerController* Other = Self.bPeerActs ? Self.GetLocalPlayer() : Self.Peer.Get();
-			AFGCharacterPlayer* Character = Other ? Cast<AFGCharacterPlayer>(Other->GetPawn()) : nullptr;
-			if (!Character)
-			{
-				Self.Check(Self.bDedicated, TEXT("no other player: a dedicated server"));
-				return EStep::Next;
-			}
-			UFGInventoryComponentEquipment* Arms = Character->GetEquipmentSlot(EEquipmentSlot::ES_ARMS);
-			int32 Free = INDEX_NONE;
-			for (int32 Index = 0; Index < Arms->GetSizeLinear() && Free == INDEX_NONE; ++Index)
-			{
-				Free = Arms->IsSomethingOnIndex(Index) || Index == Arms->GetActiveIndex() ? INDEX_NONE : Index;
-			}
-			Self.Check(Free != INDEX_NONE && Arms->AddStackToIndex(Free, FInventoryStack(1, LoadClass<UFGItemDescriptor>(nullptr, ToolItem))) == 1, TEXT("a tool for the other player"));
-			Arms->SetActiveIndex(Free);
-			return EStep::Next;
+			return GiveOtherTool(Self);
 		});
 		constexpr int32 Request = 501;
 		TSharedRef<int32> Code = MakeShared<int32>(-1);
@@ -9553,6 +9559,124 @@ namespace
 		});
 	}
 
+	// A client marks the most it may, 10,000 buildings of 10,500, in a big save and dismantles them (run_mp.ps1 -Save)
+	void AddBigSaveDismantle(FRun& R)
+	{
+		static constexpr int32 Count = 10500, Limit = 10000;
+		struct FState { FCounts Refund, Before; double Since = 0.0; int32 Left = -1; };
+		const FSceneRef S = MakeShared<FScene>();
+		const TSharedRef<FState> State = MakeShared<FState>();
+		const auto InArea = [S](FRun& Self)
+		{
+			TArray<AreaActionsBuildings::FSnapshot> Found;
+			AreaActionsBuildings::CollectAll(Self.GetWorld(), S->Area, Found);
+			return Found.Num();
+		};
+		R.StepTimeoutSec = 300.0;
+		AddEquipTool(R);
+		AddBoth(R, [S](FRun& Self)
+		{
+			// Layers of 100 foundations in the air, above whatever the save has there
+			PlaceScene(Self, *S, 4000.0, 1000.0);
+			S->Area.MinZ = S->Center.Z + 8000.0;
+			S->Area.MaxZ = S->Area.MinZ + 6000.0;
+			return EStep::Next;
+		});
+		AddHost(R, [S, State, InArea](FRun& Self)
+		{
+			const int32 InSave = ActorCount(Self.GetWorld()) + LightweightCount(Self.GetWorld());
+			Self.Check(InSave >= 100000, FString::Printf(TEXT("a big save: %d buildings (100,000)"), InSave));
+			Self.Check(InArea(Self) == 0, TEXT("nothing in the area yet"));
+			AreaActionsBuildings::FSnapshot Building;
+			Building.Class = GameClass(TEXT("Build_Foundation_8x1_01"));
+			Building.BuiltWith = RecipeOfClass(Self, Building.Class, TEXT("Recipe_Foundation_8x1_01"));
+			for (int32 Index = 0; Index < Count; ++Index)
+			{
+				AreaActionsBuildings::Spawn(Self.GetWorld(), Building, FTransform(FVector(S->Center.X + (Index % 10) * 800.0 - 3600.0, S->Center.Y + (Index / 10 % 10) * 800.0 - 3600.0,
+					S->Area.MinZ + 200.0 + Index / 100 * 50.0)));
+			}
+			Self.Check(InArea(Self) == Count, FString::Printf(TEXT("%d foundations built"), InArea(Self)));
+			TArray<FInventoryStack> Refund;
+			Building.Class->GetDefaultObject<AFGBuildable>()->GetLightweightBuildableDismantleRefundReturns(Self.GetWorld(), Building.BuiltWith, Building.TypeData, Refund);
+			AddSolids(State->Refund, Refund);
+			Self.Step(FString::Printf(TEXT("one foundation gives back %s"), *ItemsText(State->Refund)));
+			State->Before = ItemsEverywhere(Self);
+			return EStep::Next;
+		});
+		R.Steps.Add([S, State, InArea](FRun& Self)
+		{
+			State->Since = State->Since > 0.0 ? State->Since : Self.Now();
+			if (const int32 Here = InArea(Self); Here < Count && Self.Now() - State->Since < 120.0)
+			{
+				return EStep::Wait;
+			}
+			Self.Check(InArea(Self) == Count && SetToolArea(Self, *S), FString::Printf(TEXT("the host's foundations here: %d after %.1f s, tool area set"), InArea(Self), Self.Now() - State->Since));
+			State->Since = 0.0;
+			return EStep::Next;
+		});
+		R.Steps.Add(WaitFrames(30));
+		AddOpenAction(R, TEXT("SelectDismantle"));
+		// A client marks about 200 a second
+		R.Steps.Add([State](FRun& Self)
+		{
+			State->Since = State->Since > 0.0 ? State->Since : Self.Now();
+			const int32 Selected = UAreaActionSelectDismantle::GetSelected(UAreaActionSelectDismantle::GetState(GetCharacter(Self)));
+			if (Selected < Limit && Self.Now() - State->Since < 240.0)
+			{
+				return EStep::Wait;
+			}
+			Self.Check(Selected == Limit, FString::Printf(TEXT("selected %d (want %d) after %.1f s"), Selected, Limit, Self.Now() - State->Since));
+			return EStep::Next;
+		});
+		AddResultWindow(R, S);
+		AddCheckMessage(R, S, TEXT("10,000 of the area's 10,500 buildings are selected"));
+		R.Steps.Add([](FRun& Self)
+		{
+			MouseButton(Self, IE_Pressed);
+			return EStep::Next;
+		});
+		AddHost(R, [S, State, InArea](FRun& Self)
+		{
+			const AAreaActionsServerSubsystem* Server = AAreaActionsServerSubsystem::Get(Self.GetWorld());
+			// Counting reads the whole save: once a second
+			if (Self.Now() - State->Since < 1.0)
+			{
+				return EStep::Wait;
+			}
+			State->Since = Self.Now();
+			State->Left = InArea(Self);
+			if (!Self.Peer.IsValid() || (State->Left <= Count - Limit && Server->NumJobs() == 0))
+			{
+				return EStep::Next;
+			}
+			return EStep::Wait;
+		});
+		R.Steps.Add([](FRun& Self)
+		{
+			MouseButton(Self, IE_Released);
+			return EStep::Next;
+		});
+		R.Steps.Add(WaitSeconds(5.0));
+		AddBoth(R, [S, State, InArea](FRun& Self)
+		{
+			if (Self.bClient)
+			{
+				Self.Check(Self.GetPlayer() && Self.GetWorld()->GetNetMode() == NM_Client, TEXT("the client is still in the host's world"));
+				return EStep::Next;
+			}
+			Self.Check(Self.Peer.IsValid() && InArea(Self) == Count - Limit, FString::Printf(TEXT("the client is connected %d, foundations left %d (want %d)"), Self.Peer.IsValid(), InArea(Self), Count - Limit));
+			FCounts Want, Got;
+			const FCounts Now = ItemsEverywhere(Self);
+			for (const TPair<TSubclassOf<UFGItemDescriptor>, int32>& Entry : State->Refund)
+			{
+				Want.Add(Entry.Key, Entry.Value * Limit);
+				Got.Add(Entry.Key, Now.FindRef(Entry.Key) - State->Before.FindRef(Entry.Key));
+			}
+			Self.Check(Total(Want) > 0 && SameCounts(Got, Want), FString::Printf(TEXT("refund in all inventories and crates: %s (want %s)"), *ItemsText(Got), *ItemsText(Want)));
+			return EStep::Next;
+		});
+	}
+
 	// The client asks for SetRecipe on 1000 machines that hold items, the server changes one a frame (budget 0), and the client leaves:
 	// the job ends without it, and the items of the machines it changed are in crates
 	void AddDisconnectJob(FRun& R)
@@ -10217,10 +10341,10 @@ namespace
 			*Before = AllShards(Self, *S);
 			return EStep::Next;
 		});
-		const auto Ask = [&R](const TCHAR* Button)
+		const auto Ask = [&R](const TCHAR* Button, int32 Takes = 7, int32 Have = 3)
 		{
 			AddClockWindow(R, 200.0);
-			AddOnWindow(R, TEXT("Widget_MessageYesNo"), [Button](FRun& Self, UUserWidget* Window)
+			AddOnWindow(R, TEXT("Widget_MessageYesNo"), [Button, Takes, Have](FRun& Self, UUserWidget* Window)
 			{
 				const UFGPopupWidget* Popup = ShownPopup(Self);
 				const FString Body = PopupBody(Popup);
@@ -10230,7 +10354,8 @@ namespace
 					const UTextBlock* Text = Cast<UTextBlock>(Each);
 					All += Text ? TEXT(" | ") + Text->GetText().ToString() : FString();
 				});
-				Self.Check(All.Contains(TEXT("takes 7 Power Shards")) && All.Contains(TEXT("you have 3")), FString::Printf(TEXT("the question has the numbers 7 and 3: '%s'"), *All));
+				Self.Check(All.Contains(FString::Printf(TEXT("takes %d Power Shards"), Takes)) && All.Contains(FString::Printf(TEXT("you have %d."), Have)),
+					FString::Printf(TEXT("the question has the numbers %d and %d: '%s'"), Takes, Have, *All));
 				Self.Check(PressButton(Window, Button), FString::Printf(TEXT("button %s pressed"), Button));
 			});
 		};
@@ -10253,7 +10378,7 @@ namespace
 		AddResultWindow(R, S);
 		// The unpaid one that ran at 100% did not "already have" 200%
 		AddCheckMessage(R, S, TEXT("1 of them only to 100%"));
-		AddCheckMessage(R, S, TEXT("1 building stayed as before"));
+		AddCheckMessage(R, S, TEXT("1 building stayed as before: there were not enough Power Shards for it."));
 		R.Steps.Add([S](FRun& Self)
 		{
 			Self.Check(!S->Message.Contains(TEXT("already")), TEXT("no building 'already had it'"));
@@ -10274,6 +10399,11 @@ namespace
 			Self.Check(Own == 0 && AllShards(Self, *S) == *Before, FString::Printf(TEXT("the player's shards %d (want 0), in all %d (before %d)"), Own, AllShards(Self, *S), *Before));
 			return EStep::Next;
 		});
+		// Again, with no shard from the start: the same sentence has to be true
+		Ask(TEXT("YesButton"), 4, 0);
+		AddResultWindow(R, S);
+		AddCheckMessage(R, S, TEXT("2 buildings stayed as before: there were not enough Power Shards for them."));
+		AddCheckMessage(R, S, TEXT("taken from your inventory: 0, given back: 0"));
 	}
 
 	// Machines dismantled while the job runs: their shards were refunded with them and must not come a second time
@@ -10569,6 +10699,134 @@ namespace
 				return EStep::Next;
 			});
 		}
+	}
+
+	// Two players set the clock speed of the same 300 machines at once, the host 150%, the client 50%. With -AATestStealShard one shard is
+	// taken away on purpose: the count has to say so
+	void AddSetClockBoth(FRun& R)
+	{
+		constexpr int32 Columns = 20;
+		constexpr int32 Rows = 15;
+		constexpr double Spacing = 1000.0;
+		FSceneRef S = MakeShared<FScene>();
+		TSharedRef<int32> Before = MakeShared<int32>(0);
+		TSharedRef<TMap<int32, FAreaActionsResult>> HostResults = MakeShared<TMap<int32, FAreaActionsResult>>();
+		R.OwnWindows = 1;
+		AddEquipTool(R);
+		AddHost(R, GiveOtherTool);
+		AddBoth(R, [S](FRun& Self)
+		{
+			PlaceScene(Self, *S, Columns * Spacing / 2.0, 2000.0);
+			S->Center.Z += 2000.0;
+			S->Area.MinZ = S->Center.Z - 500.0;
+			S->Area.MaxZ = S->Center.Z + 500.0;
+			if (Self.bClient)
+			{
+				ListenResults(Self, S);
+			}
+			return EStep::Next;
+		});
+		Mark(R, ESide::Host);
+		for (int32 Batch = 0; Batch < Columns * Rows / 100; ++Batch)
+		{
+			R.Steps.Add([S, Batch](FRun& Self)
+			{
+				UnlockClock(Self);
+				// Shards in each at the start: 0, 1 or 3
+				static constexpr int32 Start[] = { 0, 1, 3 };
+				static constexpr float StartSpeed[] = { 1.0f, 1.5f, 2.5f };
+				for (int32 Index = Batch * 100; Index < (Batch + 1) * 100; ++Index)
+				{
+					const FVector At = S->Center + FVector((Index % Columns - Columns / 2.0 + 0.5) * Spacing, (Index / Columns - Rows / 2.0 + 0.5) * Spacing, 0.0);
+					S->Inside.Add(SpawnMachine(Self, Asset::Constructor, At, Asset::IronPlate, 0, 0));
+					SetByHand(Self, S->Inside.Last().Get(), Start[Index % 3], StartSpeed[Index % 3]);
+				}
+				return EStep::Next;
+			});
+		}
+		R.Steps.Add(WaitSeconds(3.0));
+		R.Steps.Add([S, Before, HostResults](FRun& Self)
+		{
+			AFGCharacterPlayer* Own = Self.GetLocalPlayer() ? Cast<AFGCharacterPlayer>(Self.GetLocalPlayer()->GetPawn()) : nullptr;
+			UAreaActionsRCO* Rco = Own ? UAreaActionsRCO::Of(Self.GetLocalPlayer()) : nullptr;
+			if (!Self.Check(Rco && PlayerInventory(Self), TEXT("the host's own player and the client's")))
+			{
+				return EStep::Next;
+			}
+			PlayerInventory(Self)->Resize(200);
+			SetOwnShards(Self, 5);
+			Own->GetInventory()->Resize(200);
+			for (int32 Each = 0; Each < Columns * Rows; ++Each)
+			{
+				Own->GetInventory()->AddStack(FInventoryStack(1, Item(Asset::PowerShard)), true);
+			}
+			Rco->OnResult.AddLambda([HostResults](int32 Id, const FAreaActionsResult& Result) { HostResults->Add(Id, Result); });
+			*Before = AllShards(Self, *S);
+			Self.Check(AllValid(S->Inside) && *Before == 400 + 300 + 5, FString::Printf(TEXT("%d machines, shards in all %d (want 705)"), S->Inside.Num(), *Before));
+			// One building a frame for each job
+			SetBudget(0.0f);
+			Self.Step(TEXT("request 421 of the host: 150% for 300 machines"));
+			Rco->ServerSetClock(421, S->Area, 150.0f, false);
+			return EStep::Next;
+		});
+		Mark(R, ESide::Client);
+		R.Steps.Add([S](FRun& Self)
+		{
+			Self.Step(TEXT("request 422 of the client: 50% for the same machines"));
+			UAreaActionsRCO::Of(Self.GetPlayer())->ServerSetClock(422, S->Area, 50.0f, false);
+			return EStep::Next;
+		});
+		Mark(R, ESide::Host);
+		R.Steps.Add([HostResults](FRun& Self)
+		{
+			const AAreaActionsServerSubsystem* Server = AAreaActionsServerSubsystem::Get(Self.GetWorld());
+			if (Server->NumJobs() < 2 && HostResults->IsEmpty())
+			{
+				return EStep::Wait;
+			}
+			Self.Check(Server->NumJobs() == 2 && HostResults->IsEmpty(), FString::Printf(TEXT("both jobs run at once: %d, the host's ended %d"), Server->NumJobs(), HostResults->Num()));
+			if (FParse::Param(FCommandLine::Get(), TEXT("AATestStealShard")))
+			{
+				PlayerInventory(Self)->Remove(Item(Asset::PowerShard), 1);
+				Self.Step(TEXT("one shard of the client's taken away on purpose"));
+			}
+			return EStep::Next;
+		});
+		R.Steps.Add([S, Before, HostResults](FRun& Self)
+		{
+			const AAreaActionsServerSubsystem* Server = AAreaActionsServerSubsystem::Get(Self.GetWorld());
+			if (Server->NumJobs() > 0 || HostResults->IsEmpty())
+			{
+				return EStep::Wait;
+			}
+			SetBudget(2.0f);
+			int32 Fast = 0, Slow = 0;
+			for (const TWeakObjectPtr<AFGBuildable>& Each : S->Inside)
+			{
+				const AFGBuildableFactory* Factory = Cast<AFGBuildableFactory>(Each.Get());
+				Fast += Factory && Factory->GetPendingPotential() == 1.5f && ShardsIn(Factory) == 1 ? 1 : 0;
+				Slow += Factory && Factory->GetPendingPotential() == 0.5f && ShardsIn(Factory) == 0 ? 1 : 0;
+			}
+			Self.Check(Fast + Slow == Columns * Rows, FString::Printf(TEXT("machines at 150%% with 1 shard %d, at 50%% with none %d (want 300 together)"), Fast, Slow));
+			const int32 Now = AllShards(Self, *S);
+			Self.Check(Now == *Before, FString::Printf(TEXT("shards in the machines, both inventories and crates: %d, before %d"), Now, *Before));
+			const FAreaActionsResult* Result = HostResults->Find(421);
+			Self.Check(Result && Result->Code == EAreaActionsResultCode::Ok && Result->Buildings + Result->Already + Result->Skipped == Columns * Rows,
+				FString::Printf(TEXT("the host's result: code %d, set %d, already %d, skipped %d"), Result ? static_cast<int32>(Result->Code) : -1, Result ? Result->Buildings : 0, Result ? Result->Already : 0, Result ? Result->Skipped : 0));
+			return EStep::Next;
+		});
+		Mark(R, ESide::Client);
+		R.Steps.Add([S](FRun& Self)
+		{
+			const FAreaActionsResult* Result = S->Results.Find(422);
+			if (!Result)
+			{
+				return EStep::Wait;
+			}
+			Self.Check(Result->Code == EAreaActionsResultCode::Ok && Result->Buildings + Result->Already + Result->Skipped == Columns * Rows && !S->Results.Contains(421),
+				FString::Printf(TEXT("the client's result: code %d, set %d, already %d, skipped %d"), static_cast<int32>(Result->Code), Result->Buildings, Result->Already, Result->Skipped));
+			return EStep::Next;
+		});
 	}
 
 	// (10): the client leaves in the middle; the buildings it paid for stay set, the others stay as they were
@@ -15387,6 +15645,16 @@ namespace
 			AddSetClockLarge(R);
 			return true;
 		}
+		if (R.Scenario == TEXT("SetClockBoth"))
+		{
+			AddSetClockBoth(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("BigSaveDismantle"))
+		{
+			AddBigSaveDismantle(R);
+			return true;
+		}
 		if (R.Scenario == TEXT("DisconnectClock"))
 		{
 			R.StepTimeoutSec = 120.0;
@@ -16648,8 +16916,8 @@ void FAreaActionsTests::StartFromCommandLine(UWorld* World)
 			}
 			else
 			{
-				Self.Check(Self.MaxWindows <= Self.OwnWindows && Self.MaxIndicators == 0 && Self.MaxActions == 0 && Self.MaxGhosts == 0,
-					FString::Printf(TEXT("the other game's player acted: here at most %s (want 0, windows at most %d)"), *Seen, Self.OwnWindows));
+				Self.Check(Self.MaxWindows <= Self.OwnWindows && Self.MaxIndicators <= Self.OwnWindows && Self.MaxActions == 0 && Self.MaxGhosts == 0,
+					FString::Printf(TEXT("the other game's player acted: here at most %s (want 0, windows and indicators at most %d)"), *Seen, Self.OwnWindows));
 			}
 			// AA-040 point 3: the players stand apart, so "next to the player" names one of them
 			const APawn* Own = Self.GetLocalPlayer() ? Self.GetLocalPlayer()->GetPawn() : nullptr;

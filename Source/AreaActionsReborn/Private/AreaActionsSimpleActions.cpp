@@ -246,7 +246,7 @@ void UAreaActionSetClock::OnResult(const FAreaActionsResult& Result)
 	}
 	if (Result.Skipped > 0)
 	{
-		Parts.Add(FText::Format(LOCTEXT("ClockSkipped", "{Skipped} {Skipped}|plural(one=building,other=buildings) stayed as before: the Power Shards were gone."), Arguments));
+		Parts.Add(FText::Format(LOCTEXT("ClockSkipped", "{Skipped} {Skipped}|plural(one=building,other=buildings) stayed as before: there were not enough Power Shards for {Skipped}|plural(one=it,other=them)."), Arguments));
 	}
 	Parts.Add(FText::Format(LOCTEXT("ClockMoved", "Power Shards taken from your inventory: {Taken}, given back: {Given}."), Arguments));
 	if (const FText Crates = CratesText(Result); !Crates.IsEmpty())
