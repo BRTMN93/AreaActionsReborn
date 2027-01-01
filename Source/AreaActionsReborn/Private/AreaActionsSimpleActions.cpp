@@ -3,6 +3,7 @@
 #include "AreaActionsRCO.h"
 #include "AreaActionsEquipment.h"
 #include "AreaActionsServerSubsystem.h"
+#include "AreaActionsWindows.h"
 #include "Equipment/FGBuildGun.h"
 #include "Equipment/FGBuildGunDismantle.h"
 #include "FGLightweightBuildableSubsystem.h"
@@ -143,6 +144,116 @@ void UAreaActionSetRecipe::OnResult(const FAreaActionsResult& Result)
 		Shell->ShowMessage(LOCTEXT("RecipeSetTitle", "Recipes set!"), WithCrates(Message, Result));
 	}
 	}
+}
+
+void UAreaActionSetClock::Start()
+{
+	AAreaActionBase* Shell = GetShell();
+	UAreaActionsClockWindow* Window = Cast<UAreaActionsClockWindow>(Shell->OpenWindow(UAreaActionsClockWindow::StaticClass()));
+	if (!Window)
+	{
+		Shell->Finish();
+		return;
+	}
+	Window->OkClicked.AddDynamic(this, &UAreaActionSetClock::Selected);
+	Window->WidgetCanceled.AddDynamic(this, &UAreaActionSetClock::Canceled);
+}
+
+void UAreaActionSetClock::Selected(double InPercent)
+{
+	Percent = InPercent;
+	Send(false);
+}
+
+void UAreaActionSetClock::AsFarAsShardsGo()
+{
+	Send(true);
+}
+
+void UAreaActionSetClock::Cancel()
+{
+	// Nothing to send: the question's Cancel answer ends the action (AAreaActionBase::OpenChoice)
+}
+
+void UAreaActionSetClock::Send(bool bAsFarAsShardsGo)
+{
+	AAreaActionBase* Shell = GetActiveShell();
+	if (UAreaActionsRCO* Rco = Shell ? Shell->GetRco() : nullptr)
+	{
+		if (const int32 Id = Shell->BeginRequest(); Id != INDEX_NONE)
+		{
+			Rco->ServerSetClock(Id, Shell->GetArea(), static_cast<float>(Percent), bAsFarAsShardsGo);
+		}
+	}
+}
+
+void UAreaActionSetClock::Canceled()
+{
+	if (AAreaActionBase* Shell = GetActiveShell())
+	{
+		Shell->Finish();
+	}
+}
+
+void UAreaActionSetClock::OnResult(const FAreaActionsResult& Result)
+{
+	AAreaActionBase* Shell = GetShell();
+	if (Shell->ShowFailure(Result.Code))
+	{
+		return;
+	}
+	FNumberFormattingOptions Exact;
+	Exact.MaximumFractionalDigits = 4;
+	const FFormatNamedArguments Arguments{ { TEXT("Percent"), FText::AsNumber(Percent, &Exact) }, { TEXT("Machines"), CountsText(Result) }, { TEXT("Count"), Result.Buildings },
+		{ TEXT("Already"), Result.Already }, { TEXT("Capped"), Result.Capped }, { TEXT("Skipped"), Result.Skipped }, { TEXT("Taken"), Result.ShardsTaken },
+		{ TEXT("Given"), Result.ShardsGiven }, { TEXT("Have"), Result.ShardsHave } };
+	const FText FailTitle = LOCTEXT("ClockFailTitle", "Couldn't set clock speed!");
+	switch (Result.Code)
+	{
+	case EAreaActionsResultCode::NothingInArea:
+		Shell->ShowMessage(FailTitle, LOCTEXT("ClockNoBuilding", "No building in the area has a clock speed."));
+		return;
+	case EAreaActionsResultCode::AlreadySet:
+		Shell->ShowMessage(LOCTEXT("ClockAlreadyTitle", "Clock speed already set"), FText::Format(LOCTEXT("ClockAlready", "All buildings in the area already run at {Percent}%."), Arguments));
+		return;
+	case EAreaActionsResultCode::Locked:
+		Shell->ShowMessage(FailTitle, LOCTEXT("ClockLocked", "You have not unlocked overclocking yet, so clock speeds cannot be changed. Research it in the MAM first."));
+		return;
+	case EAreaActionsResultCode::MissingShards:
+		if (!Shell->OpenChoice(LOCTEXT("ClockMissingTitle", "Not enough Power Shards"),
+			FText::Format(LOCTEXT("ClockMissing", "{Percent}% takes {Taken} {Taken}|plural(one=Power Shard,other=Power Shards) from your inventory and you have {Have}. Set as many buildings as your shards are enough for, and the others to 100% at most?"), Arguments),
+			{ { LOCTEXT("ClockAsFar", "As far as they go"), GET_FUNCTION_NAME_CHECKED(UAreaActionSetClock, AsFarAsShardsGo) },
+				{ LOCTEXT("DismantleCancel", "Cancel"), GET_FUNCTION_NAME_CHECKED(UAreaActionSetClock, Cancel) } }, this))
+		{
+			Shell->Finish();
+		}
+		return;
+	default:
+		break;
+	}
+	TArray<FText> Parts;
+	if (Result.Buildings > 0)
+	{
+		Parts.Add(FText::Format(LOCTEXT("ClockSet", "Set {Count} {Count}|plural(one=building,other=buildings) to {Percent}%: {Machines}."), Arguments));
+	}
+	if (Result.Capped > 0)
+	{
+		Parts.Add(FText::Format(LOCTEXT("ClockCapped", "{Capped} of them only to 100%: there were no more Power Shards."), Arguments));
+	}
+	if (Result.Already > 0)
+	{
+		Parts.Add(FText::Format(LOCTEXT("ClockHad", "{Already} {Already}|plural(one=building,other=buildings) already had it."), Arguments));
+	}
+	if (Result.Skipped > 0)
+	{
+		Parts.Add(FText::Format(LOCTEXT("ClockSkipped", "{Skipped} {Skipped}|plural(one=building,other=buildings) stayed as before: the Power Shards were gone."), Arguments));
+	}
+	Parts.Add(FText::Format(LOCTEXT("ClockMoved", "Power Shards taken from your inventory: {Taken}, given back: {Given}."), Arguments));
+	if (const FText Crates = CratesText(Result); !Crates.IsEmpty())
+	{
+		Parts.Add(Crates);
+	}
+	Shell->ShowMessage(Result.Buildings > 0 ? LOCTEXT("ClockTitle", "Clock speed set!") : LOCTEXT("ClockNoneTitle", "No clock speed changed"), FText::Join(FText::FromString(TEXT(" ")), Parts));
 }
 
 void UAreaActionClearInventories::Start()

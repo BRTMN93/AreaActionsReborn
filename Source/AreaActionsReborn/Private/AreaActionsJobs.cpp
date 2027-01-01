@@ -8,7 +8,11 @@
 #include "FGBuildableSubsystem.h"
 #include "FGCentralStorageSubsystem.h"
 #include "HAL/IConsoleManager.h"
+#include "Buildables/FGBuildableAutomatedWorkBench.h"
 #include "Buildables/FGBuildableDockingStation.h"
+#include "Buildables/FGBuildableDroneStation.h"
+#include "Buildables/FGBuildableFrackingExtractor.h"
+#include "FGBuildablePowerBooster.h"
 #include "Buildables/FGBuildableHubTerminal.h"
 #include "Buildables/FGBuildableManufacturer.h"
 #include "Buildables/FGBuildableTrainPlatformCargo.h"
@@ -29,6 +33,7 @@
 #include "Resources/FGExtractableResourceInterface.h"
 #include "Resources/FGEquipmentDescriptor.h"
 #include "Resources/FGItemDescriptor.h"
+#include "Resources/FGPowerShardDescriptor.h"
 
 static TAutoConsoleVariable<int32> CVarMaxSpawnPerRequest(TEXT("AreaActions.MaxSpawnPerRequest"), 10000,
 	TEXT("Most buildings one Copy or Fill may build; a larger request is refused before anything changes"));
@@ -60,8 +65,9 @@ namespace
 		explicit FReturnCrates(const TCHAR* InJob) : Job(InJob) {}
 
 		// A solid stack into the current crate or a new one next to the player; when the player left or there is no room there, where
-		// Fallback is (the building the items came from), rather than lose them. Returns the items placed; the rest is counted as lost
-		int32 Add(UWorld* World, const FInventoryStack& Stack, AFGCharacterPlayer* Player, const FVector& Fallback)
+		// Fallback is (the building the items came from), rather than lose them. Returns the items placed; the rest is counted as lost,
+		// unless the caller keeps it (bKeepsRest)
+		int32 Add(UWorld* World, const FInventoryStack& Stack, AFGCharacterPlayer* Player, const FVector& Fallback, bool bKeepsRest = false)
 		{
 			LastWorld = World;
 			LastPlayer = Player;
@@ -84,7 +90,7 @@ namespace
 				// A crate that took nothing would be followed by another forever
 				if (!Spawn(World, Left, Player, Fallback))
 				{
-					Lost += Left.NumItems;
+					Lost += bKeepsRest ? 0 : Left.NumItems;
 					return Stack.NumItems - Left.NumItems;
 				}
 			}
@@ -139,6 +145,8 @@ namespace
 		// the largest first, into the first crate with room for all of it. Item states stay (stacks with a state are moved as they are)
 		void Repack()
 		{
+			// A crate emptied meanwhile (by a player, or by the job itself) is gone
+			All.RemoveAll([](const TWeakObjectPtr<AFGCrate>& Weak) { return !Weak.IsValid(); });
 			TArray<AFGCrate*> Crates;
 			TMap<UClass*, TArray<FInventoryStack>> ByType;
 			for (const TWeakObjectPtr<AFGCrate>& Weak : All)
@@ -514,6 +522,330 @@ namespace
 
 	private:
 		bool bLoad;
+	};
+
+	// One clock speed for all. First every building is looked at, then the plan says who gets shards, then the buildings that give shards
+	// back go before those that need some. Each building is changed whole in one frame, and a shard is at any moment in a building, the
+	// player's inventory or a crate, so a save, a death or a player who leaves in the middle loses none
+	class FSetClockJob final : public FAreaActionsJob
+	{
+	public:
+		FSetClockJob(float Percent, bool bInAsFarAsShardsGo)
+			: Target(Percent / 100.0f), bAsFarAsShardsGo(bInAsFarAsShardsGo), Shard(LoadClass<UFGPowerShardDescriptor>(nullptr,
+				TEXT("/Game/FactoryGame/Resource/Environment/Crystal/Desc_CrystalShard.Desc_CrystalShard_C"))) {}
+
+		virtual const TCHAR* GetName() const override { return TEXT("SetClock"); }
+
+		virtual bool Matches(const AActor* Actor) const override
+		{
+			const AFGBuildableFactory* Factory = Cast<AFGBuildableFactory>(Actor);
+			// The game says these can change theirs, but their windows have no clock speed panel
+			return Factory && !Factory->GetIsDismantled() && Factory->GetCanChangePotential() && !Factory->IsA<AFGBuildableDroneStation>() && !Factory->IsA<AFGBuildableFrackingExtractor>()
+				&& !Factory->IsA<AFGBuildablePowerBooster>() && !Factory->IsA<AFGBuildableAutomatedWorkBench>();
+		}
+
+		// The first look: how many shards the building lacks for the speed, or has too many (negative)
+		virtual void Apply(AActor* Actor) override
+		{
+			AFGBuildableFactory* Factory = CastChecked<AFGBuildableFactory>(Actor);
+			FEntry Entry;
+			Entry.Factory = Factory;
+			Entry.Shards = ShardSlots(Factory).Num();
+			Entry.Lacks = Lacking(Factory, GoalOf(Factory, Target));
+			Entries.Add(Entry);
+		}
+
+		virtual bool Step(UWorld* World, double EndTime) override
+		{
+			if (!bPlanned)
+			{
+				if (!FAreaActionsJob::Step(World, EndTime))
+				{
+					return false;
+				}
+				bPlanned = true;
+				if (!Plan())
+				{
+					Entries.Reset();
+				}
+			}
+			while (Next < Entries.Num())
+			{
+				const FEntry& Entry = Entries[Next++];
+				// A dismantled building stays for a moment after its shards were refunded
+				if (AFGBuildableFactory* Factory = Entry.Factory.Get(); Factory && !Factory->GetIsDismantled())
+				{
+					Set(Factory, Entry.bCapped);
+				}
+				if (FPlatformTime::Seconds() > EndTime)
+				{
+					return Next >= Entries.Num();
+				}
+			}
+			return true;
+		}
+
+		virtual void Finish(UWorld* World) override
+		{
+			if (Result.Code == EAreaActionsResultCode::Ok && Result.Buildings == 0 && Result.Skipped == 0 && Result.Already > 0 && Result.ShardsGiven == 0)
+			{
+				Result.Code = EAreaActionsResultCode::AlreadySet;
+			}
+			// Shards that came back are a result too, when no building changed its speed
+			if (Result.Code != EAreaActionsResultCode::Ok || Result.Already + Result.Skipped == 0)
+			{
+				FAreaActionsJob::Finish(World);
+			}
+			Crates.Finish(Result);
+		}
+
+	private:
+		struct FEntry
+		{
+			TWeakObjectPtr<AFGBuildableFactory> Factory;
+			int32 Shards = 0;
+			int32 Lacks = 0;
+			bool bCapped = false;
+		};
+
+		// Half a step of the window's field (0.0001%)
+		static constexpr float Tolerance = 5.0e-7f;
+
+		// The building's slots with an overclocking shard in them (a somersloop is of the other kind)
+		static TArray<int32> ShardSlots(const AFGBuildableFactory* Factory)
+		{
+			TArray<int32> Slots;
+			const UFGInventoryComponent* Inventory = Factory->GetPotentialInventory();
+			for (int32 Slot = 0; Inventory && Slot < Inventory->GetSizeLinear(); ++Slot)
+			{
+				if (BoostIn(Inventory, Slot) > 0.0f)
+				{
+					Slots.Add(Slot);
+				}
+			}
+			return Slots;
+		}
+
+		static float BoostIn(const UFGInventoryComponent* Inventory, int32 Slot)
+		{
+			FInventoryStack Stack;
+			const TSubclassOf<UFGPowerShardDescriptor> Kind = Inventory->GetStackFromIndex(Slot, Stack) && Stack.HasItems() ? TSubclassOf<UFGPowerShardDescriptor>(Stack.Item.GetItemClass().Get()) : nullptr;
+			return Kind && UFGPowerShardDescriptor::GetPowerShardType(Kind) == EPowerShardType::PST_Overclock ? UFGPowerShardDescriptor::GetBoostValue(Kind) * Stack.NumItems : 0.0f;
+		}
+
+		// The speed the shards in the building allow
+		static float Allowed(const AFGBuildableFactory* Factory)
+		{
+			float Sum = Factory->GetMaxPotential();
+			for (const int32 Slot : ShardSlots(Factory))
+			{
+				Sum += BoostIn(Factory->GetPotentialInventory(), Slot);
+			}
+			return Sum;
+		}
+
+		TArray<int32> FreeSlots(const AFGBuildableFactory* Factory) const
+		{
+			TArray<int32> Slots;
+			const UFGInventoryComponent* Inventory = Factory->GetPotentialInventory();
+			for (int32 Slot = 0; Inventory && Slot < Inventory->GetSizeLinear(); ++Slot)
+			{
+				if (!Inventory->IsSomethingOnIndex(Slot) && Inventory->IsItemAllowed(Shard, Slot))
+				{
+					Slots.Add(Slot);
+				}
+			}
+			return Slots;
+		}
+
+		// The asked speed as far as this building can go: its own least speed, and its slots full of shards
+		float GoalOf(const AFGBuildableFactory* Factory, float Want) const
+		{
+			const float Most = FMath::Max(Factory->GetMaxPotential(), Want > Factory->GetMaxPotential() ? Allowed(Factory) + FreeSlots(Factory).Num() * UFGPowerShardDescriptor::GetBoostValue(Shard) : 0.0f);
+			return FMath::Clamp(Want, FMath::Min(Factory->GetCurrentMinPotential(), Most), Most);
+		}
+
+		// Shards to put in for the speed, or (negative) to take out
+		int32 Lacking(const AFGBuildableFactory* Factory, float Goal) const
+		{
+			const float Now = Allowed(Factory);
+			if (Now < Goal - Tolerance)
+			{
+				return FMath::CeilToInt32((Goal - Tolerance - Now) / FMath::Max(0.01f, UFGPowerShardDescriptor::GetBoostValue(Shard)));
+			}
+			return -TooMany(Factory, Goal).Num();
+		}
+
+		// The slots whose shards the speed does not need, the last first
+		static TArray<int32> TooMany(const AFGBuildableFactory* Factory, float Goal)
+		{
+			float Now = Allowed(Factory);
+			TArray<int32> Out;
+			const TArray<int32> Slots = ShardSlots(Factory);
+			for (int32 Index = Slots.Num() - 1; Index >= 0; --Index)
+			{
+				const float Boost = BoostIn(Factory->GetPotentialInventory(), Slots[Index]);
+				if (Now - Boost >= Goal - Tolerance)
+				{
+					Now -= Boost;
+					Out.Add(Slots[Index]);
+				}
+			}
+			return Out;
+		}
+
+		// The player who gives and gets shards: connected and alive (a dead one's inventory is on its way into the death crate)
+		AFGCharacterPlayer* GetTrader() const
+		{
+			AFGCharacterPlayer* Player = GetPresentCharacter();
+			return Player && Player->IsAliveAndWell() && Player->GetInventory() ? Player : nullptr;
+		}
+
+		// Who gets shards, and the order; false: too few, nothing may change
+		bool Plan()
+		{
+			const AFGCharacterPlayer* Player = GetTrader();
+			const int32 Have = Player ? Player->GetInventory()->GetNumItems(Shard) : 0;
+			int32 Needs = 0, Pool = Have;
+			for (const FEntry& Entry : Entries)
+			{
+				Needs += Entry.Lacks;
+				Pool += FMath::Max(0, -Entry.Lacks);
+			}
+			if (Needs > Have)
+			{
+				if (!bAsFarAsShardsGo)
+				{
+					Result.Code = EAreaActionsResultCode::MissingShards;
+					Result.ShardsTaken = Needs;
+					Result.ShardsHave = Have;
+					return false;
+				}
+				// The ones that lack least first; one that cannot be paid: the last gives its shards to the others and runs at 100% at most
+				Entries.StableSort([](const FEntry& A, const FEntry& B) { return A.Lacks < B.Lacks; });
+				int32 Last = Entries.Num();
+				for (int32 Index = 0; Index < Last;)
+				{
+					if (Entries[Index].Lacks <= Pool)
+					{
+						Pool -= FMath::Max(0, Entries[Index++].Lacks);
+					}
+					else
+					{
+						FEntry& Gives = Entries[--Last];
+						Gives.bCapped = true;
+						Gives.Lacks = -Gives.Shards;
+						Pool += Gives.Shards;
+					}
+				}
+			}
+			Entries.StableSort([](const FEntry& A, const FEntry& B) { return A.Lacks < B.Lacks; });
+			return true;
+		}
+
+		void Set(AFGBuildableFactory* Factory, bool bCapped)
+		{
+			const float Goal = GoalOf(Factory, bCapped ? FMath::Min(Target, Factory->GetMaxPotential()) : Target);
+			// Read again: a player may have changed the building since the plan
+			if (const int32 Lacks = Lacking(Factory, Goal); Lacks > 0 && !PutShards(Factory, Lacks))
+			{
+				++Result.Skipped;
+				return;
+			}
+			if (FMath::IsNearlyEqual(Factory->GetPendingPotential(), Goal, Tolerance))
+			{
+				// 100% is not what the player asked for when the shards ran out
+				++(bCapped ? Result.Skipped : Result.Already);
+			}
+			else
+			{
+				Factory->SetPendingPotential(Goal);
+				++Result.Buildings;
+				Result.Capped += bCapped ? 1 : 0;
+				Result.AddCount(Factory->GetClass());
+			}
+			// After the speed: shards taken out under a speed that needs them make the game lower it by itself
+			TakeShards(Factory, Goal);
+			Factory->ForceNetUpdate();
+		}
+
+		// All of them or none
+		bool PutShards(AFGBuildableFactory* Factory, int32 Count)
+		{
+			AFGCharacterPlayer* Player = GetTrader();
+			const TArray<int32> Free = FreeSlots(Factory);
+			if (!Player || Free.Num() < Count)
+			{
+				return false;
+			}
+			// This job's own crates first: shards that found no room in the inventory a moment ago
+			TArray<UFGInventoryComponent*> Sources;
+			for (const TWeakObjectPtr<AFGCrate>& Crate : Crates.GetCrates())
+			{
+				if (Crate.IsValid() && Crate->GetInventory())
+				{
+					Sources.Add(Crate->GetInventory());
+				}
+			}
+			Sources.Add(Player->GetInventory());
+			int32 Here = 0;
+			for (const UFGInventoryComponent* Source : Sources)
+			{
+				Here += Source->GetNumItems(Shard);
+			}
+			if (Here < Count)
+			{
+				return false;
+			}
+			for (int32 Index = 0; Index < Count; ++Index)
+			{
+				UFGInventoryComponent** Source = Sources.FindByPredicate([this](const UFGInventoryComponent* Each) { return Each->GetNumItems(Shard) > 0; });
+				if (!Source || Factory->GetPotentialInventory()->AddStackToIndex(Free[Index], FInventoryStack(1, Shard), false) != 1)
+				{
+					return false;
+				}
+				(*Source)->Remove(Shard, 1);
+				++Result.ShardsTaken;
+			}
+			return true;
+		}
+
+		// A shard with nowhere to go stays in the building
+		void TakeShards(AFGBuildableFactory* Factory, float Goal)
+		{
+			AFGCharacterPlayer* Player = GetTrader();
+			if (!Player)
+			{
+				return;
+			}
+			for (const int32 Slot : TooMany(Factory, Goal))
+			{
+				FInventoryStack Stack;
+				Factory->GetPotentialInventory()->GetStackFromIndex(Slot, Stack);
+				int32 Gone = Player->GetInventory()->AddStack(Stack, true);
+				if (Gone < Stack.NumItems)
+				{
+					FInventoryStack Rest = Stack;
+					Rest.NumItems -= Gone;
+					Gone += Crates.Add(Factory->GetWorld(), Rest, Player, Factory->GetActorLocation(), true);
+				}
+				if (Gone > 0)
+				{
+					Factory->GetPotentialInventory()->RemoveFromIndex(Slot, Gone);
+					Result.ShardsGiven += Gone;
+				}
+			}
+		}
+
+		// 1.0 = 100%
+		float Target;
+		bool bAsFarAsShardsGo;
+		// shortcut: only the game's own shard is taken from the player; a mod's shards already in a building count with their own value
+		TSubclassOf<UFGPowerShardDescriptor> Shard;
+		TArray<FEntry> Entries;
+		bool bPlanned = false;
+		int32 Next = 0;
+		FReturnCrates Crates{ TEXT("SetClock") };
 	};
 
 	// The build cost's sources in the order the player's items go first
@@ -1722,6 +2054,11 @@ TUniquePtr<FAreaActionsJob> AreaActionsJobs::MakeClearInventories(bool bToCrate)
 TUniquePtr<FAreaActionsJob> AreaActionsJobs::MakeSetStationMode(bool bLoad)
 {
 	return MakeUnique<FSetStationModeJob>(bLoad);
+}
+
+TUniquePtr<FAreaActionsJob> AreaActionsJobs::MakeSetClock(float Percent, bool bAsFarAsShardsGo)
+{
+	return MakeUnique<FSetClockJob>(Percent, bAsFarAsShardsGo);
 }
 
 TUniquePtr<FAreaActionsJob> AreaActionsJobs::MakePlaceCopies(const FAreaActionsPlacement& Placement, bool bUseCost, double ContainerDistance)

@@ -13,6 +13,7 @@ class UHorizontalBox;
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE(FAreaActionsWindowEvent);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FAreaActionsRecipeSelected, TSubclassOf<UFGRecipe>, Recipe);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FAreaActionsClockOk, double, Percent);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_ThreeParams(FAreaActionsCopyOk, FVector, Delta, FRotator, DeltaRotation, bool, UseCost);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FAreaActionsCopyPreview, FVector, Delta, FRotator, DeltaRotation);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_FourParams(FAreaActionsFillOk, FVector, Border, FIntVector, Amount, FVector, Ramp, bool, UseCost);
@@ -71,6 +72,7 @@ struct FAreaActionsField
 	double Min = -1.0e9;
 	double Max = 1.0e9;
 	bool bAllowZero = true;
+	int32 Decimals = 2;
 	// The value last set, put back when the window is constructed
 	double Shown = 0.0;
 };
@@ -128,6 +130,37 @@ protected:
 	TObjectPtr<USlider> DistanceSlider;
 	UPROPERTY(Transient)
 	TObjectPtr<UProgressBar> DistanceBar;
+};
+
+// SetClock's setting: the clock speed in percent, as a slider with its field
+UCLASS()
+class AREAACTIONSREBORN_API UAreaActionsClockWindow : public UAreaActionsPlaceWindow
+{
+	GENERATED_BODY()
+
+public:
+	UPROPERTY(BlueprintAssignable, Category = "Area Actions")
+	FAreaActionsClockOk OkClicked;
+
+	UFUNCTION()
+	void ClockSlid(float Value);
+	UFUNCTION()
+	void OkPressed();
+
+protected:
+	virtual UWidget* BuildContent() override;
+	virtual FText GetWindowTitle() const override;
+	virtual FVector2D GetWindowSize() const override { return FVector2D(700.0, 600.0); }
+	virtual bool IsHeightOfContent() const override { return true; }
+	virtual void FieldChanged() override;
+
+private:
+	UPROPERTY(Transient)
+	TObjectPtr<USlider> ClockSlider;
+	UPROPERTY(Transient)
+	TObjectPtr<UProgressBar> ClockBar;
+	UPROPERTY(Transient)
+	TObjectPtr<UTextBlock> ShardText;
 };
 
 // Copy's settings: offset in metres, rotation in degrees, paste to a clicked place, rotation centre, preview, OK

@@ -66,7 +66,8 @@ public:
 	// A message for a result code that is not Ok; false when Code is Ok
 	bool ShowFailure(EAreaActionsResultCode Code);
 
-	// A new request id; the answer with this id comes to the action's OnResult. An action sends one request: INDEX_NONE after the first
+	// A new request id; the answer with this id comes to the action's OnResult. An action sends one request, and one more for each question
+	// it asks after an answer: INDEX_NONE for any other
 	int32 BeginRequest();
 	UAreaActionsRCO* GetRco() const;
 	AAreaActionsEquipment* GetEquipment() const;

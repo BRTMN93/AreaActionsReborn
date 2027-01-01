@@ -46,6 +46,10 @@ public:
 	void ServerClearInventories(int32 RequestId, const FAreaActionsArea& Area, bool bToCrate);
 	UFUNCTION(Server, Reliable)
 	void ServerSetStationMode(int32 RequestId, const FAreaActionsArea& Area, bool bLoad);
+	// Percent is any number the client sends; the server accepts 1 to 250. bAsFarAsShardsGo: with too few shards some buildings get 100% at most
+	// instead of a MissingShards answer
+	UFUNCTION(Server, Reliable)
+	void ServerSetClock(int32 RequestId, const FAreaActionsArea& Area, float Percent, bool bAsFarAsShardsGo);
 	// Copy and Fill; the server finds the buildings in the area itself and turns the numbers into places with the client's code.
 	// ContainerDistance (cm) is capped by AreaActions.MaxContainerDistance.
 	UFUNCTION(Server, Reliable)

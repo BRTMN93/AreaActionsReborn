@@ -21,6 +21,13 @@ namespace AreaActionsJobs
 	TUniquePtr<FAreaActionsJob> MakeClearInventories(bool bToCrate);
 	// Truck stations (docking stations) and freight platforms
 	TUniquePtr<FAreaActionsJob> MakeSetStationMode(bool bLoad);
+	// The clock speeds the game's slider knows (%)
+	constexpr float MinClock = 1.0f;
+	constexpr float MaxClock = 250.0f;
+	// One clock speed for every building in the area with the game's clock speed slider. Power shards above 100% come from the player's
+	// inventory, the ones in the building count; those no longer needed go back there, or to a return crate at the player. Too few shards:
+	// nothing changes, unless bAsFarAsShardsGo: then as many buildings as possible get the speed and the others 100% at most
+	TUniquePtr<FAreaActionsJob> MakeSetClock(float Percent, bool bAsFarAsShardsGo);
 	// Copy and Fill: copies of the area's buildings where the placement puts them, except onto an equal building; with bUseCost the build
 	// cost comes from the player's inventory, then the storage containers within ContainerDistance cm of the player, then the dimensional
 	// depot: the whole cost must be there at the start (else nothing is built), each copy is paid in the frame it is built

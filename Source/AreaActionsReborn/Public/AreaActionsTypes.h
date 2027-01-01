@@ -41,6 +41,10 @@ enum class EAreaActionsResultCode : uint8
 	TooMany,
 	// Undo dismantle: the player has dismantled nothing since the world was loaded, or has undone it
 	NothingToUndo,
+	// SetClock: the player's inventory lacks power shards; ShardsTaken is what the whole area needs, ShardsHave what the player has
+	MissingShards,
+	// SetClock: above 100% before the game has unlocked overclocking
+	Locked,
 };
 
 // What MassDismantle gives back
@@ -114,6 +118,23 @@ struct AREAACTIONSREBORN_API FAreaActionsResult
 
 	UPROPERTY(BlueprintReadOnly, Category = "Area Actions")
 	int32 SkippedLimited = 0;
+
+	// SetClock: buildings that ran at the asked clock speed before; of Buildings, the ones that got 100% for want of shards
+	UPROPERTY(BlueprintReadOnly, Category = "Area Actions")
+	int32 Already = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Area Actions")
+	int32 Capped = 0;
+
+	// SetClock: power shards out of the player's inventory, and back into it or a crate
+	UPROPERTY(BlueprintReadOnly, Category = "Area Actions")
+	int32 ShardsTaken = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Area Actions")
+	int32 ShardsGiven = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Area Actions")
+	int32 ShardsHave = 0;
 
 	// Changed buildings per class
 	UPROPERTY(BlueprintReadOnly, Category = "Area Actions")

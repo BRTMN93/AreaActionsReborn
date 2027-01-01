@@ -1,4 +1,5 @@
 #include "AreaActionsWindows.h"
+#include "AreaActionsJobs.h"
 #include "AreaActionsLog.h"
 #include "AreaActionsServerSubsystem.h"
 #include "Blueprint/WidgetBlueprintLibrary.h"
@@ -42,11 +43,42 @@ namespace
 		}
 	}
 
-	FText Number(double Value, bool bFloat)
+	// The game's options slider: a bar filled to the value under a slider that draws nothing itself
+	UWidget* MakeSlide(UWidgetTree* Tree, FName BarName, FName SliderName, TObjectPtr<UProgressBar>& Bar, TObjectPtr<USlider>& Slider)
+	{
+		UOverlay* Slide = Tree->ConstructWidget<UOverlay>();
+		Bar = Tree->ConstructWidget<UProgressBar>(UProgressBar::StaticClass(), BarName);
+		FProgressBarStyle BarStyle;
+		BarStyle.BackgroundImage.TintColor = FSlateColor(AreaActionsUI::Dark);
+		BarStyle.FillImage.TintColor = FSlateColor(FLinearColor::White);
+		Bar->SetWidgetStyle(BarStyle);
+		Bar->SetFillColorAndOpacity(AreaActionsUI::Orange);
+		UOverlaySlot* BarSlot = Slide->AddChildToOverlay(Bar);
+		BarSlot->SetHorizontalAlignment(HAlign_Fill);
+		BarSlot->SetVerticalAlignment(VAlign_Fill);
+		Slider = Tree->ConstructWidget<USlider>(USlider::StaticClass(), SliderName);
+		FSliderStyle SliderStyle;
+		SliderStyle.NormalBarImage.TintColor = FSlateColor(FLinearColor::Transparent);
+		SliderStyle.HoveredBarImage.TintColor = FSlateColor(FLinearColor::Transparent);
+		SliderStyle.DisabledBarImage.TintColor = FSlateColor(FLinearColor::Transparent);
+		SliderStyle.NormalThumbImage.DrawAs = ESlateBrushDrawType::NoDrawType;
+		SliderStyle.HoveredThumbImage.DrawAs = ESlateBrushDrawType::NoDrawType;
+		SliderStyle.DisabledThumbImage.DrawAs = ESlateBrushDrawType::NoDrawType;
+		Slider->SetWidgetStyle(SliderStyle);
+		UOverlaySlot* SliderSlot = Slide->AddChildToOverlay(Slider);
+		SliderSlot->SetHorizontalAlignment(HAlign_Fill);
+		SliderSlot->SetVerticalAlignment(VAlign_Fill);
+		USizeBox* SlideSize = Tree->ConstructWidget<USizeBox>();
+		SlideSize->SetHeightOverride(32.0f);
+		SlideSize->AddChild(Slide);
+		return SlideSize;
+	}
+
+	FText Number(double Value, bool bFloat, int32 Decimals)
 	{
 		FNumberFormattingOptions Options;
 		Options.UseGrouping = false;
-		Options.MaximumFractionalDigits = bFloat ? 2 : 0;
+		Options.MaximumFractionalDigits = bFloat ? Decimals : 0;
 		return FText::AsNumber(bFloat ? Value : FMath::RoundToDouble(Value), &Options);
 	}
 }
@@ -183,39 +215,14 @@ UWidget* UAreaActionsPlaceWindow::MakeCostAndDistance()
 	CostText->SetSize(FSlateChildSize(ESlateSizeRule::Fill));
 	Box->AddChildToVerticalBox(CostRow)->SetPadding(FMargin(0.0f, 0.0f, 0.0f, 10.0f));
 
-	// The container distance: the game's options slider (a bar filled to the value, the value's field beside it)
+	// The container distance: a slider with the value's field beside it
 	UHorizontalBox* DistanceRow = Tree->ConstructWidget<UHorizontalBox>();
 	SetTip(DistanceRow, LOCTEXT("MaxDistanceTip", "How far from you a container may stand, in metres, to give items for the build cost: 50 uses the containers up to 50 m away, 0 uses none."));
 	UHorizontalBoxSlot* DistanceLabel = DistanceRow->AddChildToHorizontalBox(AreaActionsUI::MakeText(Tree, LOCTEXT("MaxDistance", "Max container distance"), 14.0f));
 	DistanceLabel->SetVerticalAlignment(VAlign_Center);
 	DistanceLabel->SetPadding(FMargin(0.0f, 0.0f, 12.0f, 0.0f));
-	UOverlay* Slide = Tree->ConstructWidget<UOverlay>();
-	DistanceBar = Tree->ConstructWidget<UProgressBar>(UProgressBar::StaticClass(), TEXT("MaxDistBar"));
-	FProgressBarStyle BarStyle;
-	BarStyle.BackgroundImage.TintColor = FSlateColor(AreaActionsUI::Dark);
-	BarStyle.FillImage.TintColor = FSlateColor(FLinearColor::White);
-	DistanceBar->SetWidgetStyle(BarStyle);
-	DistanceBar->SetFillColorAndOpacity(AreaActionsUI::Orange);
-	UOverlaySlot* BarSlot = Slide->AddChildToOverlay(DistanceBar);
-	BarSlot->SetHorizontalAlignment(HAlign_Fill);
-	BarSlot->SetVerticalAlignment(VAlign_Fill);
-	DistanceSlider = Tree->ConstructWidget<USlider>(USlider::StaticClass(), TEXT("MaxDistSlider"));
-	FSliderStyle SliderStyle;
-	SliderStyle.NormalBarImage.TintColor = FSlateColor(FLinearColor::Transparent);
-	SliderStyle.HoveredBarImage.TintColor = FSlateColor(FLinearColor::Transparent);
-	SliderStyle.DisabledBarImage.TintColor = FSlateColor(FLinearColor::Transparent);
-	SliderStyle.NormalThumbImage.DrawAs = ESlateBrushDrawType::NoDrawType;
-	SliderStyle.HoveredThumbImage.DrawAs = ESlateBrushDrawType::NoDrawType;
-	SliderStyle.DisabledThumbImage.DrawAs = ESlateBrushDrawType::NoDrawType;
-	DistanceSlider->SetWidgetStyle(SliderStyle);
+	UHorizontalBoxSlot* SlideSlot = DistanceRow->AddChildToHorizontalBox(MakeSlide(Tree, TEXT("MaxDistBar"), TEXT("MaxDistSlider"), DistanceBar, DistanceSlider));
 	DistanceSlider->OnValueChanged.AddDynamic(this, &UAreaActionsPlaceWindow::DistanceSlid);
-	UOverlaySlot* SliderSlot = Slide->AddChildToOverlay(DistanceSlider);
-	SliderSlot->SetHorizontalAlignment(HAlign_Fill);
-	SliderSlot->SetVerticalAlignment(VAlign_Fill);
-	USizeBox* SlideSize = Tree->ConstructWidget<USizeBox>();
-	SlideSize->SetHeightOverride(32.0f);
-	SlideSize->AddChild(Slide);
-	UHorizontalBoxSlot* SlideSlot = DistanceRow->AddChildToHorizontalBox(SlideSize);
 	SlideSlot->SetSize(FSlateChildSize(ESlateSizeRule::Fill));
 	SlideSlot->SetVerticalAlignment(VAlign_Center);
 	USizeBox* FieldSize = Tree->ConstructWidget<USizeBox>();
@@ -284,7 +291,7 @@ void UAreaActionsPlaceWindow::SetNumber(FName Name, double Value)
 	Field->Shown = Value;
 	if (UEditableText* Text = InnerText(Field->Box))
 	{
-		Text->SetText(Number(Value, Field->bFloat));
+		Text->SetText(Number(Value, Field->bFloat, Field->Decimals));
 		// The game's input box draws its own text block (InputText), which follows the edit box only as the player types
 		Text->OnTextChanged.Broadcast(Text->GetText());
 	}
@@ -315,7 +322,7 @@ void UAreaActionsPlaceWindow::FieldCommitted(FText Text, uint8 CommitMethod)
 		Normalize(Name);
 	}
 	// The distance field moves the slider and is kept in the settings actor
-	if (AActor* Settings = FindSettings(GetOwningPlayer()))
+	if (AActor* Settings = DistanceSlider ? FindSettings(GetOwningPlayer()) : nullptr)
 	{
 		const double Metres = GetNumber(TEXT("MaxDistNumberBox"));
 		if (FDoubleProperty* Now = FindFProperty<FDoubleProperty>(Settings->GetClass(), TEXT("ContainerDistance")))
@@ -324,11 +331,8 @@ void UAreaActionsPlaceWindow::FieldCommitted(FText Text, uint8 CommitMethod)
 		}
 		const FDoubleProperty* Max = FindFProperty<FDoubleProperty>(Settings->GetClass(), TEXT("MaxContainerDistance"));
 		const double Top = Max ? FMath::Max(1.0, Max->GetPropertyValue_InContainer(Settings)) : 1.0;
-		if (DistanceSlider)
-		{
-			DistanceSlider->SetValue(static_cast<float>(Metres * 100.0 / Top));
-			DistanceBar->SetPercent(static_cast<float>(Metres * 100.0 / Top));
-		}
+		DistanceSlider->SetValue(static_cast<float>(Metres * 100.0 / Top));
+		DistanceBar->SetPercent(static_cast<float>(Metres * 100.0 / Top));
 	}
 	FieldChanged();
 }
@@ -389,6 +393,85 @@ void UAreaActionsPlaceWindow::HideForPick()
 		UWidgetBlueprintLibrary::SetInputMode_GameOnly(Player, false);
 		Player->SetShowMouseCursor(false);
 	}
+}
+
+// ---- SetClock ----
+
+FText UAreaActionsClockWindow::GetWindowTitle() const
+{
+	return LOCTEXT("ClockWindowTitle", "Set clock speed");
+}
+
+UWidget* UAreaActionsClockWindow::BuildContent()
+{
+	FAreaActionsModTime ModTime;
+	UWidgetTree* Tree = WidgetTree;
+	UVerticalBox* Root = Tree->ConstructWidget<UVerticalBox>(UVerticalBox::StaticClass(), TEXT("ClockRoot"));
+	Root->AddChildToVerticalBox(AreaActionsUI::MakeHeading(Tree, LOCTEXT("ClockHeading", "Clock speed of every machine, extractor and generator in the area")));
+	UHorizontalBox* Row = Tree->ConstructWidget<UHorizontalBox>();
+	UHorizontalBoxSlot* SlideSlot = Row->AddChildToHorizontalBox(MakeSlide(Tree, TEXT("ClockBar"), TEXT("ClockSlider"), ClockBar, ClockSlider));
+	SlideSlot->SetSize(FSlateChildSize(ESlateSizeRule::Fill));
+	SlideSlot->SetVerticalAlignment(VAlign_Center);
+	ClockSlider->OnValueChanged.AddDynamic(this, &UAreaActionsClockWindow::ClockSlid);
+	FField Percent;
+	Percent.Default = 100.0;
+	Percent.Min = AreaActionsJobs::MinClock;
+	Percent.Max = AreaActionsJobs::MaxClock;
+	// As exact as the game's own field
+	Percent.Decimals = 4;
+	USizeBox* FieldSize = Tree->ConstructWidget<USizeBox>();
+	FieldSize->SetWidthOverride(170.0f);
+	FieldSize->AddChild(MakeField(TEXT("ClockPercent"), FText::GetEmpty(), FLinearColor::White, Percent, LOCTEXT("ClockTip", "1 to 250: 50 runs every building at half speed for less power, 100 is the normal speed.")));
+	Row->AddChildToHorizontalBox(FieldSize)->SetPadding(FMargin(8.0f, 0.0f, 0.0f, 0.0f));
+	UHorizontalBoxSlot* Unit = Row->AddChildToHorizontalBox(AreaActionsUI::MakeText(Tree, INVTEXT("%"), 14.0f));
+	Unit->SetVerticalAlignment(VAlign_Center);
+	Unit->SetPadding(FMargin(6.0f, 0.0f, 0.0f, 0.0f));
+	Root->AddChildToVerticalBox(Row)->SetPadding(FMargin(0.0f, 0.0f, 0.0f, 12.0f));
+	ShardText = AreaActionsUI::MakeText(Tree, FText::GetEmpty(), 14.0f, TEXT("Default"), FLinearColor::White, TEXT("ShardText"));
+	Root->AddChildToVerticalBox(ShardText)->SetPadding(FMargin(4.0f, 0.0f, 4.0f, 20.0f));
+	Root->AddChildToVerticalBox(AreaActionsUI::MakeButton(Tree, TEXT("OkButton"), LOCTEXT("ClockOk", "Set clock speed"), this, GET_FUNCTION_NAME_CHECKED(UAreaActionsClockWindow, OkPressed), true));
+	SetNumber(TEXT("ClockPercent"), Percent.Default);
+	FieldChanged();
+	return Root;
+}
+
+static float AlongClock(double Percent)
+{
+	return static_cast<float>((Percent - AreaActionsJobs::MinClock) / (AreaActionsJobs::MaxClock - AreaActionsJobs::MinClock));
+}
+
+void UAreaActionsClockWindow::ClockSlid(float Value)
+{
+	// The slider also calls this when FieldChanged moves it: the player's 33.3333 must not become 33
+	if (FMath::IsNearlyEqual(Value, AlongClock(GetNumber(TEXT("ClockPercent"))), 1.0e-6f))
+	{
+		return;
+	}
+	SetNumber(TEXT("ClockPercent"), FMath::RoundToDouble(FMath::Lerp<double>(AreaActionsJobs::MinClock, AreaActionsJobs::MaxClock, Value)));
+}
+
+// Also after the slider: the field's text changes with it
+void UAreaActionsClockWindow::FieldChanged()
+{
+	const double Percent = GetNumber(TEXT("ClockPercent"));
+	const float Along = AlongClock(Percent);
+	ClockSlider->SetValue(Along);
+	ClockBar->SetPercent(Along);
+	const int32 Shards = Percent > 100.0 ? FMath::CeilToInt32((Percent - 100.0) / 50.0) : 0;
+	ShardText->SetText(Shards > 0
+		? FText::Format(LOCTEXT("ClockShards", "Each building needs {0} {0}|plural(one=Power Shard,other=Power Shards). The ones already in it count, the others come from your inventory."), Shards)
+		: LOCTEXT("ClockNoShards", "No Power Shards are needed. The ones in the buildings come back to your inventory."));
+}
+
+void UAreaActionsClockWindow::OkPressed()
+{
+	if (bHasResult)
+	{
+		return;
+	}
+	bHasResult = true;
+	OkClicked.Broadcast(GetNumber(TEXT("ClockPercent")));
+	CloseWindow();
 }
 
 // ---- Copy ----

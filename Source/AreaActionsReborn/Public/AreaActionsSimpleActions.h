@@ -32,6 +32,31 @@ private:
 	TSubclassOf<UFGRecipe> Recipe;
 };
 
+// The clock speed's window, then the request; with too few power shards a question ("As far as they go" or Cancel) and, on the first answer,
+// the request again. The result names the buildings changed per class, those that had the speed and the shards moved
+UCLASS()
+class AREAACTIONSREBORN_API UAreaActionSetClock : public UAreaAction
+{
+	GENERATED_BODY()
+
+public:
+	virtual void Start() override;
+	virtual void OnResult(const FAreaActionsResult& Result) override;
+
+	UFUNCTION()
+	void Selected(double InPercent);
+	UFUNCTION()
+	void Canceled();
+	UFUNCTION()
+	void AsFarAsShardsGo();
+	UFUNCTION()
+	void Cancel();
+
+private:
+	void Send(bool bAsFarAsShardsGo);
+	double Percent = 100.0;
+};
+
 // "Delete items" or "Move to crate", then the request; closing the window cancels
 UCLASS()
 class AREAACTIONSREBORN_API UAreaActionClearInventories : public UAreaAction

@@ -114,6 +114,7 @@
 #include "Buildables/FGBuildable.h"
 #include "Components/ListView.h"
 #include "Framework/Application/SlateApplication.h"
+#include "Components/Slider.h"
 #include "Components/TextBlock.h"
 #include "Engine/GameViewportClient.h"
 #include "Widgets/SViewport.h"
@@ -125,6 +126,7 @@
 #include "InputKeyEventArgs.h"
 #include "Interfaces/IPluginManager.h"
 #include "Resources/FGItemDescriptor.h"
+#include "Resources/FGPowerShardDescriptor.h"
 #include "AreaActionsLog.h"
 #include "AreaActionsRCO.h"
 #include "AreaActionsServerSubsystem.h"
@@ -1031,7 +1033,7 @@ namespace
 			const FString Title = Popup->GetTitle().ToString();
 			Self.Check(!Version.IsEmpty() && Title.Contains(Version), FString::Printf(TEXT("title '%s' has the version '%s'"), *Title, *Version));
 			const int32 Actions = NamedButtons(Popup, TEXT("Action_")).Num();
-			Self.Check(Actions == 8, FString::Printf(TEXT("action list items: %d (want 8)"), Actions));
+			Self.Check(Actions == 9, FString::Printf(TEXT("action list items: %d (want 9)"), Actions));
 			// AA-131 (6): no modes for the area's top and bottom, its walls are dragged; the help says so
 			const UEnum* Enum = LoadObject<UEnum>(nullptr, StateEnum);
 			int32 Wanted = 0;
@@ -1697,6 +1699,10 @@ namespace
 		if (Old == TEXT("Widget_Fill"))
 		{
 			return Window->IsA<UAreaActionsFillWindow>();
+		}
+		if (Old == TEXT("Widget_SetClock"))
+		{
+			return Window->IsA<UAreaActionsClockWindow>();
 		}
 		return Window->GetClass()->GetName().StartsWith(Name);
 	}
@@ -2420,6 +2426,12 @@ namespace
 	}
 
 	// Requests sent straight through the RCO, as a modified client could send them
+	float FactoryPotential(const FScene& S)
+	{
+		const AFGBuildableManufacturer* First = Machine(S, 0);
+		return First ? First->GetPendingPotential() : -1.0f;
+	}
+
 	void AddRejectBadRequests(FRun& R)
 	{
 		FSceneRef S = MakeShared<FScene>();
@@ -2575,13 +2587,36 @@ namespace
 			}
 			return EStep::Next;
 		});
+		R.Steps.Add([S](FRun& Self)
+		{
+			UAreaActionsRCO* Rco = UAreaActionsRCO::Of(Self.GetPlayer());
+			Self.Step(TEXT("requests 114 (a clock speed of 0%), 115 (251%), 116 (NaN)"));
+			Rco->ServerSetClock(114, S->Area, 0.0f, false);
+			Rco->ServerSetClock(115, S->Area, 251.0f, true);
+			Rco->ServerSetClock(116, S->Area, NAN, false);
+			return EStep::Next;
+		});
+		R.Steps.Add([S](FRun& Self)
+		{
+			if (S->Results.Num() < 16)
+			{
+				return EStep::Wait;
+			}
+			for (int32 Id = 114; Id <= 116; ++Id)
+			{
+				const FAreaActionsResult* Result = S->Results.Find(Id);
+				Self.Check(Result && Result->Code == EAreaActionsResultCode::Rejected, FString::Printf(TEXT("request %d: code %d (Rejected)"), Id, Result ? static_cast<int32>(Result->Code) : -1));
+			}
+			return EStep::Next;
+		});
 		AddChecks(R, [S](FRun& Self)
 		{
 			if (!Self.bClient)
 			{
 				// The reject lines are in the server's log
 				const int32 Rejects = UAreaActionsRCO::RejectCount - S->RejectsBefore;
-				Self.Check(Rejects == 12, FString::Printf(TEXT("reject lines: %d of 12"), Rejects));
+				Self.Check(Rejects == 15, FString::Printf(TEXT("reject lines: %d of 15"), Rejects));
+				Self.Check(FactoryPotential(*S) == 1.0f, FString::Printf(TEXT("the Constructor's clock speed: %.4f (want 1)"), FactoryPotential(*S)));
 				int32 Far = 0;
 				for (TActorIterator<AFGBuildable> It(Self.GetWorld()); It; ++It)
 				{
@@ -9729,6 +9764,896 @@ namespace
 		AddHostGoesOn(R);
 	}
 
+	// --- SetClock (AA-146) ---
+
+	AFGBuildableFactory* FactoryAt(const FScene& S, int32 Index)
+	{
+		return S.Inside.IsValidIndex(Index) ? Cast<AFGBuildableFactory>(S.Inside[Index].Get()) : nullptr;
+	}
+
+	int32 ShardsIn(const AFGBuildable* Building)
+	{
+		const AFGBuildableFactory* Factory = Cast<AFGBuildableFactory>(Building);
+		const UFGInventoryComponent* Inventory = Factory ? Factory->GetPotentialInventory() : nullptr;
+		return Inventory ? Inventory->GetNumItems(Item(Asset::PowerShard)) : 0;
+	}
+
+	// In the scene's buildings, every character and every crate
+	int32 AllShards(const FRun& R, const FScene& S)
+	{
+		int32 Sum = ItemsEverywhere(R).FindRef(Item(Asset::PowerShard));
+		for (const TArray<TWeakObjectPtr<AFGBuildable>>* List : { &S.Inside, &S.Controls })
+		{
+			for (const TWeakObjectPtr<AFGBuildable>& Each : *List)
+			{
+				Sum += ShardsIn(Each.Get());
+			}
+		}
+		return Sum;
+	}
+
+	void SetOwnShards(const FRun& R, int32 Count)
+	{
+		UFGInventoryComponent* Own = PlayerInventory(R);
+		const TSubclassOf<UFGItemDescriptor> Shard = Item(Asset::PowerShard);
+		Own->Remove(Shard, Own->GetNumItems(Shard));
+		const int32 Stack = FMath::Max(1, UFGItemDescriptor::GetStackSize(Shard));
+		for (int32 Left = Count; Left > 0; Left -= Stack)
+		{
+			Own->AddStack(FInventoryStack(FMath::Min(Left, Stack), Shard), true);
+		}
+	}
+
+	// Every empty slot of the player's inventory gets an iron plate
+	void FillOwnSlots(const FRun& R)
+	{
+		UFGInventoryComponent* Own = PlayerInventory(R);
+		for (int32 Slot = 0; Slot < Own->GetSizeLinear(); ++Slot)
+		{
+			if (!Own->IsSomethingOnIndex(Slot))
+			{
+				Own->AddStackToIndex(Slot, FInventoryStack(1, Item(Asset::IronPlateItem)), true);
+			}
+		}
+	}
+
+	void UnlockClock(const FRun& R)
+	{
+		if (AFGUnlockSubsystem* Unlocks = R.bClient ? nullptr : AFGUnlockSubsystem::Get(R.GetWorld()))
+		{
+			Unlocks->UnlockBuildOverclock();
+			Unlocks->UnlockBuildProductionBoost();
+		}
+	}
+
+	// As a player's settings: shards by hand, then the speed
+	void SetByHand(const FRun& R, AFGBuildable* Building, int32 Shards, float Speed)
+	{
+		AFGBuildableFactory* Factory = Cast<AFGBuildableFactory>(Building);
+		if (!Factory || R.bClient)
+		{
+			return;
+		}
+		for (int32 Slot = 0; Slot < Shards; ++Slot)
+		{
+			Factory->GetPotentialInventory()->AddStackToIndex(Slot, FInventoryStack(1, Item(Asset::PowerShard)), false);
+		}
+		Factory->SetPendingPotential(Speed);
+	}
+
+	void AddSloop(const FRun& R, AFGBuildable* Building)
+	{
+		AFGBuildableFactory* Factory = Cast<AFGBuildableFactory>(Building);
+		UFGInventoryComponent* Inventory = Factory && !R.bClient ? Factory->GetPotentialInventory() : nullptr;
+		const TSubclassOf<UFGItemDescriptor> Sloop(GameClass(TEXT("Desc_WAT1")));
+		for (int32 Slot = 0; Inventory && Slot < Inventory->GetSizeLinear(); ++Slot)
+		{
+			if (Inventory->IsItemAllowed(Sloop, Slot))
+			{
+				Inventory->AddStackToIndex(Slot, FInventoryStack(1, Sloop), true);
+			}
+		}
+		if (Inventory)
+		{
+			Factory->SetPendingProductionBoost(Factory->GetCurrentMaxProductionBoost());
+		}
+	}
+
+	void CheckSloop(FRun& R, const AFGBuildableFactory* Factory, const TCHAR* When)
+	{
+		const int32 Sloops = Factory ? Factory->GetPotentialInventory()->GetNumItems(TSubclassOf<UFGItemDescriptor>(GameClass(TEXT("Desc_WAT1")))) : 0;
+		R.Check(Factory && Sloops == 1 && FMath::IsNearlyEqual(Factory->GetPendingProductionBoost(), 2.0f), FString::Printf(TEXT("%s: somersloops %d (want 1), output multiplier %.2f (want 2)"), When,
+			Sloops, Factory ? Factory->GetPendingProductionBoost() : -1.0f));
+	}
+
+	// The speed the building is set to, and its shards (the client's game does not know a closed building's slots: Shards -1)
+	void CheckClock(FRun& R, const AFGBuildable* Building, float Speed, int32 Shards, const FString& What)
+	{
+		const AFGBuildableFactory* Factory = Cast<AFGBuildableFactory>(Building);
+		const float Set = Factory ? Factory->GetPendingPotential() : -1.0f;
+		const int32 Has = ShardsIn(Building);
+		R.Check(Factory && FMath::IsNearlyEqual(Set, Speed, 5.0e-7f) && (Shards < 0 || Has == Shards), FString::Printf(TEXT("%s: %.6f (want %.6f), shards %d (want %d)"), *What, Set, Speed, Has, Shards));
+	}
+
+	void AddClockWindow(FRun& R, double Percent)
+	{
+		AddOpenAction(R, TEXT("SetClock"));
+		AddOnWindow(R, TEXT("Widget_SetClock"), [Percent](FRun& Self, UUserWidget* Window)
+		{
+			SetBox(Window, TEXT("ClockPercent"), Percent);
+			const double Shown = CastChecked<UAreaActionsPlaceWindow>(Window)->GetNumber(TEXT("ClockPercent"));
+			Self.Check(FMath::IsNearlyEqual(Shown, Percent, 1.0e-6), FString::Printf(TEXT("the field says %.4f%% (want %.4f)"), Shown, Percent));
+			Self.Check(PressButton(Window, TEXT("OkButton")), TEXT("button OkButton pressed"));
+		});
+	}
+
+	void AddNoPowerNeeded(FRun& R, bool bOn)
+	{
+		AddHost(R, [bOn](FRun& Self)
+		{
+			Self.GetWorld()->GetGameState<AFGGameState>()->SetCheatNoPower(bOn);
+			return EStep::Next;
+		});
+	}
+
+	// (1), (2), (6), (8): 50% for all kinds of buildings, next to one set as the game's slider sets it
+	void AddSetClock(FRun& R)
+	{
+		FSceneRef S = MakeShared<FScene>();
+		TSharedRef<TWeakObjectPtr<AFGBuildableFactory>> Reference = MakeShared<TWeakObjectPtr<AFGBuildableFactory>>();
+		static constexpr int32 Changed = 6;
+		AddNoPowerNeeded(R, true);
+		AddScene(R, S, 8000.0, [Reference](FRun& Self, FScene& Scene)
+		{
+			UnlockClock(Self);
+			auto At = [&Scene](int32 Index) { return Scene.Center + FVector(-5250.0 + (Index % 4) * 3500.0, -5250.0 + (Index / 4) * 3500.0, 0.0); };
+			Scene.Inside.Add(SpawnMachine(Self, Asset::Constructor, At(0), Asset::IronPlate, 100, 0));
+			Scene.Inside.Add(SpawnMachine(Self, Asset::Constructor, At(1), Asset::IronPlate, 0, 0));
+			Scene.Inside.Add(SpawnMachine(Self, Asset::Constructor, At(2), Asset::IronPlate, 0, 0));
+			AddSloop(Self, Scene.Inside[2].Get());
+			int32 Index = 3;
+			for (const TCHAR* Name : { TEXT("Build_GeneratorCoal"), TEXT("Build_MinerMk1"), TEXT("Build_OilPump"), TEXT("Build_ConstructorMk1"), TEXT("Build_DroneStation"), TEXT("Build_AlienPowerBuilding"),
+				TEXT("Build_FrackingExtractor"), TEXT("Build_StorageContainerMk1") })
+			{
+				const UClass* Class = GameClass(Name);
+				Scene.Inside.Add(Class ? SpawnBuildable(Self, *Class->GetPathName(), At(Index++)) : nullptr);
+			}
+			SetByHand(Self, Scene.Inside[Changed].Get(), 0, 0.5f);
+			AddControlMachines(Self, Scene, Asset::IronPlate, 4, 2);
+			*Reference = SpawnMachine(Self, Asset::Constructor, Scene.Center + FVector(0.0, Scene.HalfSize + 3000.0, 0.0), Asset::IronPlate, 100, 0);
+			SetOwnShards(Self, 5);
+		});
+		// The slider and the field follow each other, and the slider keeps a typed fraction
+		AddOpenAction(R, TEXT("SetClock"));
+		AddOnWindow(R, TEXT("Widget_SetClock"), [](FRun& Self, UUserWidget* Window)
+		{
+			USlider* Slider = Cast<USlider>(Window->GetWidgetFromName(TEXT("ClockSlider")));
+			const UAreaActionsPlaceWindow* Clock = CastChecked<UAreaActionsPlaceWindow>(Window);
+			const double First = Clock->GetNumber(TEXT("ClockPercent"));
+			SetBox(Window, TEXT("ClockPercent"), 33.3333);
+			const double Typed = Clock->GetNumber(TEXT("ClockPercent"));
+			const float Along = Slider ? Slider->GetValue() : -1.0f;
+			Self.Check(Slider && First == 100.0 && FMath::IsNearlyEqual(Typed, 33.3333, 1.0e-6) && FMath::IsNearlyEqual(Along, 32.3333f / 249.0f, 1.0e-4f),
+				FString::Printf(TEXT("the field starts at %.4f%% (want 100); 33.3333 typed stays %.4f, the slider goes to %.4f"), First, Typed, Along));
+			if (Slider)
+			{
+				Slider->SetValue(1.0f);
+				const double Most = Clock->GetNumber(TEXT("ClockPercent"));
+				Slider->SetValue(0.0f);
+				const double Least = Clock->GetNumber(TEXT("ClockPercent"));
+				Self.Check(Most == 250.0 && Least == 1.0, FString::Printf(TEXT("the slider's ends: %.4f%% and %.4f%% (want 1 and 250)"), Least, Most));
+			}
+			SetBox(Window, TEXT("ClockPercent"), 50.0);
+			Self.Check(PressButton(Window, TEXT("OkButton")), TEXT("button OkButton pressed"));
+		});
+		AddResultWindow(R, S);
+		AddCheckMessage(R, S, FString::Printf(TEXT("Set %d buildings to 50%%"), Changed));
+		AddCheckMessage(R, S, TEXT("1 building already had it"));
+		AddCheckMessage(R, S, TEXT("taken from your inventory: 0, given back: 0"));
+		R.Steps.Add([S, Reference](FRun& Self)
+		{
+			SetByHand(Self, Reference->Get(), 0, 0.5f);
+			for (int32 Index = 0; Index <= Changed; ++Index)
+			{
+				CheckClock(Self, S->Inside[Index].Get(), 0.5f, 0, GetNameSafe(S->Inside[Index]->GetClass()));
+			}
+			for (int32 Index = Changed + 1; Index < Changed + 4; ++Index)
+			{
+				CheckClock(Self, S->Inside[Index].Get(), 1.0f, 0, FString(TEXT("no slider in the game, untouched: ")) + GetNameSafe(S->Inside[Index]->GetClass()));
+			}
+			CheckSloop(Self, FactoryAt(*S, 2), TEXT("Constructor with a somersloop"));
+			for (const TWeakObjectPtr<AFGBuildable>& Control : S->Controls)
+			{
+				CheckClock(Self, Control.Get(), 1.0f, 0, TEXT("outside the area"));
+			}
+			CheckControlMachines(Self, *S, Asset::IronPlate, 6);
+			Self.Check(PlayerInventory(Self)->GetNumItems(Item(Asset::PowerShard)) == 5 && NewCrates(Self, *S).IsEmpty(), TEXT("the player keeps 5 shards, no crate"));
+			return EStep::Next;
+		});
+		// The new speed begins with the next cycle, in both
+		R.Steps.Add([S, Reference](FRun& Self)
+		{
+			const AFGBuildableFactory* Set = FactoryAt(*S, 0);
+			const AFGBuildableFactory* Hand = Reference->Get();
+			if (Set->GetCurrentPotential() != 0.5f || Hand->GetCurrentPotential() != 0.5f)
+			{
+				return EStep::Wait;
+			}
+			Self.Check(Set->GetProductionCycleTime() == Hand->GetProductionCycleTime() && Set->GetProducingPowerConsumption() == Hand->GetProducingPowerConsumption() && Set->GetProductionCycleTime() > 0.0f
+				&& Set->GetProducingPowerConsumption() > 0.0f,
+				FString::Printf(TEXT("running, set by the action and by hand: cycle %.3f and %.3f s, power %.4f and %.4f MW"), Set->GetProductionCycleTime(), Hand->GetProductionCycleTime(),
+					Set->GetProducingPowerConsumption(), Hand->GetProducingPowerConsumption()));
+			return EStep::Next;
+		});
+		AddClockWindow(R, 50.0);
+		AddResultWindow(R, S);
+		AddCheckMessage(R, S, TEXT("already run at 50%"));
+		// The field's last decimal counts
+		for (const double Percent : { 33.33, 33.3333 })
+		{
+			AddClockWindow(R, Percent);
+			AddResultWindow(R, S);
+			AddCheckMessage(R, S, FString::Printf(TEXT("Set %d buildings to"), Changed + 1));
+			R.Steps.Add([S, Percent](FRun& Self)
+			{
+				CheckClock(Self, S->Inside[0].Get(), static_cast<float>(Percent / 100.0), 0, TEXT("a fraction of a percent"));
+				return EStep::Next;
+			});
+		}
+		AddNoPowerNeeded(R, false);
+	}
+
+	// (1): the buildings the action takes are the ones whose own window in the game has the clock speed panel
+	void AddSetClockWindows(FRun& R)
+	{
+		TSharedRef<TWeakObjectPtr<AFGBuildable>> Built = MakeShared<TWeakObjectPtr<AFGBuildable>>();
+		AddPlace(R);
+		R.Steps.Add([](FRun& Self)
+		{
+			UnlockClock(Self);
+			return EStep::Next;
+		});
+		for (const TCHAR* Name : { TEXT("Build_ConstructorMk1"), TEXT("Build_MinerMk1"), TEXT("Build_WaterPump"), TEXT("Build_OilPump"), TEXT("Build_FrackingSmasher"), TEXT("Build_FrackingExtractor"), TEXT("Build_GeneratorCoal"),
+			TEXT("Build_GeneratorBiomass_Automated"), TEXT("Build_GeneratorIntegratedBiomass"), TEXT("Build_GeneratorNuclear"), TEXT("Build_DroneStation"), TEXT("Build_AlienPowerBuilding") })
+		{
+			R.Steps.Add([Built, Name](FRun& Self)
+			{
+				const UClass* Class = GameClass(Name);
+				const APawn* Pawn = Self.GetPlayer()->GetPawn();
+				*Built = Class ? SpawnBuildable(Self, *Class->GetPathName(), Pawn->GetActorLocation() + Pawn->GetActorForwardVector() * 6000.0) : nullptr;
+				// Without a recipe a machine's window opens on the recipes
+				if (AFGBuildableManufacturer* Maker = Cast<AFGBuildableManufacturer>(Built->Get()))
+				{
+					Maker->SetRecipe(Recipe(Asset::IronPlate));
+				}
+				const FSoftClassProperty* Soft = Built->IsValid() ? FindFProperty<FSoftClassProperty>(Built->Get()->GetClass(), TEXT("mInteractWidgetSoftClass")) : nullptr;
+				const TSubclassOf<UFGInteractWidget> Window = Soft ? Cast<UClass>(Soft->GetPropertyValue_InContainer(Built->Get()).LoadSynchronous()) : nullptr;
+				if (Self.Check(Window != nullptr, FString::Printf(TEXT("%s: window %s"), Name, *GetNameSafe(Window))))
+				{
+					Cast<AFGHUD>(Self.GetPlayer()->GetHUD())->OpenInteractUI(Window, Built->Get());
+				}
+				return EStep::Next;
+			});
+			R.Steps.Add(WaitFrames(40));
+			R.Steps.Add([Built, Name](FRun& Self)
+			{
+				bool bPanel = false;
+				for (TObjectIterator<UUserWidget> It; It; ++It)
+				{
+					if (It->IsTemplate() || It->GetWorld() != Self.GetWorld() || It->GetClass()->GetName() != TEXT("Widget_Overclock_C"))
+					{
+						continue;
+					}
+					// Drawn: it and all around it visible, with a size on the screen
+					const TSharedPtr<SWidget> Slate = It->GetCachedWidget();
+					bool bDrawn = Slate.IsValid() && It->GetCachedGeometry().GetAbsoluteSize().X > 1.0;
+					for (TSharedPtr<SWidget> Up = Slate; bDrawn && Up.IsValid(); Up = Up->GetParentWidget())
+					{
+						bDrawn = Up->GetVisibility().IsVisible();
+					}
+					bPanel |= bDrawn;
+				}
+				const bool bTaken = AreaActionsJobs::MakeSetClock(50.0f, false)->Matches(Built->Get());
+				Self.Check(bPanel == bTaken, FString::Printf(TEXT("%s: clock speed panel in the game's window %d, the action takes it %d"), Name, bPanel, bTaken));
+				Cast<AFGHUD>(Self.GetPlayer()->GetHUD())->GetGameUI()->PopAllWidgets();
+				return EStep::Next;
+			});
+			R.Steps.Add(WaitFrames(10));
+			R.Steps.Add([Built](FRun& Self)
+			{
+				if (Built->IsValid())
+				{
+					Built->Get()->Destroy();
+				}
+				return EStep::Next;
+			});
+			R.Steps.Add(WaitFrames(5));
+		}
+	}
+
+	// (3), (5), (6), (8), (10): to 200% with the player's shards, then to 50% with a full inventory. The host's checks are the whole
+	// account; the client's game checks its own inventory and the speed its player sees in a building's window
+	void AddSetClockShards(FRun& R)
+	{
+		FSceneRef S = MakeShared<FScene>();
+		TSharedRef<int32> Before = MakeShared<int32>(0);
+		TSharedRef<int32> Others = MakeShared<int32>(0);
+		// Shards in each at the start; the last one has a somersloop too
+		static constexpr int32 Start[] = { 0, 1, 3, 0 };
+		static constexpr float StartSpeed[] = { 1.0f, 1.5f, 2.5f, 1.0f };
+		AddScene(R, S, 4000.0, [](FRun& Self, FScene& Scene)
+		{
+			UnlockClock(Self);
+			for (int32 Index = 0; Index < 4; ++Index)
+			{
+				Scene.Inside.Add(SpawnMachine(Self, Asset::Constructor, Scene.Slot(Index), Asset::IronPlate, 0, 0));
+				SetByHand(Self, Scene.Inside.Last().Get(), Start[Index], StartSpeed[Index]);
+			}
+			AddSloop(Self, Scene.Inside[3].Get());
+			AddControlMachines(Self, Scene, Asset::IronPlate, 4, 2);
+			SetByHand(Self, Scene.Controls[0].Get(), 1, 1.25f);
+			if (!Self.bClient)
+			{
+				SetOwnShards(Self, 10);
+			}
+		});
+		AddHost(R, [S, Before, Others](FRun& Self)
+		{
+			*Before = AllShards(Self, *S);
+			*Others = OtherItems(Self);
+			Self.Check(*Before == 15, FString::Printf(TEXT("shards in the buildings and with the player: %d (want 15)"), *Before));
+			return EStep::Next;
+		});
+		// The client's player sees a building's speed in its window: the game sends it while that is open
+		const auto SeeInWindow = [&R, S](float Speed)
+		{
+			if (!R.bMp)
+			{
+				return;
+			}
+			R.Steps.Add([S](FRun& Self)
+			{
+				AFGBuildable* Building = S->Inside[1].Get();
+				const FSoftClassProperty* Soft = FindFProperty<FSoftClassProperty>(Building->GetClass(), TEXT("mInteractWidgetSoftClass"));
+				Cast<AFGHUD>(Self.GetPlayer()->GetHUD())->OpenInteractUI(Cast<UClass>(Soft->GetPropertyValue_InContainer(Building).LoadSynchronous()), Building);
+				return EStep::Next;
+			});
+			R.Steps.Add(WaitFrames(30));
+			R.Steps.Add(Eventually([S, Speed](FRun& Self)
+			{
+				CheckClock(Self, S->Inside[1].Get(), Speed, -1, TEXT("in the building's window here"));
+				return EStep::Next;
+			}));
+			R.Steps.Add([](FRun& Self)
+			{
+				Cast<AFGHUD>(Self.GetPlayer()->GetHUD())->GetGameUI()->PopAllWidgets();
+				return EStep::Next;
+			});
+			R.Steps.Add(WaitFrames(10));
+		};
+		// 2 + 1 + 2 in, 1 out
+		AddClockWindow(R, 200.0);
+		AddResultWindow(R, S);
+		AddCheckMessage(R, S, TEXT("Set 4 buildings to 200%"));
+		AddCheckMessage(R, S, TEXT("taken from your inventory: 5, given back: 1"));
+		AddChecks(R, [S, Before](FRun& Self)
+		{
+			const int32 Own = PlayerInventory(Self) ? PlayerInventory(Self)->GetNumItems(Item(Asset::PowerShard)) : -1;
+			Self.Check(Own == 6, FString::Printf(TEXT("the player's shards: %d (want 6)"), Own));
+			if (!Self.bClient)
+			{
+				for (int32 Index = 0; Index < 4; ++Index)
+				{
+					CheckClock(Self, S->Inside[Index].Get(), 2.0f, 2, FString::Printf(TEXT("Constructor %d"), Index));
+				}
+				CheckSloop(Self, FactoryAt(*S, 3), TEXT("at 200%"));
+				CheckClock(Self, S->Controls[0].Get(), 1.25f, 1, TEXT("outside the area"));
+				Self.Check(AllShards(Self, *S) == *Before, FString::Printf(TEXT("shards in all: %d, before %d"), AllShards(Self, *S), *Before));
+			}
+			return EStep::Next;
+		});
+		SeeInWindow(2.0f);
+		// The same done by the game itself takes as many
+		AddHost(R, [S](FRun& Self)
+		{
+			AFGBuildableFactory* Control = Cast<AFGBuildableFactory>(S->Controls[1].Get());
+			const int32 Own = PlayerInventory(Self)->GetNumItems(Item(Asset::PowerShard));
+			TMap<EPowerShardType, TPair<TSubclassOf<UFGPowerShardDescriptor>, float>> Want;
+			Want.Add(EPowerShardType::PST_Overclock, { TSubclassOf<UFGPowerShardDescriptor>(Item(Asset::PowerShard).Get()), 2.0f });
+			TMap<EPowerShardType, float> Reached;
+			Control->TryFillPotentialInventory(GetCharacter(Self), Want, Reached, false);
+			Self.Check(ShardsIn(Control) == 2 && PlayerInventory(Self)->GetNumItems(Item(Asset::PowerShard)) == Own - 2, FString::Printf(TEXT("the game's own filling for 200%% puts in %d shards, as the action"), ShardsIn(Control)));
+			// No shard left that returning ones could join, no free slot
+			SetOwnShards(Self, 0);
+			FillOwnSlots(Self);
+			return EStep::Next;
+		});
+		AddHost(R, [S, Before](FRun& Self)
+		{
+			*Before = AllShards(Self, *S);
+			SnapshotCrates(Self, *S);
+			return EStep::Next;
+		});
+		AddClockWindow(R, 50.0);
+		AddResultWindow(R, S);
+		AddCheckMessage(R, S, TEXT("Set 4 buildings to 50%"));
+		AddCheckMessage(R, S, TEXT("taken from your inventory: 0, given back: 8"));
+		AddHost(R, [S, Before, Others](FRun& Self)
+		{
+			for (int32 Index = 0; Index < 4; ++Index)
+			{
+				CheckClock(Self, S->Inside[Index].Get(), 0.5f, 0, FString::Printf(TEXT("Constructor %d"), Index));
+			}
+			CheckSloop(Self, FactoryAt(*S, 3), TEXT("at 50%"));
+			const TArray<AFGCrate*> Crates = NewCrates(Self, *S);
+			const FCratesSeen Seen = SeeCrates(Crates, Self.ActingPlace());
+			Self.Check(Crates.Num() == 1 && Seen.All == 8 && Seen.Items.FindRef(Item(Asset::PowerShard)) == 8 && Seen.Far < 1500.0,
+				FString::Printf(TEXT("inventory full: %d crate(s) with %d items (want 1 with 8 shards), %.0f cm from the player"), Crates.Num(), Seen.All, Seen.Far));
+			Self.Check(AllShards(Self, *S) == *Before, FString::Printf(TEXT("shards in all: %d, before %d"), AllShards(Self, *S), *Before));
+			Self.Check(OtherItems(Self) == *Others, FString::Printf(TEXT("items of the player who does not act: %d, before %d"), OtherItems(Self), *Others));
+			return EStep::Next;
+		});
+		SeeInWindow(0.5f);
+	}
+
+	// (4): 7 shards needed, 3 there. Cancel, then "As far as they go"
+	void AddSetClockMissing(FRun& R)
+	{
+		FSceneRef S = MakeShared<FScene>();
+		TSharedRef<int32> Before = MakeShared<int32>(0);
+		AddScene(R, S, 4000.0, [](FRun& Self, FScene& Scene)
+		{
+			UnlockClock(Self);
+			for (int32 Index = 0; Index < 4; ++Index)
+			{
+				Scene.Inside.Add(SpawnMachine(Self, Asset::Constructor, Scene.Slot(Index), Asset::IronPlate, 0, 0));
+				SetByHand(Self, Scene.Inside.Last().Get(), Index == 0 ? 1 : 0, Index == 0 ? 1.5f : Index == 3 ? 1.0f : 0.5f);
+			}
+			AddControlMachines(Self, Scene, Asset::IronPlate, 4, 2);
+			SetOwnShards(Self, 3);
+		});
+		R.Steps.Add([S, Before](FRun& Self)
+		{
+			*Before = AllShards(Self, *S);
+			return EStep::Next;
+		});
+		const auto Ask = [&R](const TCHAR* Button)
+		{
+			AddClockWindow(R, 200.0);
+			AddOnWindow(R, TEXT("Widget_MessageYesNo"), [Button](FRun& Self, UUserWidget* Window)
+			{
+				const UFGPopupWidget* Popup = ShownPopup(Self);
+				const FString Body = PopupBody(Popup);
+				FString All = Body;
+				Window->WidgetTree->ForEachWidget([&All](UWidget* Each)
+				{
+					const UTextBlock* Text = Cast<UTextBlock>(Each);
+					All += Text ? TEXT(" | ") + Text->GetText().ToString() : FString();
+				});
+				Self.Check(All.Contains(TEXT("takes 7 Power Shards")) && All.Contains(TEXT("you have 3")), FString::Printf(TEXT("the question has the numbers 7 and 3: '%s'"), *All));
+				Self.Check(PressButton(Window, Button), FString::Printf(TEXT("button %s pressed"), Button));
+			});
+		};
+		Ask(TEXT("NoButton"));
+		R.Steps.Add([S, Before](FRun& Self)
+		{
+			if (ActiveAction(Self) || TopWindow(Self))
+			{
+				return EStep::Wait;
+			}
+			for (int32 Index = 0; Index < 4; ++Index)
+			{
+				CheckClock(Self, S->Inside[Index].Get(), Index == 0 ? 1.5f : Index == 3 ? 1.0f : 0.5f, Index == 0 ? 1 : 0, FString::Printf(TEXT("Cancel, Constructor %d as before"), Index));
+			}
+			const int32 Own = PlayerInventory(Self)->GetNumItems(Item(Asset::PowerShard));
+			Self.Check(Own == 3 && AllShards(Self, *S) == *Before, FString::Printf(TEXT("Cancel: the player's shards %d (want 3), in all %d (before %d)"), Own, AllShards(Self, *S), *Before));
+			return EStep::Next;
+		});
+		Ask(TEXT("YesButton"));
+		AddResultWindow(R, S);
+		// The unpaid one that ran at 100% did not "already have" 200%
+		AddCheckMessage(R, S, TEXT("1 of them only to 100%"));
+		AddCheckMessage(R, S, TEXT("1 building stayed as before"));
+		R.Steps.Add([S](FRun& Self)
+		{
+			Self.Check(!S->Message.Contains(TEXT("already")), TEXT("no building 'already had it'"));
+			return EStep::Next;
+		});
+		AddCheckMessage(R, S, TEXT("taken from your inventory: 3, given back: 0"));
+		R.Steps.Add([S, Before](FRun& Self)
+		{
+			int32 Full = 0, Plain = 0;
+			for (const TWeakObjectPtr<AFGBuildable>& Each : S->Inside)
+			{
+				const AFGBuildableFactory* Factory = Cast<AFGBuildableFactory>(Each.Get());
+				Full += Factory && Factory->GetPendingPotential() == 2.0f && ShardsIn(Factory) == 2 ? 1 : 0;
+				Plain += Factory && Factory->GetPendingPotential() == 1.0f && ShardsIn(Factory) == 0 ? 1 : 0;
+			}
+			const int32 Own = PlayerInventory(Self)->GetNumItems(Item(Asset::PowerShard));
+			Self.Check(Full == 2 && Plain == 2, FString::Printf(TEXT("as far as they go: %d at 200%% with 2 shards (want 2), %d at 100%% with none (want 2)"), Full, Plain));
+			Self.Check(Own == 0 && AllShards(Self, *S) == *Before, FString::Printf(TEXT("the player's shards %d (want 0), in all %d (before %d)"), Own, AllShards(Self, *S), *Before));
+			return EStep::Next;
+		});
+	}
+
+	// Machines dismantled while the job runs: their shards were refunded with them and must not come a second time
+	void AddSetClockDismantle(FRun& R)
+	{
+		static constexpr int32 Count = 25;
+		static constexpr int32 Gone = 10;
+		FSceneRef S = MakeShared<FScene>();
+		AddScene(R, S, 4000.0, [](FRun& Self, FScene& Scene)
+		{
+			UnlockClock(Self);
+			for (int32 Index = 0; Index < Count; ++Index)
+			{
+				Scene.Inside.Add(SpawnMachine(Self, Asset::Constructor, Scene.Center + FVector(-2800.0 + (Index % 5) * 1400.0, -2800.0 + (Index / 5) * 1400.0, 0.0), Asset::IronPlate, 0, 0));
+				SetByHand(Self, Scene.Inside.Last().Get(), 3, 2.5f);
+			}
+			AddControlMachines(Self, Scene, Asset::IronPlate, 4, 2);
+			SetOwnShards(Self, 0);
+		});
+		R.Steps.Add([S](FRun& Self)
+		{
+			SetBudget(0.0f);
+			Self.Step(TEXT("request 313: 100% for 25 Constructors with 3 shards each, a budget of 0 ms"));
+			UAreaActionsRCO::Of(Self.GetPlayer())->ServerSetClock(313, S->Area, 100.0f, false);
+			return EStep::Next;
+		});
+		R.Steps.Add([S](FRun& Self)
+		{
+			if (PlayerInventory(Self)->GetNumItems(Item(Asset::PowerShard)) < 9)
+			{
+				return EStep::Wait;
+			}
+			int32 Taken = 0;
+			for (const TWeakObjectPtr<AFGBuildable>& Each : S->Inside)
+			{
+				if (Taken < Gone && Each.IsValid() && ShardsIn(Each.Get()) == 3)
+				{
+					IFGDismantleInterface::Execute_Dismantle(Each.Get());
+					Taken += Each.IsValid() && Each->GetIsDismantled() ? 1 : 0;
+				}
+			}
+			Self.Check(Taken == Gone, FString::Printf(TEXT("dismantled in the middle of the job, still in the world: %d (want %d)"), Taken, Gone));
+			return EStep::Next;
+		});
+		R.Steps.Add([S](FRun& Self)
+		{
+			const FAreaActionsResult* Result = S->Results.Find(313);
+			if (!Result)
+			{
+				return EStep::Wait;
+			}
+			SetBudget(2.0f);
+			const int32 Own = PlayerInventory(Self)->GetNumItems(Item(Asset::PowerShard));
+			Self.Check(Result->Buildings == Count - Gone && Result->ShardsGiven == 3 * (Count - Gone) && Own == 3 * (Count - Gone), FString::Printf(TEXT("buildings set %d (want %d), shards given back %d, with the player %d (want %d)"),
+				Result->Buildings, Count - Gone, Result->ShardsGiven, Own, 3 * (Count - Gone)));
+			return EStep::Next;
+		});
+	}
+
+	// (7) and the user's decision of 2027-01-01: without the unlock nothing changes, at 50% as at 150%
+	void AddSetClockLocked(FRun& R)
+	{
+		FSceneRef S = MakeShared<FScene>();
+		AddScene(R, S, 4000.0, [](FRun& Self, FScene& Scene)
+		{
+			const AFGUnlockSubsystem* Unlocks = AFGUnlockSubsystem::Get(Self.GetWorld());
+			Self.Check(Unlocks && !Unlocks->GetIsBuildingOverclockUnlocked(), TEXT("overclocking is not unlocked"));
+			for (int32 Index = 0; Index < 2; ++Index)
+			{
+				Scene.Inside.Add(SpawnMachine(Self, Asset::Constructor, Scene.Slot(Index), Asset::IronPlate, 0, 0));
+			}
+			AddControlMachines(Self, Scene, Asset::IronPlate, 4, 2);
+			SetOwnShards(Self, 5);
+		});
+		for (const double Percent : { 50.0, 150.0 })
+		{
+			AddClockWindow(R, Percent);
+			AddResultWindow(R, S);
+			AddCheckMessage(R, S, TEXT("not unlocked overclocking"));
+			R.Steps.Add([S, Percent](FRun& Self)
+			{
+				for (const TWeakObjectPtr<AFGBuildable>& Each : S->Inside)
+				{
+					CheckClock(Self, Each.Get(), 1.0f, 0, FString::Printf(TEXT("%.0f%% refused, Constructor as before"), Percent));
+				}
+				const int32 Own = PlayerInventory(Self)->GetNumItems(Item(Asset::PowerShard));
+				Self.Check(Own == 5, FString::Printf(TEXT("the player's shards: %d (want 5)"), Own));
+				return EStep::Next;
+			});
+		}
+	}
+
+	// One building a frame: a save in the middle, loaded; then the player dies in the middle. No shard is lost or made
+	void AddSetClockSaveLoad(FRun& R)
+	{
+		static constexpr int32 Count = 25;
+		const FString SaveName = TEXT("AATest_SaveDuringJob_SetClock");
+		struct FState
+		{
+			TArray<FVector> Places;
+			int32 SaveResult = -1;
+			int32 DoneAtSave = 0;
+			double Since = 0.0;
+		};
+		const auto Build = [](FRun& Self, FScene& Scene, FState& State)
+		{
+			UnlockClock(Self);
+			State.Places.Reset();
+			for (int32 Index = 0; Index < Count; ++Index)
+			{
+				Scene.Inside.Add(SpawnMachine(Self, Asset::Constructor, Scene.Center + FVector(-2800.0 + (Index % 5) * 1400.0, -2800.0 + (Index / 5) * 1400.0, 0.0), Asset::IronPlate, 0, 0));
+				State.Places.Add(Scene.Inside.Last()->GetActorLocation());
+			}
+			AddControlMachines(Self, Scene, Asset::IronPlate, 4, 2);
+			SetOwnShards(Self, 60);
+		};
+		const auto Done = [](const FScene& Scene)
+		{
+			return static_cast<int32>(Algo::CountIf(Scene.Inside, [](const TWeakObjectPtr<AFGBuildable>& Each) { return ShardsIn(Each.Get()) == 2; }));
+		};
+		// Each whole: 200% with 2 shards or 100% with none
+		const auto CheckWhole = [](FRun& Self, const TArray<AFGBuildable*>& All, int32& OutFull, int32& OutShards)
+		{
+			int32 Plain = 0;
+			for (const AFGBuildable* Each : All)
+			{
+				const AFGBuildableFactory* Factory = Cast<AFGBuildableFactory>(Each);
+				OutShards += ShardsIn(Each);
+				OutFull += Factory && Factory->GetPendingPotential() == 2.0f && ShardsIn(Each) == 2 ? 1 : 0;
+				Plain += Factory && Factory->GetPendingPotential() == 1.0f && ShardsIn(Each) == 0 ? 1 : 0;
+			}
+			Self.Check(OutFull > 0 && Plain > 0 && OutFull + Plain == Count, FString::Printf(TEXT("%d at 200%% with 2 shards, %d at 100%% with none, of %d"), OutFull, Plain, Count));
+		};
+		FSceneRef S = MakeShared<FScene>();
+		TSharedRef<FState> J = MakeShared<FState>();
+		AddScene(R, S, 4000.0, [Build, J](FRun& Self, FScene& Scene) { Build(Self, Scene, *J); });
+		R.Steps.Add([S](FRun& Self)
+		{
+			Self.Check(AllShards(Self, *S) == 60, FString::Printf(TEXT("shards in all: %d (want 60)"), AllShards(Self, *S)));
+			SetBudget(0.0f);
+			Self.Step(TEXT("request 311: 200% for 25 Constructors with a budget of 0 ms"));
+			UAreaActionsRCO::Of(Self.GetPlayer())->ServerSetClock(311, S->Area, 200.0f, false);
+			return EStep::Next;
+		});
+		R.Steps.Add([S, J, Done, SaveName](FRun& Self)
+		{
+			J->DoneAtSave = Done(*S);
+			if (J->DoneAtSave < Count / 2)
+			{
+				return EStep::Wait;
+			}
+			Self.Step(FString::Printf(TEXT("saving %s with %d of %d done"), *SaveName, J->DoneAtSave, Count));
+			UFGSaveSession::Get(Self.GetWorld())->SaveGame(SaveName, FOnSaveGameComplete::CreateLambda([J](bool bOk, const FText&, void*) { J->SaveResult = bOk ? 1 : 0; }), nullptr);
+			return EStep::Next;
+		});
+		R.Steps.Add([S, J](FRun& Self)
+		{
+			const FAreaActionsResult* Result = S->Results.Find(311);
+			if (J->SaveResult < 0 || !Result)
+			{
+				return EStep::Wait;
+			}
+			SetBudget(2.0f);
+			Self.Check(J->SaveResult == 1 && J->DoneAtSave < Count, FString::Printf(TEXT("the save came mid-job: %d of %d done"), J->DoneAtSave, Count));
+			Self.Check(Result->Code == EAreaActionsResultCode::Ok && Result->Buildings == Count && Result->ShardsTaken == 2 * Count && AllShards(Self, *S) == 60,
+				FString::Printf(TEXT("job done: code %d, buildings %d, shards taken %d, in all %d (want 60)"), static_cast<int32>(Result->Code), Result->Buildings, Result->ShardsTaken, AllShards(Self, *S)));
+			return EStep::Next;
+		});
+		AddLoad(R, SaveName);
+		R.Steps.Add([J, CheckWhole](FRun& Self)
+		{
+			TArray<AFGBuildable*> All;
+			for (const FVector& At : J->Places)
+			{
+				All.Add(FindActor(Self.GetWorld(), LoadClass<AFGBuildable>(nullptr, Asset::Constructor), At));
+			}
+			int32 Full = 0, In = 0;
+			CheckWhole(Self, All, Full, In);
+			const int32 Rest = ItemsEverywhere(Self).FindRef(Item(Asset::PowerShard));
+			Self.Check(In + Rest == 60, FString::Printf(TEXT("loaded: %d shards in the buildings + %d with the player and in crates = %d (want 60)"), In, Rest, In + Rest));
+			return EStep::Next;
+		});
+		AddDeleteSave(R, SaveName);
+		FSceneRef D = MakeShared<FScene>();
+		TSharedRef<FState> K = MakeShared<FState>();
+		AddScene(R, D, 4000.0, [Build, K](FRun& Self, FScene& Scene) { Build(Self, Scene, *K); }, 15000.0);
+		TSharedRef<int32> Before = MakeShared<int32>(0);
+		TSharedRef<int32> Finished = MakeShared<int32>(0);
+		R.Steps.Add([D, Before, Finished](FRun& Self)
+		{
+			*Before = AllShards(Self, *D);
+			*Finished = AAreaActionsServerSubsystem::FinishedJobs;
+			SetBudget(0.0f);
+			Self.Step(TEXT("request 312: 200% for 25 Constructors, the player dies in the middle"));
+			UAreaActionsRCO::Of(Self.GetPlayer())->ServerSetClock(312, D->Area, 200.0f, false);
+			return EStep::Next;
+		});
+		R.Steps.Add([D, K, Done](FRun& Self)
+		{
+			if (Done(*D) < Count / 2)
+			{
+				return EStep::Wait;
+			}
+			GetCharacter(Self)->GetHealthComponent()->Kill();
+			K->Since = Self.Now();
+			Self.Check(!GetCharacter(Self)->IsAliveAndWell(), FString::Printf(TEXT("the player is dead, %d of %d done"), Done(*D), Count));
+			return EStep::Next;
+		});
+		R.Steps.Add([D, K, Before, Finished, CheckWhole](FRun& Self)
+		{
+			if (AAreaActionsServerSubsystem::FinishedJobs == *Finished || Self.Now() - K->Since < 3.0)
+			{
+				return EStep::Wait;
+			}
+			SetBudget(2.0f);
+			TArray<AFGBuildable*> All;
+			Algo::Transform(D->Inside, All, [](const TWeakObjectPtr<AFGBuildable>& Each) { return Each.Get(); });
+			int32 Full = 0, In = 0;
+			CheckWhole(Self, All, Full, In);
+			Self.Check(AllShards(Self, *D) == *Before, FString::Printf(TEXT("after the death: shards in all %d, before %d"), AllShards(Self, *D), *Before));
+			return EStep::Next;
+		});
+	}
+
+	// (9): 2000 machines to 150% and back, every shard moves
+	void AddSetClockLarge(FRun& R)
+	{
+		constexpr int32 Columns = 50;
+		constexpr int32 Rows = 40;
+		constexpr double Spacing = 1000.0;
+		FSceneRef S = MakeShared<FScene>();
+		AddEquipTool(R);
+		R.Steps.Add([S](FRun& Self)
+		{
+			UnlockClock(Self);
+			PlaceScene(Self, *S, Columns * Spacing / 2.0, 2000.0);
+			S->Center.Z += 2000.0;
+			S->Area.MinZ = S->Center.Z - 500.0;
+			S->Area.MaxZ = S->Center.Z + 500.0;
+			PlayerInventory(Self)->Resize(200);
+			SetOwnShards(Self, Columns * Rows);
+			ListenResults(Self, S);
+			return EStep::Next;
+		});
+		for (int32 Batch = 0; Batch < Columns * Rows / 100; ++Batch)
+		{
+			R.Steps.Add([S, Batch](FRun& Self)
+			{
+				for (int32 Index = Batch * 100; Index < (Batch + 1) * 100; ++Index)
+				{
+					const FVector At = S->Center + FVector((Index % Columns - Columns / 2.0 + 0.5) * Spacing, (Index / Columns - Rows / 2.0 + 0.5) * Spacing, 0.0);
+					S->Inside.Add(SpawnMachine(Self, Asset::Constructor, At, Asset::IronPlate, 0, 0));
+				}
+				return EStep::Next;
+			});
+		}
+		R.Steps.Add(WaitFrames(30));
+		for (const bool bUp : { true, false })
+		{
+			const int32 Id = bUp ? 211 : 212;
+			R.Steps.Add([S, bUp, Id](FRun& Self)
+			{
+				Self.Check(S->Inside.Num() == Columns * Rows && AllValid(S->Inside) && AllShards(Self, *S) == Columns * Rows, FString::Printf(TEXT("%d machines, %d shards"), S->Inside.Num(), AllShards(Self, *S)));
+				Self.MaxFrameMs = 0.0;
+				Self.MaxModMs = 0.0;
+				Self.bMeasureFrames = true;
+				Self.Step(FString::Printf(TEXT("request %d: %d%% for 2000 machines"), Id, bUp ? 150 : 100));
+				UAreaActionsRCO::Of(Self.GetPlayer())->ServerSetClock(Id, S->Area, bUp ? 150.0f : 100.0f, false);
+				return EStep::Next;
+			});
+			R.Steps.Add([S, Id](FRun& Self)
+			{
+				if (!S->Results.Contains(Id))
+				{
+					return EStep::Wait;
+				}
+				Self.bMeasureFrames = false;
+				return EStep::Next;
+			});
+			R.Steps.Add([S, bUp, Id](FRun& Self)
+			{
+				const FAreaActionsResult& Result = S->Results[Id];
+				const int32 Moved = bUp ? Result.ShardsTaken : Result.ShardsGiven;
+				Self.Check(Result.Code == EAreaActionsResultCode::Ok && Result.Buildings == Columns * Rows && Moved == Columns * Rows,
+					FString::Printf(TEXT("result: code %d, buildings %d, shards moved %d"), static_cast<int32>(Result.Code), Result.Buildings, Moved));
+				const int32 Right = Algo::CountIf(S->Inside, [bUp](const TWeakObjectPtr<AFGBuildable>& Each)
+				{
+					const AFGBuildableFactory* Factory = Cast<AFGBuildableFactory>(Each.Get());
+					return Factory && Factory->GetPendingPotential() == (bUp ? 1.5f : 1.0f) && ShardsIn(Factory) == (bUp ? 1 : 0);
+				});
+				Self.Check(Right == Columns * Rows && AllShards(Self, *S) == Columns * Rows, FString::Printf(TEXT("machines set: %d, shards in all %d"), Right, AllShards(Self, *S)));
+				Self.Check(Self.MaxModMs <= 200.0, FString::Printf(TEXT("longest frame of the mod's part during the job: %.1f ms (W5: 200); whole game frame %.1f ms (information)"), Self.MaxModMs, Self.MaxFrameMs));
+				return EStep::Next;
+			});
+		}
+	}
+
+	// (10): the client leaves in the middle; the buildings it paid for stay set, the others stay as they were
+	void AddDisconnectClock(FRun& R)
+	{
+		constexpr int32 Columns = 50;
+		constexpr int32 Rows = 20;
+		constexpr double Spacing = 1000.0;
+		FSceneRef S = MakeShared<FScene>();
+		TSharedRef<int32> JobsBefore = MakeShared<int32>(0);
+		TSharedRef<TWeakObjectPtr<AFGCharacterPlayer>> Leaver = MakeShared<TWeakObjectPtr<AFGCharacterPlayer>>();
+		AddEquipTool(R);
+		AddBoth(R, [S](FRun& Self)
+		{
+			PlaceScene(Self, *S, Columns * Spacing / 2.0, 2000.0);
+			S->Center.Z += 2000.0;
+			S->Area.MinZ = S->Center.Z - 500.0;
+			S->Area.MaxZ = S->Center.Z + 500.0;
+			return EStep::Next;
+		});
+		Mark(R, ESide::Host);
+		for (int32 Batch = 0; Batch < Columns * Rows / 100; ++Batch)
+		{
+			R.Steps.Add([S, Batch](FRun& Self)
+			{
+				for (int32 Index = Batch * 100; Index < (Batch + 1) * 100; ++Index)
+				{
+					const FVector At = S->Center + FVector((Index % Columns - Columns / 2.0 + 0.5) * Spacing, (Index / Columns - Rows / 2.0 + 0.5) * Spacing, 0.0);
+					S->Inside.Add(SpawnMachine(Self, Asset::Constructor, At, Asset::IronPlate, 0, 0));
+				}
+				return EStep::Next;
+			});
+		}
+		R.Steps.Add(WaitFrames(30));
+		R.Steps.Add([S, JobsBefore, Leaver](FRun& Self)
+		{
+			UnlockClock(Self);
+			PlayerInventory(Self)->Resize(200);
+			SetOwnShards(Self, Columns * Rows);
+			*Leaver = GetCharacter(Self);
+			SetBudget(0.0f);
+			*JobsBefore = AAreaActionsServerSubsystem::FinishedJobs;
+			SnapshotCrates(Self, *S);
+			Self.Check(AllValid(S->Inside) && AllShards(Self, *S) == Columns * Rows, FString::Printf(TEXT("%d machines built, the client has %d shards"), S->Inside.Num(), AllShards(Self, *S)));
+			return EStep::Next;
+		});
+		Mark(R, ESide::Client);
+		R.Steps.Add([S](FRun& Self)
+		{
+			Self.Step(TEXT("request 411: 150% for 1000 machines"));
+			UAreaActionsRCO::Of(Self.GetPlayer())->ServerSetClock(411, S->Area, 150.0f, false);
+			return EStep::Next;
+		});
+		// The job first looks at every building; the client's shards go down once it changes them
+		R.Steps.Add([](FRun& Self)
+		{
+			return PlayerInventory(Self)->GetNumItems(Item(Asset::PowerShard)) > Columns * Rows - 50 ? EStep::Wait : EStep::Next;
+		});
+		AddClientLeaves(R, TEXT("in the middle of its SetClock job"));
+		R.Steps.Add([S, JobsBefore, Leaver](FRun& Self)
+		{
+			const AAreaActionsServerSubsystem* Server = AAreaActionsServerSubsystem::Get(Self.GetWorld());
+			if (Server && Server->NumJobs() > 0)
+			{
+				return EStep::Wait;
+			}
+			SetBudget(2.0f);
+			int32 Full = 0, Plain = 0;
+			for (const TWeakObjectPtr<AFGBuildable>& Each : S->Inside)
+			{
+				const AFGBuildableFactory* Factory = Cast<AFGBuildableFactory>(Each.Get());
+				Full += Factory && Factory->GetPendingPotential() == 1.5f && ShardsIn(Factory) == 1 ? 1 : 0;
+				Plain += Factory && Factory->GetPendingPotential() == 1.0f && ShardsIn(Factory) == 0 ? 1 : 0;
+			}
+			const int32 Finished = AAreaActionsServerSubsystem::FinishedJobs - *JobsBefore;
+			Self.Check(Full > 0 && Plain > 0 && Full + Plain == Columns * Rows && Finished == 1, FString::Printf(TEXT("the client left: %d at 150%% with 1 shard, %d at 100%% with none, jobs ended %d"), Full, Plain, Finished));
+			const UFGInventoryComponent* Inventory = Leaver->IsValid() ? (*Leaver)->GetInventory() : nullptr;
+			const int32 Own = Inventory ? Inventory->GetNumItems(Item(Asset::PowerShard)) : -1;
+			// Without the character its inventory cannot be read: the line then says so
+			Self.Check(Own < 0 || (Own == Columns * Rows - Full && AllShards(Self, *S) == Columns * Rows), FString::Printf(TEXT("the leaver's shards: %d (want %d, -1: the inventory is gone), in all %d"), Own, Columns * Rows - Full, AllShards(Self, *S)));
+			return EStep::Next;
+		});
+		AddHostGoesOn(R);
+	}
+
 	// AA-050 point 4: the client copies, the server checks the copies, writes down what it expects and saves; ServerRestart checks it in
 	// the server's next process
 	const TCHAR* const RestartSave = TEXT("AATest_ServerRestart");
@@ -9751,9 +10676,28 @@ namespace
 			CheckCopies(Self, *C, true, TEXT("copied"));
 			return EStep::Next;
 		});
-		AddHost(R, [C, Saved](FRun& Self)
+		// AA-146 (10): the client's clock speed and shards in the server's save
+		AddHost(R, [](FRun& Self)
+		{
+			UnlockClock(Self);
+			SetOwnShards(Self, 6);
+			return EStep::Next;
+		});
+		R.Steps.Add(WaitFrames(10));
+		AddClockWindow(R, 150.0);
+		AddResultWindow(R, S);
+		AddHost(R, [S, C, Saved](FRun& Self)
 		{
 			TArray<FString> Lines;
+			for (const TWeakObjectPtr<AFGBuildable>& Each : S->Inside)
+			{
+				if (Each.IsValid() && Each->IsA<AFGBuildableManufacturer>())
+				{
+					CheckClock(Self, Each.Get(), 1.5f, 1, TEXT("the Constructor before the save"));
+					Lines.Add(FString::Printf(TEXT("Clock\t%s"), *Each->GetActorLocation().ToString()));
+				}
+			}
+			Self.Check(Lines.Num() == 1, FString::Printf(TEXT("Constructors with a clock speed to find again: %d"), Lines.Num()));
 			Lines.Add(FString::Printf(TEXT("Copy\t%s\t%s\t%s"), *C->Delta.ToString(), *FString::SanitizeFloat(C->Yaw), *C->Pivot.ToString()));
 			for (const FPiece& Piece : C->Pattern)
 			{
@@ -9815,7 +10759,13 @@ namespace
 			{
 				TArray<FString> Parts;
 				Line.ParseIntoArray(Parts, TEXT("\t"), false);
-				if (Parts.Num() == 4 && Parts[0] == TEXT("Copy"))
+				if (Parts.Num() == 2 && Parts[0] == TEXT("Clock"))
+				{
+					FVector At = FVector::ZeroVector;
+					At.InitFromString(Parts[1]);
+					CheckClock(Self, FindActor(Self.GetWorld(), LoadClass<AFGBuildable>(nullptr, Asset::Constructor), At), 1.5f, 1, TEXT("the Constructor after the server restart"));
+				}
+				else if (Parts.Num() == 4 && Parts[0] == TEXT("Copy"))
 				{
 					C->Delta.InitFromString(Parts[1]);
 					LexFromString(C->Yaw, *Parts[2]);
@@ -12345,6 +13295,10 @@ namespace
 		AddOnWindow(R, TEXT("Widget_Fill"), [](FRun& Self, UUserWidget* Window) {});
 		Shot(TEXT("fill"));
 		AddCloseWithX(R, TEXT("Widget_Fill"));
+		AddOpenAction(R, TEXT("SetClock"));
+		AddOnWindow(R, TEXT("Widget_SetClock"), [](FRun& Self, UUserWidget* Window) { SetBox(Window, TEXT("ClockPercent"), 150.0); });
+		Shot(TEXT("clock"));
+		AddCloseWithX(R, TEXT("Widget_SetClock"));
 		AddOpenAction(R, TEXT("MassDismantle"));
 		AddOnWindow(R, TEXT("Widget_MessageYesNo"), [](FRun& Self, UUserWidget* Window)
 		{
@@ -14079,8 +15033,366 @@ namespace
 		});
 	}
 
+	// --- The clock speed (AA-146) ---
+
+	// What the game does with shards, the lock and a new clock speed; nothing of the mod runs (a probe: it logs, its checks are few)
+	void AddClockProbe(FRun& R)
+	{
+		struct FProbe
+		{
+			TWeakObjectPtr<AFGBuildableManufacturer> Machine, Busy, Idle;
+			float Last[3] = { -1.0f, -1.0f, -1.0f };
+			double Since = 0.0;
+		};
+		TSharedRef<FProbe> P = MakeShared<FProbe>();
+		static const auto Slots = [](const AFGBuildableFactory* Factory)
+		{
+			TArray<FString> Parts;
+			UFGInventoryComponent* Inventory = Factory->GetPotentialInventory();
+			for (int32 Slot = 0; Inventory && Slot < Inventory->GetSizeLinear(); ++Slot)
+			{
+				FInventoryStack Stack;
+				Inventory->GetStackFromIndex(Slot, Stack);
+				Parts.Add(FString::Printf(TEXT("%s:%d"), Stack.HasItems() ? *Stack.Item.GetItemClass()->GetName() : TEXT("-"), Stack.NumItems));
+			}
+			return FString::Join(Parts, TEXT(" "));
+		};
+		static const auto Tell = [](FRun& Self, const AFGBuildableFactory* Factory, const FString& When)
+		{
+			const UFGInventoryComponent* Own = PlayerInventory(Self);
+			Self.Step(FString::Printf(TEXT("%s: current %.4f pending %.4f min %.4f max %.4f (base max %.2f) boost %.2f/%.2f | slots [%s] | player's shards %d | cycle %.3f s, power %.3f"), *When,
+				Factory->GetCurrentPotential(), Factory->GetPendingPotential(), Factory->GetCurrentMinPotential(), Factory->GetCurrentMaxPotential(), Factory->GetMaxPotential(),
+				Factory->GetCurrentProductionBoost(), Factory->GetPendingProductionBoost(), *Slots(Factory), Own ? Own->GetNumItems(Item(Asset::PowerShard)) : -1,
+				Factory->GetProductionCycleTime(), Factory->CalcProducingPowerConsumptionForPotential(Factory->GetPendingPotential())));
+		};
+		static const auto SetPlayer = [](FRun& Self, int32 Shards)
+		{
+			UFGInventoryComponent* Own = PlayerInventory(Self);
+			Own->Remove(Item(Asset::PowerShard), Own->GetNumItems(Item(Asset::PowerShard)));
+			if (Shards > 0)
+			{
+				Own->AddStack(FInventoryStack(Shards, Item(Asset::PowerShard)), true);
+			}
+		};
+		static const auto Fill = [](FRun& Self, AFGBuildableFactory* Factory, float Target, bool bSimulate)
+		{
+			TMap<EPowerShardType, TPair<TSubclassOf<UFGPowerShardDescriptor>, float>> Want;
+			Want.Add(EPowerShardType::PST_Overclock, { TSubclassOf<UFGPowerShardDescriptor>(Item(Asset::PowerShard).Get()), Target });
+			TMap<EPowerShardType, float> Reached;
+			const bool bOk = Factory->TryFillPotentialInventory(GetCharacter(Self), Want, Reached, bSimulate);
+			const float* Overclock = Reached.Find(EPowerShardType::PST_Overclock);
+			Tell(Self, Factory, FString::Printf(TEXT("fill to %.4f simulate %d: returned %d, reached %.4f (%d entries)"), Target, bSimulate, bOk, Overclock ? *Overclock : -1.0f, Reached.Num()));
+		};
+		AddEquipTool(R);
+		R.Steps.Add([](FRun& Self)
+		{
+			// Every building class of the game that says its clock speed can be changed
+			TArray<FAssetData> Assets;
+			FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry")).Get().GetAssetsByPath(FName(TEXT("/Game/FactoryGame/Buildable")), Assets, true);
+			TSet<FString> Seen;
+			for (const FAssetData& Asset : Assets)
+			{
+				FString Short = Asset.AssetName.ToString();
+				Short.RemoveFromEnd(TEXT("_C"));
+				if (!Short.StartsWith(TEXT("Build_")) || Seen.Contains(Short))
+				{
+					continue;
+				}
+				Seen.Add(Short);
+				const UClass* Class = LoadClass<UObject>(nullptr, *(Asset.PackageName.ToString() + TEXT(".") + Short + TEXT("_C")));
+				if (const AFGBuildableFactory* Default = Class ? Cast<AFGBuildableFactory>(Class->GetDefaultObject()) : nullptr)
+				{
+					Self.Step(FString::Printf(TEXT("factory class %s: can change %d, min %.3f max %.3f"), *Short, Default->GetCanChangePotential(), Default->GetCurrentMinPotential(), Default->GetMaxPotential()));
+				}
+			}
+			return EStep::Next;
+		});
+		R.Steps.Add([P](FRun& Self)
+		{
+			const FVector Base = Self.GetPlayer()->GetPawn()->GetActorLocation() + FVector(2500.0, 0.0, 300.0);
+			P->Machine = SpawnMachine(Self, Asset::Constructor, Base, Asset::IronPlate, 0, 0);
+			P->Busy = SpawnMachine(Self, Asset::Constructor, Base + FVector(0.0, 1500.0, 0.0), Asset::IronPlate, 100, 0);
+			P->Idle = SpawnMachine(Self, Asset::Constructor, Base + FVector(0.0, -1500.0, 0.0), Asset::IronPlate, 0, 0);
+			Self.Check(P->Machine.IsValid() && P->Busy.IsValid() && P->Idle.IsValid(), TEXT("3 Constructors built"));
+			return EStep::Next;
+		});
+		R.Steps.Add(WaitFrames(20));
+		R.Steps.Add([P](FRun& Self)
+		{
+			AFGBuildableManufacturer* Machine = P->Machine.Get();
+			const AFGUnlockSubsystem* Unlocks = AFGUnlockSubsystem::Get(Self.GetWorld());
+			Self.Step(FString::Printf(TEXT("LOCKED: overclocking unlocked %d, production boost unlocked %d"), Unlocks->GetIsBuildingOverclockUnlocked(), Unlocks->GetIsBuildingProductionBoostUnlocked()));
+			SetPlayer(Self, 5);
+			Tell(Self, Machine, TEXT("locked, new"));
+			UFGInventoryComponent* Inventory = Machine->GetPotentialInventory();
+			for (int32 Slot = 0; Slot < Inventory->GetSizeLinear(); ++Slot)
+			{
+				Self.Step(FString::Printf(TEXT("locked: shard allowed in slot %d: %d"), Slot, Inventory->IsItemAllowed(Item(Asset::PowerShard), Slot)));
+			}
+			Self.Step(FString::Printf(TEXT("locked: AddStackToIndex gives %d"), Inventory->AddStackToIndex(0, FInventoryStack(1, Item(Asset::PowerShard)), true)));
+			Machine->SetPendingPotential(0.5f);
+			Tell(Self, Machine, TEXT("locked, SetPendingPotential 0.5"));
+			Machine->SetPendingPotential(2.0f);
+			Tell(Self, Machine, TEXT("locked, SetPendingPotential 2.0 without shards"));
+			Fill(Self, Machine, 1.5f, true);
+			Fill(Self, Machine, 1.5f, false);
+			Machine->SetPendingPotential(1.5f);
+			Tell(Self, Machine, TEXT("locked, SetPendingPotential 1.5 after the fill"));
+			Machine->SetPendingPotential(1.0f);
+			return EStep::Next;
+		});
+		// The game's own window of the machine, locked and unlocked: what it shows of the clock speed
+		auto Window = [&R, P](const TCHAR* Name)
+		{
+			R.Steps.Add([P](FRun& Self)
+			{
+				AFGHUD* HUD = Cast<AFGHUD>(Self.GetPlayer()->GetHUD());
+				const FSoftClassProperty* Soft = FindFProperty<FSoftClassProperty>(P->Machine->GetClass(), TEXT("mInteractWidgetSoftClass"));
+				const TSubclassOf<UFGInteractWidget> Class = Soft ? Cast<UClass>(Soft->GetPropertyValue_InContainer(P->Machine.Get()).LoadSynchronous()) : nullptr;
+				HUD->OpenInteractUI(Class, P->Machine.Get());
+				return EStep::Next;
+			});
+			R.Steps.Add(WaitFrames(60));
+			R.Steps.Add([Name](FRun& Self)
+			{
+				const FString File = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Screenshots"), FString::Printf(TEXT("AAClock_%s.png"), Name));
+				FScreenshotRequest::RequestScreenshot(File, true, false);
+				Self.Step(FString::Printf(TEXT("screenshot %s"), *File));
+				for (TObjectIterator<UUserWidget> It; It; ++It)
+				{
+					const FString Kind = It->GetClass()->GetName();
+					if (It->IsTemplate() || It->GetWorld() != Self.GetWorld() || !(Kind.Contains(TEXT("Clock")) || Kind.Contains(TEXT("Potential")) || Kind.Contains(TEXT("Shard")) || Kind.Contains(TEXT("Productivity"))))
+					{
+						continue;
+					}
+					TArray<FString> Functions;
+					for (TFieldIterator<UFunction> Each(It->GetClass(), EFieldIteratorFlags::ExcludeSuper); Each; ++Each)
+					{
+						Functions.Add(Each->GetName());
+					}
+					Self.Step(FString::Printf(TEXT("%s: widget %s (%s), visible %d | %s"), Name, *It->GetName(), *Kind, It->IsVisible(), *FString::Join(Functions, TEXT(", ")).Left(900)));
+				}
+				return EStep::Next;
+			});
+			R.Steps.Add(WaitFrames(10));
+			R.Steps.Add([](FRun& Self)
+			{
+				Cast<AFGHUD>(Self.GetPlayer()->GetHUD())->GetGameUI()->PopAllWidgets();
+				return EStep::Next;
+			});
+			R.Steps.Add(WaitFrames(10));
+		};
+		Window(TEXT("locked"));
+		R.Steps.Add([P](FRun& Self)
+		{
+			AFGUnlockSubsystem* Unlocks = AFGUnlockSubsystem::Get(Self.GetWorld());
+			Unlocks->UnlockBuildOverclock();
+			Unlocks->UnlockBuildProductionBoost();
+			Self.Step(FString::Printf(TEXT("UNLOCKED: overclocking %d, production boost %d"), Unlocks->GetIsBuildingOverclockUnlocked(), Unlocks->GetIsBuildingProductionBoostUnlocked()));
+			AFGBuildableManufacturer* Machine = P->Machine.Get();
+			UFGInventoryComponent* Inventory = Machine->GetPotentialInventory();
+			const TSubclassOf<UFGItemDescriptor> Sloop(GameClass(TEXT("Desc_WAT1")));
+			for (int32 Slot = 0; Slot < Inventory->GetSizeLinear(); ++Slot)
+			{
+				Self.Step(FString::Printf(TEXT("slot %d: shard allowed %d, somersloop allowed %d"), Slot, Inventory->IsItemAllowed(Item(Asset::PowerShard), Slot), Inventory->IsItemAllowed(Sloop, Slot)));
+			}
+			Self.Step(FString::Printf(TEXT("a shard gives %.3f"), UFGPowerShardDescriptor::GetBoostValue(TSubclassOf<UFGPowerShardDescriptor>(Item(Asset::PowerShard).Get()))));
+			// The thresholds, each from an empty machine
+			for (const float Target : { 1.0f, 1.001f, 1.01f, 1.49f, 1.5f, 1.5001f, 1.51f, 1.99f, 2.0f, 2.0001f, 2.01f, 2.5f, 2.51f, 3.0f })
+			{
+				for (int32 Slot = 0; Slot < Inventory->GetSizeLinear(); ++Slot)
+				{
+					Inventory->RemoveAllFromIndex(Slot);
+				}
+				SetPlayer(Self, 10);
+				Fill(Self, Machine, Target, true);
+				Fill(Self, Machine, Target, false);
+				Machine->SetPendingPotential(Target);
+				Tell(Self, Machine, FString::Printf(TEXT("SetPendingPotential %.4f"), Target));
+			}
+			// Down again, with what is in
+			for (const float Target : { 2.0f, 1.2f, 1.0f, 0.5f })
+			{
+				Fill(Self, Machine, Target, true);
+				Fill(Self, Machine, Target, false);
+				Machine->SetPendingPotential(Target);
+				Tell(Self, Machine, FString::Printf(TEXT("down: SetPendingPotential %.4f"), Target));
+			}
+			// Too few shards
+			for (int32 Slot = 0; Slot < Inventory->GetSizeLinear(); ++Slot)
+			{
+				Inventory->RemoveAllFromIndex(Slot);
+			}
+			SetPlayer(Self, 1);
+			Fill(Self, Machine, 2.5f, true);
+			Fill(Self, Machine, 2.5f, false);
+			// Out by hand while the speed is high
+			SetPlayer(Self, 10);
+			Fill(Self, Machine, 2.5f, false);
+			Machine->SetPendingPotential(2.5f);
+			Tell(Self, Machine, TEXT("at 2.5"));
+			for (int32 Slot = 0; Slot < Inventory->GetSizeLinear(); ++Slot)
+			{
+				Inventory->RemoveAllFromIndex(Slot);
+				Tell(Self, Machine, FString::Printf(TEXT("slot %d emptied by hand"), Slot));
+			}
+			// A somersloop in, then shards filled and taken by the game's function
+			for (int32 Slot = 0; Slot < Inventory->GetSizeLinear(); ++Slot)
+			{
+				if (Inventory->IsItemAllowed(Sloop, Slot))
+				{
+					Inventory->AddStackToIndex(Slot, FInventoryStack(1, Sloop), true);
+				}
+			}
+			Machine->SetPendingProductionBoost(Machine->GetCurrentMaxProductionBoost());
+			Tell(Self, Machine, TEXT("with a somersloop"));
+			Fill(Self, Machine, 2.0f, false);
+			Machine->SetPendingPotential(2.0f);
+			Tell(Self, Machine, TEXT("somersloop and 2.0"));
+			Fill(Self, Machine, 1.0f, false);
+			Tell(Self, Machine, TEXT("somersloop and back to 1.0"));
+			// The player's inventory full when shards come back
+			SetPlayer(Self, 3);
+			Fill(Self, Machine, 2.5f, false);
+			UFGInventoryComponent* Own = PlayerInventory(Self);
+			for (int32 Slot = 0; Slot < Own->GetSizeLinear(); ++Slot)
+			{
+				if (!Own->IsSomethingOnIndex(Slot))
+				{
+					Own->AddStackToIndex(Slot, FInventoryStack(1, Item(Asset::IronPlateItem)), true);
+				}
+			}
+			const int32 CratesBefore = AllCrateItems(Self.GetWorld());
+			Fill(Self, Machine, 1.0f, false);
+			int32 Pickups = 0;
+			for (TActorIterator<AFGItemPickup_Spawnable> It(Self.GetWorld()); It; ++It)
+			{
+				Pickups += IsValid(*It) && FVector::Dist(It->GetActorLocation(), Machine->GetActorLocation()) < 5000.0 ? 1 : 0;
+			}
+			Self.Step(FString::Printf(TEXT("full inventory: crate items %d before, %d after, pickups near %d"), CratesBefore, AllCrateItems(Self.GetWorld()), Pickups));
+			Own->Empty();
+			Self.GetWorld()->GetGameState<AFGGameState>()->SetCheatNoPower(true);
+			return EStep::Next;
+		});
+		Window(TEXT("unlocked"));
+		// When the new speed begins: a machine in the middle of a cycle, one with nothing to do; then a speed without its shards
+		auto Watch = [&R, P](const TCHAR* What, double Seconds, TFunction<void(FRun&, AFGBuildableFactory*)> Change)
+		{
+			R.Steps.Add([P, What, Change](FRun& Self)
+			{
+				if (P->Busy->GetProductionProgress() < 0.3f || P->Busy->GetProductionProgress() > 0.5f)
+				{
+					return EStep::Wait;
+				}
+				Self.Step(FString::Printf(TEXT("%s; the busy machine is at %.2f of its cycle, producing %d"), What, P->Busy->GetProductionProgress(), P->Busy->IsProducing()));
+				Change(Self, P->Busy.Get());
+				Change(Self, P->Idle.Get());
+				Tell(Self, P->Busy.Get(), TEXT("busy, same frame"));
+				Tell(Self, P->Idle.Get(), TEXT("idle, same frame"));
+				P->Since = Self.Now();
+				P->Last[0] = P->Busy->GetCurrentPotential();
+				P->Last[1] = P->Idle->GetCurrentPotential();
+				return EStep::Next;
+			});
+			R.Steps.Add([P, Seconds](FRun& Self)
+			{
+				for (const int32 Which : { 0, 1 })
+				{
+					const AFGBuildableFactory* Each = Which == 0 ? P->Busy.Get() : P->Idle.Get();
+					if (Each->GetCurrentPotential() != P->Last[Which])
+					{
+						P->Last[Which] = Each->GetCurrentPotential();
+						Self.Step(FString::Printf(TEXT("%s: current is %.4f after %.2f s, progress %.2f, cycle %.3f s"), Which == 0 ? TEXT("busy") : TEXT("idle"), P->Last[Which], Self.Now() - P->Since,
+							Each->GetProductionProgress(), Each->GetProductionCycleTime()));
+					}
+				}
+				return Self.Now() - P->Since < Seconds ? EStep::Wait : EStep::Next;
+			});
+		};
+		Watch(TEXT("to 0.5"), 12.0, [](FRun& Self, AFGBuildableFactory* Each) { Each->SetPendingPotential(0.5f); });
+		Watch(TEXT("to 2.5 with shards"), 15.0, [](FRun& Self, AFGBuildableFactory* Each)
+		{
+			SetPlayer(Self, 3);
+			Fill(Self, Each, 2.5f, false);
+			Each->SetPendingPotential(2.5f);
+		});
+		Watch(TEXT("shards out, the speed not set"), 8.0, [](FRun& Self, AFGBuildableFactory* Each)
+		{
+			for (int32 Slot = 0; Slot < Each->GetPotentialInventory()->GetSizeLinear(); ++Slot)
+			{
+				Each->GetPotentialInventory()->RemoveAllFromIndex(Slot);
+			}
+		});
+		R.Steps.Add([](FRun& Self)
+		{
+			Self.GetWorld()->GetGameState<AFGGameState>()->SetCheatNoPower(false);
+			return EStep::Next;
+		});
+	}
+
 	bool BuildScenario(FRun& R)
 	{
+		if (R.Scenario == TEXT("ClockProbe"))
+		{
+			AddClockProbe(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("SetClock"))
+		{
+			// Two games: the shards are what the sides can disagree on
+			if (R.bMp)
+			{
+				AddSetClockShards(R);
+			}
+			else
+			{
+				AddSetClock(R);
+			}
+			return true;
+		}
+		if (R.Scenario == TEXT("SetClockWindows"))
+		{
+			AddSetClockWindows(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("SetClockShards"))
+		{
+			AddSetClockShards(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("SetClockMissing"))
+		{
+			AddSetClockMissing(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("SetClockDismantle"))
+		{
+			AddSetClockDismantle(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("SetClockLocked"))
+		{
+			AddSetClockLocked(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("SetClockSaveLoad"))
+		{
+			R.StepTimeoutSec = 60.0;
+			AddSetClockSaveLoad(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("SetClockLarge"))
+		{
+			R.StepTimeoutSec = 120.0;
+			AddSetClockLarge(R);
+			return true;
+		}
+		if (R.Scenario == TEXT("DisconnectClock"))
+		{
+			R.StepTimeoutSec = 120.0;
+			AddDisconnectClock(R);
+			return true;
+		}
 		if (R.Name == TEXT("SeriesCrash"))
 		{
 			// AA-116: a scenario that brings the game down, as a crash would; the series runner goes on with the rest in a new process

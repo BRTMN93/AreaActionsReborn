@@ -8,6 +8,7 @@
 #include "FGPlayerController.h"
 #include "FGRecipe.h"
 #include "FGRecipeManager.h"
+#include "FGUnlockSubsystem.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/PlayerState.h"
 #include "HAL/IConsoleManager.h"
@@ -235,6 +236,32 @@ void UAreaActionsRCO::ServerSetStationMode_Implementation(int32 RequestId, const
 	{
 		Start(RequestId, Area, AreaActionsJobs::MakeSetStationMode(bLoad));
 	}
+}
+
+void UAreaActionsRCO::ServerSetClock_Implementation(int32 RequestId, const FAreaActionsArea& InArea, float Percent, bool bAsFarAsShardsGo)
+{
+	FAreaActionsModTime ModTime;
+	FAreaActionsArea Area = InArea;
+	if (!ValidateRequest(RequestId, Area, TEXT("SetClock")))
+	{
+		return;
+	}
+	// Written so that NaN fails too
+	if (!(Percent >= AreaActionsJobs::MinClock && Percent <= AreaActionsJobs::MaxClock))
+	{
+		Reject(RequestId, TEXT("SetClock"), EAreaActionsResultCode::Rejected, FString::Printf(TEXT("clock speed %f%%"), Percent));
+		return;
+	}
+	const AFGUnlockSubsystem* Unlocks = AFGUnlockSubsystem::Get(GetWorld());
+	// Below 100% too: until then the game covers the whole clock speed panel of a building
+	if (!Unlocks || !Unlocks->GetIsBuildingOverclockUnlocked())
+	{
+		FAreaActionsResult Result;
+		Result.Code = EAreaActionsResultCode::Locked;
+		ClientResult(RequestId, Result);
+		return;
+	}
+	Start(RequestId, Area, AreaActionsJobs::MakeSetClock(Percent, bAsFarAsShardsGo));
 }
 
 void UAreaActionsRCO::ServerPlaceCopies_Implementation(int32 RequestId, const FAreaActionsArea& InArea, const FAreaActionsPlacement& InPlacement, bool bUseBuildCost,

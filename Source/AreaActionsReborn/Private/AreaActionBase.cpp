@@ -91,8 +91,9 @@ void AAreaActionBase::StartNative()
 
 int32 AAreaActionBase::BeginRequest()
 {
-	// One request per action: a second click on the same button (or a button of a window still closing) is not a second request
-	if (RequestCount > 0)
+	// One request per action, and one more after each question: a second click on the same button (or a button of a window still closing)
+	// is not a second request
+	if (RequestCount > RequestCountAtChoice)
 	{
 		UE_LOG(LogAreaActionsCpp, Display, TEXT("Action %s: request already sent, click ignored"), *GetClass()->GetName());
 		return INDEX_NONE;

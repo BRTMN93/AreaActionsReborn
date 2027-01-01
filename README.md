@@ -5,6 +5,7 @@
 A mod for Satisfactory 1.x. Mark an area with the Area Actions tool and run one action on everything in it:
 
 - **Set Recipe**: one recipe for every machine in the area that accepts it.
+- **Set Clock Speed**: one clock speed, 1 to 250%, for every machine, extractor and generator in the area. Power Shards come from your inventory and go back there.
 - **Clear Inventories**: empty every building, into crates or for good.
 - **Set Station Load/Unload**: switch every freight platform in the area.
 - **Copy**: build a copy of the area's buildings somewhere else, with a preview.
