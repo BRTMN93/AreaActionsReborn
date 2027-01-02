@@ -9435,13 +9435,14 @@ namespace
 		});
 		if (Stop == EStop::Leave)
 		{
-			// The host's Build Gun is still out from its own dismantling: the tool cannot come to hand until it is away
+			// The host's Build Gun is still out from its own dismantling: the tool cannot come to hand until it is away.
+			// Not ToggleBuildGun: in the dismantle mode it opens the build menu and the gun stays out
 			AddHost(R, [](FRun& Self)
 			{
 				AFGCharacterPlayer* Own = Self.bDedicated ? nullptr : Cast<AFGCharacterPlayer>(Self.GetLocalPlayer()->GetPawn());
 				if (Own && Own->IsBuildGunEquipped())
 				{
-					Own->ToggleBuildGun();
+					Own->UnequipBuildGun();
 				}
 				return EStep::Next;
 			});
